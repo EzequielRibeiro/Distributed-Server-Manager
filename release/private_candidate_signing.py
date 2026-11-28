@@ -239,10 +239,11 @@ def _package_names(version: str, signed: bool) -> set[str]:
     names = {
         f"{controller}.tar.gz", f"{controller}.manifest.json", f"{controller}.tar.gz.sha256",
         f"{agent}.tar.gz", f"{agent}.manifest.json", f"{agent}.tar.gz.sha256",
+        "private-candidate-build-reference.json",
     }
     if signed:
         names.update({f"{controller}.provenance.json", f"{controller}.provenance.sig",
-                      f"{agent}.provenance.json", f"{agent}.provenance.sig"})
+                      f"{agent}.private-candidate.json", f"{agent}.private-candidate.sig"})
     return names
 
 
@@ -348,6 +349,37 @@ def _extract_member(tar: tarfile.TarFile, members: dict[str, tarfile.TarInfo], n
     if len(data) != member.size or len(data) > limit:
         raise CandidateBlocked("archive_manifest_size_invalid")
     return data
+
+
+def create_build_reference(repo: Path, allowlist_path: Path, package_commit: str,
+                           reference_dist: Path, output: Path) -> dict:
+    """Record hashes from a second clean, no-secret build of the same allowlisted tree."""
+    identity = validate_candidate_commit(repo, allowlist_path, package_commit)
+    reference_dist = Path(reference_dist).resolve(strict=True)
+    version = identity["version"]
+    names = []
+    for stem in (f"capivara-dsm-{version}", f"capivara-agent-linux-{version}"):
+        names.extend((f"{stem}.tar.gz", f"{stem}.manifest.json", f"{stem}.tar.gz.sha256"))
+    artifacts = []
+    for name in names:
+        payload = _safe_file(reference_dist / name, 4 * 1024 * 1024 * 1024)
+        artifacts.append({"name": name, "sha256": _sha256(payload), "size": len(payload)})
+    document = {
+        "schema_version": 1,
+        "kind": "CapivaraPrivateCandidateIndependentBuildReference",
+        "repository": REPOSITORY,
+        "package_commit": package_commit,
+        "approved_source_commit": identity["approved_source_commit"],
+        "approved_source_tree": identity["approved_source_tree"],
+        "version": version,
+        "artifacts": artifacts,
+    }
+    data = (json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    target = Path(output)
+    if target.exists() or target.is_symlink():
+        raise CandidateBlocked("build_reference_output_exists")
+    _write_exclusive(target, data, 0o600)
+    return document
 
 
 def verify_packages(repo: Path, allowlist_path: Path, package_commit: str,
@@ -456,7 +488,34 @@ def verify_packages(repo: Path, allowlist_path: Path, package_commit: str,
         "archive_sha256": _sha256(agent_bytes), "manifest": f"capivara-agent-linux-{version}.manifest.json",
         "manifest_sha256": _sha256(agent_manifest_bytes),
         "checksum": f"{agent_name}.sha256", "checksum_sha256": _sha256(agent_checksum)})
+    reference = _json_bytes(_safe_file(dist / "private-candidate-build-reference.json", 1024 * 1024),
+                            "independent_build_reference")
+    expected_reference = {
+        "schema_version": 1,
+        "kind": "CapivaraPrivateCandidateIndependentBuildReference",
+        "repository": REPOSITORY,
+        "package_commit": package_commit,
+        "approved_source_commit": source,
+        "approved_source_tree": identity["approved_source_tree"],
+        "version": version,
+    }
+    if any(reference.get(key) != value for key, value in expected_reference.items()):
+        raise CandidateBlocked("independent_build_reference_identity_mismatch")
+    expected_names = []
+    for stem in (f"capivara-dsm-{version}", f"capivara-agent-linux-{version}"):
+        expected_names.extend((f"{stem}.tar.gz", f"{stem}.manifest.json", f"{stem}.tar.gz.sha256"))
+    records = reference.get("artifacts")
+    if (type(records) is not list or len(records) != len(expected_names)
+            or [row.get("name") for row in records if type(row) is dict] != expected_names):
+        raise CandidateBlocked("independent_build_reference_inventory_mismatch")
+    for record in records:
+        name = record["name"]
+        payload = _safe_file(dist / name, 4 * 1024 * 1024 * 1024)
+        if (record.get("sha256") != _sha256(payload)
+                or type(record.get("size")) is not int or record["size"] != len(payload)):
+            raise CandidateBlocked("independent_build_reference_mismatch")
     _require_inventory(dist, _package_names(version, signed=False))
+    result["independent_build_reference"] = "matched"
     return result
 
 
@@ -485,6 +544,94 @@ def _write_exclusive(path: Path, payload: bytes, mode: int = 0o600) -> None:
         raise
 
 
+
+def _verify_signed_outputs(identity: dict, dist: Path, public_path: Path,
+                           public_key_sha256: str) -> dict:
+    """Verify both persisted sidecars and their exact signed artifact identity."""
+    public = _safe_file(public_path, 16384)
+    if _sha256(public) != public_key_sha256:
+        raise CandidateBlocked("signed_output_public_key_pin_mismatch")
+    version = identity["version"]
+    expected = {
+        CONTROLLER_KIND: {
+            "stem": f"capivara-dsm-{version}",
+            "statement_suffix": ".provenance.json",
+            "signature_suffix": ".provenance.sig",
+        },
+        AGENT_KIND: {
+            "stem": f"capivara-agent-linux-{version}",
+            "statement_suffix": ".private-candidate.json",
+            "signature_suffix": ".private-candidate.sig",
+        },
+    }
+    checked = []
+    with tempfile.TemporaryDirectory(prefix="dsm-private-candidate-postsign-") as work:
+        root = Path(work)
+        pub = root / "publisher-public.pem"
+        pub.write_bytes(public)
+        pub.chmod(0o600)
+        for kind, spec in expected.items():
+            stem = spec["stem"]
+            archive_name = stem + ".tar.gz"
+            manifest_name = stem + ".manifest.json"
+            checksum_name = archive_name + ".sha256"
+            archive = _safe_file(dist / archive_name, 4 * 1024 * 1024 * 1024)
+            manifest = _safe_file(dist / manifest_name, 1024 * 1024)
+            checksum = _verify_checksum(dist, archive_name, archive)
+            statement_bytes = _safe_file(
+                dist / (stem + spec["statement_suffix"]), 8192)
+            signature = _safe_file(
+                dist / (stem + spec["signature_suffix"]), 8192)
+            statement = _json_bytes(statement_bytes, "signed_candidate_statement")
+            if kind == CONTROLLER_KIND:
+                required = {
+                    "kind": "CapivaraDSMReleaseProvenance",
+                    "schema_version": 1,
+                    "repository": REPOSITORY,
+                    "git_commit": identity["package_commit"],
+                    "version": version,
+                    "archive": archive_name,
+                    "archive_sha256": _sha256(archive),
+                    "manifest_sha256": _sha256(manifest),
+                }
+                if set(statement) != set(required) or statement != required:
+                    raise CandidateBlocked("controller_provenance_identity_mismatch")
+            else:
+                required = {
+                    "kind": "CapivaraDSMPrivateCandidateProvenance",
+                    "schema_version": 1,
+                    "repository": REPOSITORY,
+                    "candidate_version": version,
+                    "approved_source_commit": identity["approved_source_commit"],
+                    "package_commit": identity["package_commit"],
+                    "artifact_kind": AGENT_KIND,
+                    "archive": archive_name,
+                    "archive_sha256": _sha256(archive),
+                    "manifest": manifest_name,
+                    "manifest_sha256": _sha256(manifest),
+                    "checksum": checksum_name,
+                    "checksum_sha256": _sha256(checksum),
+                    "publisher_public_key_sha256": public_key_sha256,
+                    "public_release": False,
+                }
+                if set(statement) != set(required) or statement != required:
+                    raise CandidateBlocked("agent_candidate_attestation_identity_mismatch")
+            canonical = (json.dumps(statement, sort_keys=True, separators=(",", ":")) + "\n").encode()
+            if canonical != statement_bytes:
+                raise CandidateBlocked("signed_candidate_statement_not_canonical")
+            proof = root / (kind + ".json")
+            sig = root / (kind + ".sig")
+            proof.write_bytes(statement_bytes)
+            sig.write_bytes(signature)
+            proof.chmod(0o600)
+            sig.chmod(0o600)
+            _openssl("dgst", "-sha256", "-verify", str(pub),
+                     "-signature", str(sig), str(proof))
+            checked.append({"kind": kind, "archive_sha256": _sha256(archive),
+                            "signature_verified": True})
+    return {"status": "signed_outputs_verified", "artifacts": checked}
+
+
 def sign_packages(identity: dict, dist: Path, private_key: Path,
                   public_key_sha256: str) -> dict:
     dist = Path(dist).resolve(strict=True)
@@ -503,13 +650,26 @@ def sign_packages(identity: dict, dist: Path, private_key: Path,
         public_path.chmod(0o600)
         controller = f"capivara-dsm-{identity['version']}"
         agent = f"capivara-agent-linux-{identity['version']}"
-        artifacts = [
-            (CONTROLLER_KIND, controller + ".tar.gz", controller + ".manifest.json",
-             controller + ".tar.gz.sha256"),
-            (AGENT_KIND, agent + ".tar.gz", agent + ".manifest.json", agent + ".tar.gz.sha256"),
-        ]
+        # The Controller consumes the established #928 ReleaseProvenance schema.
+        # The Agent updater has no signature-sidecar verifier; its official package
+        # contract remains the internal/external manifest and archive checksum.
+        from release import sign_official_release
+        controller_result = sign_official_release.sign_release(
+            archive=dist / (controller + ".tar.gz"),
+            manifest=dist / (controller + ".manifest.json"),
+            commit=identity["package_commit"], private_key=Path(private_key),
+            trusted_public_key_sha256=public_key_sha256, output_dir=dist)
         signed = []
-        for kind, archive, manifest, checksum in artifacts:
+        signed.append({"kind": CONTROLLER_KIND,
+                       "archive": controller + ".tar.gz",
+                       "archive_sha256": controller_result["archive_sha256"],
+                       "manifest": controller + ".manifest.json",
+                       "provenance": controller + ".provenance.json",
+                       "signature": controller + ".provenance.sig",
+                       "contract": "CapivaraDSMReleaseProvenance/v1"})
+        for kind, archive, manifest, checksum in [
+                (AGENT_KIND, agent + ".tar.gz", agent + ".manifest.json",
+                 agent + ".tar.gz.sha256")]:
             archive_bytes = _safe_file(dist / archive, 4 * 1024 * 1024 * 1024)
             manifest_bytes = _safe_file(dist / manifest, 1024 * 1024)
             checksum_bytes = _verify_checksum(dist, archive, archive_bytes)
@@ -532,12 +692,12 @@ def sign_packages(identity: dict, dist: Path, private_key: Path,
             }
             data = (json.dumps(statement, sort_keys=True, separators=(",", ":")) + "\n").encode()
             prefix = archive.removesuffix(".tar.gz")
-            statement_path = dist / f"{prefix}.provenance.json"
-            signature_path = dist / f"{prefix}.provenance.sig"
+            statement_path = dist / f"{prefix}.private-candidate.json"
+            signature_path = dist / f"{prefix}.private-candidate.sig"
             if statement_path.exists() or statement_path.is_symlink() or signature_path.exists() or signature_path.is_symlink():
-                raise CandidateBlocked("candidate_provenance_exists")
-            temporary = dist / f".{prefix}.statement.tmp"
-            temporary_sig = dist / f".{prefix}.signature.tmp"
+                raise CandidateBlocked("candidate_metadata_exists")
+            temporary = dist / f".{prefix}.private-candidate.tmp"
+            temporary_sig = dist / f".{prefix}.private-candidate-signature.tmp"
             if any(path.exists() or path.is_symlink() for path in (temporary, temporary_sig)):
                 raise CandidateBlocked("candidate_signing_temp_exists")
             _write_exclusive(temporary, data)
@@ -550,8 +710,12 @@ def sign_packages(identity: dict, dist: Path, private_key: Path,
             temporary_sig.unlink()
             signed.append({"kind": kind, "archive": archive,
                            "archive_sha256": statement["archive_sha256"],
-                           "manifest": manifest, "provenance": statement_path.name,
-                           "signature": signature_path.name})
+                           "manifest": manifest, "private_metadata": statement_path.name,
+                           "signature": signature_path.name,
+                           "contract": "CapivaraDSMPrivateCandidateMetadata/v1"})
+        # Verify the bytes now on disk, including the Agent sidecar, before
+        # any later bundling or delivery to an updater.
+        _verify_signed_outputs(identity, dist, public_path, public_key_sha256)
         dirfd = os.open(dist, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
             os.fsync(dirfd)
@@ -570,6 +734,12 @@ def main() -> int:
     validate.add_argument("--repo", type=Path, required=True)
     validate.add_argument("--allowlist", type=Path, required=True)
     validate.add_argument("--package-commit", required=True)
+    reference = sub.add_parser("create-reference")
+    reference.add_argument("--repo", type=Path, required=True)
+    reference.add_argument("--allowlist", type=Path, required=True)
+    reference.add_argument("--package-commit", required=True)
+    reference.add_argument("--dist", type=Path, required=True)
+    reference.add_argument("--output", type=Path, required=True)
     verify = sub.add_parser("verify-packages")
     verify.add_argument("--repo", type=Path, required=True)
     verify.add_argument("--allowlist", type=Path, required=True)
@@ -596,6 +766,9 @@ def main() -> int:
     try:
         if args.command == "validate-commit":
             result = validate_candidate_commit(args.repo, args.allowlist, args.package_commit)
+        elif args.command == "create-reference":
+            result = create_build_reference(args.repo, args.allowlist, args.package_commit,
+                                            args.dist, args.output)
         elif args.command == "verify-packages":
             result = verify_packages(args.repo, args.allowlist, args.package_commit, args.dist)
         elif args.command == "bundle":

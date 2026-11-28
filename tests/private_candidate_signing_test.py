@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -141,6 +142,10 @@ class PrivateCandidateSigningTests(unittest.TestCase):
             agent_bytes = (dist / agent_name).read_bytes()
             write_checksum(dist, agent_name, agent_bytes)
 
+            signing.create_build_reference(
+                root, allowlist, package, dist,
+                dist / "private-candidate-build-reference.json")
+
             unsigned_bundle = Path(tmp) / "unsigned.tar.gz"
             signing.bundle_artifacts(dist, unsigned_bundle, version)
             unpacked = Path(tmp) / "unpacked"
@@ -156,17 +161,63 @@ class PrivateCandidateSigningTests(unittest.TestCase):
             key.chmod(0o600)
             public = subprocess.run(["openssl", "pkey", "-in", str(key), "-pubout"],
                                     check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
+            public_path = Path(tmp) / "publisher-public.pem"
+            public_path.write_bytes(public)
+            public_path.chmod(0o600)
             result = signing.sign_packages(verified, unpacked, key, sha(public))
             self.assertEqual(result["status"], "private_candidate_artifacts_signed")
+            self.assertEqual(
+                signing._verify_signed_outputs(
+                    verified, unpacked, public_path, sha(public))["status"],
+                "signed_outputs_verified")
+            agent_signature = unpacked / f"capivara-agent-linux-{version}.private-candidate.sig"
+            original_agent_signature = agent_signature.read_bytes()
+            agent_signature.write_bytes(original_agent_signature[:-1] + bytes([original_agent_signature[-1] ^ 1]))
+            with self.assertRaisesRegex(signing.CandidateBlocked, "official_signer_failed"):
+                signing._verify_signed_outputs(verified, unpacked, public_path, sha(public))
+            agent_signature.write_bytes(original_agent_signature)
             for artifact in verified["artifacts"]:
                 prefix = artifact["archive"].removesuffix(".tar.gz")
-                statement = unpacked / f"{prefix}.provenance.json"
-                signature = unpacked / f"{prefix}.provenance.sig"
+                suffix = "provenance" if artifact["kind"] == "controller" else "private-candidate"
+                statement = unpacked / f"{prefix}.{suffix}.json"
+                signature = unpacked / f"{prefix}.{suffix}.sig"
                 public_path = Path(tmp) / "publisher-public.pem"
                 public_path.write_bytes(public)
                 subprocess.run(["openssl", "dgst", "-sha256", "-verify", str(public_path),
                                 "-signature", str(signature), str(statement)], check=True,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+            # Exercise the same installed Controller verifier and pinned-key
+            # interface. The Controller sidecar must use its established schema.
+            verifier_path = Path(__file__).resolve().parents[1] / "update-manager/game-uptime-release-provenance.py"
+            spec = importlib.util.spec_from_file_location("dsm_release_provenance_test", verifier_path)
+            verifier = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(verifier)
+            public_path = Path(tmp) / "publisher-public.pem"
+            public_path.write_bytes(public)
+            verified_official = verifier.verify_signed_release(
+                unpacked / controller_name,
+                unpacked / f"capivara-dsm-{version}.manifest.json",
+                unpacked / f"capivara-dsm-{version}.provenance.json",
+                unpacked / f"capivara-dsm-{version}.provenance.sig",
+                expected_commit=package, trusted_public_key=public_path,
+                disposable_fixture=True)
+            self.assertTrue(verified_official["artifact_signature_verified"])
+
+            # The installed Agent updater consumes the unchanged official
+            # manifest/checksum package contract; it does not consume signatures.
+            agent_root = Path(tmp) / f"capivara-agent-linux-{version}"
+            agent_root.mkdir()
+            with tarfile.open(unpacked / agent_name, "r:gz") as archive:
+                archive.extractall(Path(tmp))
+            updater_path = Path(__file__).resolve().parents[1] / "agents/linux/updater/updater.py"
+            updater_spec = importlib.util.spec_from_file_location("dsm_agent_updater_test", updater_path)
+            updater = importlib.util.module_from_spec(updater_spec)
+            updater_spec.loader.exec_module(updater)
+            accepted_agent = updater._verify_package(
+                Path(tmp) / f"capivara-agent-linux-{version}", version,
+                "local/manual", json.loads((unpacked / f"capivara-agent-linux-{version}.manifest.json").read_text()))
+            self.assertEqual(accepted_agent["git_commit"], package)
 
             signed_bundle = Path(tmp) / "signed.tar.gz"
             signing.bundle_artifacts(unpacked, signed_bundle, version, signed=True)
@@ -174,6 +225,59 @@ class PrivateCandidateSigningTests(unittest.TestCase):
             signed_extract.mkdir(mode=0o700)
             signing.unbundle_artifacts(signed_bundle, signed_extract, version, signed=True)
             self.assertTrue((signed_extract / "capivara-dsm-2.0.133-rc.15.provenance.sig").is_file())
+            self.assertTrue((signed_extract / "capivara-agent-linux-2.0.133-rc.15.private-candidate.sig").is_file())
+
+    def test_recalculated_self_hashes_do_not_override_independent_build_reference(self):
+        with tempfile.TemporaryDirectory(prefix="dsm-private-candidate-source-bind-") as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            _, package, allowlist = make_repo(root)
+            dist = Path(tmp) / "dist"
+            dist.mkdir(mode=0o700)
+            version = "2.0.133-rc.15"
+            source_map = (root / "release/private-candidate-source-map.json").read_bytes()
+            controller_name = f"capivara-dsm-{version}.tar.gz"
+            controller_manifest = {"schema_version": 1, "kind": "CapivaraReleaseManifest",
+                "name": "capivara-dsm", "version": version, "git_commit": package,
+                "archive": controller_name, "file_count": 2}
+            controller_manifest_bytes = (json.dumps(controller_manifest) + "\n").encode()
+            with tarfile.open(dist / controller_name, "w:gz") as tar:
+                add_bytes(tar, f"capivara-dsm-{version}/release-manifest.json", controller_manifest_bytes)
+                add_bytes(tar, f"capivara-dsm-{version}/release/private-candidate-source-map.json", source_map)
+            (dist / f"capivara-dsm-{version}.manifest.json").write_bytes(controller_manifest_bytes)
+            write_checksum(dist, controller_name, (dist / controller_name).read_bytes())
+
+            agent_name = f"capivara-agent-linux-{version}.tar.gz"
+            version_payload = (version + "\n").encode()
+            agent_payload = b"approved agent fixture\n"
+            def write_agent(payload: bytes) -> None:
+                files = {"VERSION": {"sha256": sha(version_payload), "size": len(version_payload)},
+                         "agent/runtime/agent.py": {"sha256": sha(payload), "size": len(payload)}}
+                manifest = {"schema_version": 1, "kind": "CapivaraAgentPackage", "platform": "linux",
+                    "version": version, "git_commit": package, "channel": "beta",
+                    "required_files": list(files), "files": files}
+                manifest_bytes = (json.dumps(manifest) + "\n").encode()
+                with tarfile.open(dist / agent_name, "w:gz") as tar:
+                    add_bytes(tar, f"capivara-agent-linux-{version}/VERSION", version_payload)
+                    add_bytes(tar, f"capivara-agent-linux-{version}/agent/runtime/agent.py", payload)
+                    add_bytes(tar, f"capivara-agent-linux-{version}/manifest.json", manifest_bytes)
+                (dist / f"capivara-agent-linux-{version}.manifest.json").write_bytes(manifest_bytes)
+                write_checksum(dist, agent_name, (dist / agent_name).read_bytes())
+            write_agent(agent_payload)
+            reference_dist = Path(tmp) / "reference"
+            reference_dist.mkdir()
+            for name in (controller_name, f"capivara-dsm-{version}.manifest.json",
+                         f"{controller_name}.sha256", agent_name,
+                         f"capivara-agent-linux-{version}.manifest.json", f"{agent_name}.sha256"):
+                (reference_dist / name).write_bytes((dist / name).read_bytes())
+            signing.create_build_reference(root, allowlist, package, reference_dist,
+                dist / "private-candidate-build-reference.json")
+
+            # Change executable bytes and recompute the internal manifest, external
+            # manifest, and archive checksum. Only the clean-build reference reveals it.
+            write_agent(b"tampered but self-consistent agent fixture\n")
+            with self.assertRaisesRegex(signing.CandidateBlocked, "independent_build_reference_mismatch"):
+                signing.verify_packages(root, allowlist, package, dist)
 
     def test_bundle_unpack_rejects_links_and_unexpected_members(self):
         with tempfile.TemporaryDirectory(prefix="dsm-private-candidate-bundle-") as tmp:

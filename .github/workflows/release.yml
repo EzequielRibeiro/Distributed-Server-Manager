@@ -29,9 +29,73 @@ permissions:
   attestations: write
 
 jobs:
+  private_candidate_reference:
+    name: Build independent private candidate reference without credentials
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode == 'private-candidate'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      reference_sha256: ${{ steps.reference.outputs.sha256 }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout trusted main workflow and allowlist
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out the allowlisted immutable package revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.package_commit }}
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build reference packages without credentials
+        env:
+          PACKAGE_COMMIT: ${{ inputs.package_commit }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          CANDIDATE="${GITHUB_WORKSPACE}/candidate"
+          DIST="${RUNNER_TEMP}/dsm-private-reference-dist"
+          mkdir -m 0700 -p "${DIST}"
+          VERSION=$(git -C "${CANDIDATE}" show "${PACKAGE_COMMIT}:version" | tr -d '\r\n')
+          bash "${CANDIDATE}/release/build_release.sh" "${PACKAGE_COMMIT}" "${DIST}"
+          python3 "${CANDIDATE}/release/legacy_updater_bridge.py" "${DIST}/capivara-dsm-${VERSION}.tar.gz"
+          bash "${CANDIDATE}/release/build_agent_package.sh" "${PACKAGE_COMMIT}" "${DIST}"
+          python3 release/private_candidate_signing.py create-reference \
+            --repo "${CANDIDATE}" \
+            --allowlist "${GITHUB_WORKSPACE}/release/private-candidate-allowlist.json" \
+            --package-commit "${PACKAGE_COMMIT}" \
+            --dist "${DIST}" --output "${RUNNER_TEMP}/private-candidate-build-reference.json"
+          rm -rf -- "${DIST}"
+
+      - name: Hash reference in a fresh trusted step
+        id: reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          REFERENCE="${RUNNER_TEMP}/private-candidate-build-reference.json"
+          DIGEST=$(sha256sum "${REFERENCE}" | cut -d' ' -f1)
+          printf 'sha256=%s\n' "${DIGEST}" >>"${GITHUB_OUTPUT}"
+
+      - name: Upload independent build reference
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dsm-private-reference-${{ inputs.package_commit }}
+          path: ${{ runner.temp }}/private-candidate-build-reference.json
+          if-no-files-found: error
+          retention-days: 1
+
   private_candidate_build:
     name: Build allowlisted private candidate without signing credentials
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode == 'private-candidate'
+    needs: private_candidate_reference
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
@@ -86,23 +150,36 @@ jobs:
           VERSION=$(git -C "${GITHUB_WORKSPACE}/candidate" show "${PACKAGE_COMMIT}:version" | tr -d '\r\n')
           printf 'package_commit=%s\nversion=%s\n' "${PACKAGE_COMMIT}" "${VERSION}" >>"${GITHUB_OUTPUT}"
 
-      - name: Build Controller and Linux Agent packages from the immutable commit
+      - name: Download independent reference from its separate runner
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dsm-private-reference-${{ inputs.package_commit }}
+          path: ${{ runner.temp }}/dsm-private-reference
+
+      - name: Build primary packages and match the independent reference
         env:
           PACKAGE_COMMIT: ${{ inputs.package_commit }}
           AGE_RECIPIENT: ${{ vars.CAPIVARA_DSM_PRIVATE_CANDIDATE_ARTIFACT_AGE_RECIPIENT }}
+          REFERENCE_SHA256: ${{ needs.private_candidate_reference.outputs.reference_sha256 }}
         shell: bash
         run: |
           set -euo pipefail
           umask 077
           CANDIDATE="${GITHUB_WORKSPACE}/candidate"
           DIST="${RUNNER_TEMP}/dsm-private-dist"
+          REFERENCE="${RUNNER_TEMP}/dsm-private-reference/private-candidate-build-reference.json"
           mkdir -m 0700 -p "${DIST}"
+          ACTUAL_REFERENCE_SHA256=$(sha256sum "${REFERENCE}" | cut -d' ' -f1)
+          [[ -n "${REFERENCE_SHA256}" && "${ACTUAL_REFERENCE_SHA256}" == "${REFERENCE_SHA256}" ]] || {
+            echo 'Reference artifact does not match the independent reference job output.' >&2; exit 2;
+          }
+          cp -- "${REFERENCE}" "${DIST}/private-candidate-build-reference.json"
           VERSION=$(git -C "${CANDIDATE}" show "${PACKAGE_COMMIT}:version" | tr -d '\r\n')
           bash "${CANDIDATE}/release/build_release.sh" "${PACKAGE_COMMIT}" "${DIST}"
           python3 "${CANDIDATE}/release/legacy_updater_bridge.py" "${DIST}/capivara-dsm-${VERSION}.tar.gz"
           bash "${CANDIDATE}/release/build_agent_package.sh" "${PACKAGE_COMMIT}" "${DIST}"
           python3 "${GITHUB_WORKSPACE}/release/private_candidate_signing.py" verify-packages \
-            --repo "${GITHUB_WORKSPACE}/candidate" \
+            --repo "${CANDIDATE}" \
             --allowlist "${GITHUB_WORKSPACE}/release/private-candidate-allowlist.json" \
             --package-commit "${PACKAGE_COMMIT}" --dist "${DIST}"
           [[ "${AGE_RECIPIENT}" == age1* ]] || { echo 'Private artifact recipient is not configured.' >&2; exit 2; }
@@ -125,7 +202,7 @@ jobs:
 
   private_candidate_sign:
     name: Sign verified private candidate in protected environment
-    needs: private_candidate_build
+    needs: [private_candidate_reference, private_candidate_build]
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode == 'private-candidate'
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -180,6 +257,24 @@ jobs:
             --allowlist "${GITHUB_WORKSPACE}/release/private-candidate-allowlist.json" \
             --package-commit "${PACKAGE_COMMIT}"
 
+      - name: Download independent reference from its separate runner
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dsm-private-reference-${{ inputs.package_commit }}
+          path: ${{ runner.temp }}/dsm-private-reference
+
+      - name: Verify reference artifact against independent job output
+        env:
+          REFERENCE_SHA256: ${{ needs.private_candidate_reference.outputs.reference_sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          REFERENCE="${RUNNER_TEMP}/dsm-private-reference/private-candidate-build-reference.json"
+          ACTUAL=$(sha256sum "${REFERENCE}" | cut -d' ' -f1)
+          [[ -n "${REFERENCE_SHA256}" && "${ACTUAL}" == "${REFERENCE_SHA256}" ]] || {
+            echo 'Reference artifact does not match the independent reference job output.' >&2; exit 2;
+          }
+
       - name: Download unsigned packages from the isolated build job
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -209,6 +304,18 @@ jobs:
             --bundle "${BUNDLE}" --dist "${RUNNER_TEMP}/dsm-private-dist" \
             --version 2.0.133-rc.15
           rm -f -- "${BUNDLE}" "${INCOMING}" "${INCOMING}.sha256"
+
+      - name: Confirm the encrypted handoff retained the independent reference
+        env:
+          REFERENCE_SHA256: ${{ needs.private_candidate_reference.outputs.reference_sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          REFERENCE="${RUNNER_TEMP}/dsm-private-dist/private-candidate-build-reference.json"
+          ACTUAL=$(sha256sum "${REFERENCE}" | cut -d' ' -f1)
+          [[ -n "${REFERENCE_SHA256}" && "${ACTUAL}" == "${REFERENCE_SHA256}" ]] || {
+            echo 'Unsigned package handoff does not contain the independently anchored reference.' >&2; exit 2;
+          }
 
       - name: Revalidate manifests and checksums before signing
         env:
