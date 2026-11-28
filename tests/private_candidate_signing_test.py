@@ -164,7 +164,29 @@ class PrivateCandidateSigningTests(unittest.TestCase):
             public_path = Path(tmp) / "publisher-public.pem"
             public_path.write_bytes(public)
             public_path.chmod(0o600)
-            result = signing.sign_packages(verified, unpacked, key, sha(public))
+            trusted_checkout = Path(__file__).resolve().parents[1]
+            release_workflow = (trusted_checkout / ".github/workflows/release.yml").read_text(encoding="utf-8")
+            self.assertIn(
+                "python3 -m release.private_candidate_signing sign \\",
+                release_workflow,
+            )
+            process = subprocess.run(
+                [
+                    "python3", "-m", "release.private_candidate_signing", "sign",
+                    "--repo", str(root),
+                    "--allowlist", str(allowlist),
+                    "--package-commit", package,
+                    "--dist", str(unpacked),
+                    "--private-key", str(key),
+                    "--public-key-sha256", sha(public),
+                ],
+                cwd=trusted_checkout,
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            result = json.loads(process.stdout)
             self.assertEqual(result["status"], "private_candidate_artifacts_signed")
             self.assertEqual(
                 signing._verify_signed_outputs(
