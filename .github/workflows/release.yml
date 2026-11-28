@@ -341,7 +341,7 @@ jobs:
           (umask 077; printf '%s\n' "${CAPIVARA_SIGNING_KEY_PEM}" >"${KEY_FILE}")
           unset CAPIVARA_SIGNING_KEY_PEM
           trap 'rm -f -- "${KEY_FILE}"' EXIT HUP INT TERM
-          python3 release/private_candidate_signing.py sign \
+          python3 -m release.private_candidate_signing sign \
             --repo "${GITHUB_WORKSPACE}/candidate" \
             --allowlist "${GITHUB_WORKSPACE}/release/private-candidate-allowlist.json" \
             --package-commit "${PACKAGE_COMMIT}" \
