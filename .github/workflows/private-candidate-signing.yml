@@ -1,0 +1,168 @@
+name: Private candidate signing infrastructure CI
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - '.github/workflows/private-candidate-signing.yml'
+      - 'release/private_candidate_signing.py'
+      - 'release/private-candidate-allowlist.json'
+      - 'tests/private_candidate_signing_test.py'
+      - 'docs/runbooks/private-candidate-signing.md'
+
+permissions:
+  contents: read
+
+jobs:
+  reference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      reference_sha256: ${{ steps.reference.outputs.sha256 }}
+    steps:
+      - name: Checkout trusted infrastructure
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Check out exact candidate commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: 19f951ec4af5eae981c7a47f0c16d4adbe84d857
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build independent reference without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          CANDIDATE="${GITHUB_WORKSPACE}/candidate"
+          DIST="${RUNNER_TEMP}/private-reference"
+          VERSION=$(git -C "${CANDIDATE}" show 19f951ec4af5eae981c7a47f0c16d4adbe84d857:version | tr -d '\r\n')
+          mkdir -m 0700 -p "${DIST}"
+          bash "${CANDIDATE}/release/build_release.sh" 19f951ec4af5eae981c7a47f0c16d4adbe84d857 "${DIST}"
+          python3 "${CANDIDATE}/release/legacy_updater_bridge.py" "${DIST}/capivara-dsm-${VERSION}.tar.gz"
+          bash "${CANDIDATE}/release/build_agent_package.sh" 19f951ec4af5eae981c7a47f0c16d4adbe84d857 "${DIST}"
+          python3 release/private_candidate_signing.py create-reference \
+            --repo "${CANDIDATE}" --allowlist "${GITHUB_WORKSPACE}/release/private-candidate-allowlist.json" \
+            --package-commit 19f951ec4af5eae981c7a47f0c16d4adbe84d857 \
+            --dist "${DIST}" --output "${RUNNER_TEMP}/private-candidate-build-reference.json"
+          rm -rf -- "${DIST}"
+
+      - name: Hash reference from a fresh trusted step
+        id: reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIGEST=$(sha256sum "${RUNNER_TEMP}/private-candidate-build-reference.json" | cut -d' ' -f1)
+          printf 'sha256=%s\n' "${DIGEST}" >>"${GITHUB_OUTPUT}"
+
+      - name: Upload independent reference artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: private-candidate-ci-reference
+          path: ${{ runner.temp }}/private-candidate-build-reference.json
+          if-no-files-found: error
+          retention-days: 1
+
+  validate:
+    needs: reference
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout infrastructure change without credentials
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out the exact allowlisted packaging revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: 19f951ec4af5eae981c7a47f0c16d4adbe84d857
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate signer and packaging candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile release/private_candidate_signing.py tests/private_candidate_signing_test.py
+          python3 -m unittest tests/private_candidate_signing_test.py
+          python3 release/private_candidate_signing.py validate-commit \
+            --repo "${GITHUB_WORKSPACE}/candidate" \
+            --allowlist "${GITHUB_WORKSPACE}/release/private-candidate-allowlist.json" \
+            --package-commit 19f951ec4af5eae981c7a47f0c16d4adbe84d857
+
+      - name: Install age for the recipient-only artifact check
+        run: |
+          set -euo pipefail
+          umask 077
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends age
+
+      - name: Download reference from isolated runner
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: private-candidate-ci-reference
+          path: ${{ runner.temp }}/private-reference
+
+      - name: Build and verify private Controller and Agent artifacts without a signing key
+        env:
+          REFERENCE_SHA256: ${{ needs.reference.outputs.reference_sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          CANDIDATE="${GITHUB_WORKSPACE}/candidate"
+          DIST="${RUNNER_TEMP}/dsm-private-candidate-ci"
+          VERSION=$(git -C "${CANDIDATE}" show 19f951ec4af5eae981c7a47f0c16d4adbe84d857:version | tr -d '\r\n')
+          mkdir -m 0700 -p "${DIST}"
+          bash "${CANDIDATE}/release/build_release.sh" \
+            19f951ec4af5eae981c7a47f0c16d4adbe84d857 "${DIST}"
+          python3 "${CANDIDATE}/release/legacy_updater_bridge.py" \
+            "${DIST}/capivara-dsm-${VERSION}.tar.gz"
+          bash "${CANDIDATE}/release/build_agent_package.sh" \
+            19f951ec4af5eae981c7a47f0c16d4adbe84d857 "${DIST}"
+          REF="${RUNNER_TEMP}/private-reference/private-candidate-build-reference.json"
+          EXPECTED="${REFERENCE_SHA256}" python3 - "${REF}" <<'PY'
+          import hashlib, os, pathlib, sys
+          actual = hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest()
+          if not os.environ.get("EXPECTED") or actual != os.environ["EXPECTED"]:
+              raise SystemExit("reference digest differs from independent runner output")
+          PY
+          cp -- "${REF}" "${DIST}/private-candidate-build-reference.json"
+          python3 release/private_candidate_signing.py verify-packages \
+            --repo "${CANDIDATE}" \
+            --allowlist "${GITHUB_WORKSPACE}/release/private-candidate-allowlist.json" \
+            --package-commit 19f951ec4af5eae981c7a47f0c16d4adbe84d857 \
+            --dist "${DIST}"
+          AGE_IDENTITY="${RUNNER_TEMP}/private-candidate-ci.age"
+          BUNDLE="${RUNNER_TEMP}/private-candidate-ci.tar.gz"
+          RECIPIENT="${RUNNER_TEMP}/private-candidate-ci.recipient"
+          ENCRYPTED="${BUNDLE}.age"
+          EXTRACTED_BUNDLE="${RUNNER_TEMP}/private-candidate-ci-decrypted.tar.gz"
+          EXTRACTED_DIR="${RUNNER_TEMP}/private-candidate-ci-unpacked"
+          age-keygen -o "${AGE_IDENTITY}" 2>/dev/null
+          chmod 0600 "${AGE_IDENTITY}"
+          age-keygen -y "${AGE_IDENTITY}" >"${RECIPIENT}"
+          python3 release/private_candidate_signing.py bundle \
+            --dist "${DIST}" --output "${BUNDLE}" --version "2.0.133-rc.15"
+          age -r "$(cat "${RECIPIENT}")" -o "${ENCRYPTED}" "${BUNDLE}"
+          age -d -i "${AGE_IDENTITY}" -o "${EXTRACTED_BUNDLE}" "${ENCRYPTED}"
+          mkdir -m 0700 -p "${EXTRACTED_DIR}"
+          python3 release/private_candidate_signing.py unbundle \
+            --bundle "${EXTRACTED_BUNDLE}" --dist "${EXTRACTED_DIR}" \
+            --version "2.0.133-rc.15"
+          python3 release/private_candidate_signing.py verify-packages \
+            --repo "${CANDIDATE}" \
+            --allowlist "${GITHUB_WORKSPACE}/release/private-candidate-allowlist.json" \
+            --package-commit 19f951ec4af5eae981c7a47f0c16d4adbe84d857 \
+            --dist "${EXTRACTED_DIR}"
