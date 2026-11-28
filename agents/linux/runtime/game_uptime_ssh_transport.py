@@ -213,7 +213,8 @@ def _pinned_ssh_openers(expected_agent_ids):
 def retain_ssh_agent_sessions(*, transaction_id, release_sha256, issued_at,
                               expires_at, expected_agent_ids,
                               local_hybrid_agent_id=None,
-                              recover_existing=False, operator_reviewed=False):
+                              recover_existing=False, operator_reviewed=False,
+                              reconcile_partial=False, ack_writer=None):
     """Root-only transport adapter; preserve full scope on every remote host.
 
     A Hybrid partition is admitted only against the independently pinned
@@ -245,10 +246,13 @@ def retain_ssh_agent_sessions(*, transaction_id, release_sha256, issued_at,
                 expected_agent_ids=expected_agent_ids,
                 local_hybrid_agent_id=local_hybrid_agent_id,
                 session_openers=openers, recover_existing=recover_existing,
-                operator_reviewed=operator_reviewed) as receipt:
+                operator_reviewed=operator_reviewed,
+                reconcile_partial=reconcile_partial,
+                ack_writer=ack_writer) as receipt:
             yield {**receipt, "ssh_host_keys_authenticated": True,
                    "ssh_remote_agent_id_matched": True,
-                   "remote_agents_acked": False,
+                   "remote_agents_acked": receipt.get("remote_agents_acked") is True,
+                   "external_jobs_acked": receipt.get("external_jobs_acked") is True,
                    "live_no_drain_authorized": False}
 
 

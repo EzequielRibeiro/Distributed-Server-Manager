@@ -203,7 +203,8 @@ def _require_retained_admission(scope, options):
         raise InstalledTransactionBlocked("retained_scope_binding_mismatch")
     if not all(scope.get(key) is True for key in (
             "controller_registry_inventory_matched", "known_database_job_queues_terminal",
-            "all_mutators_fenced", "external_jobs_acked")):
+            "all_mutators_fenced", "remote_agents_acked", "external_jobs_acked",
+            "durable_transaction_acknowledgements_verified")):
         raise InstalledTransactionBlocked("retained_operational_guarantees_missing")
     if not callable(scope.get("checkpoint")) or not callable(scope.get("finalize_terminal")):
         raise InstalledTransactionBlocked("retained_scope_owner_unavailable")
@@ -298,6 +299,14 @@ def _execute_file_transaction(engine, scope, *, restart_required=False, cache_po
     engine.verify_terminal("recovered_rollback")
     if restart_required and cache_policy is not None:
         cache_policy()
+    phase = scope.get("mark_apply_started")
+    if not callable(phase):
+        raise InstalledTransactionBlocked("distributed_apply_phase_writer_missing")
+    receipt = phase()
+    if (type(receipt) is not dict
+            or receipt.get("status") != "distributed_apply_phase_durable"
+            or receipt.get("transaction_id") != scope.get("transaction_id")):
+        raise InstalledTransactionBlocked("distributed_apply_phase_not_durable")
     try:
         engine.apply()
         if restart_required:
@@ -335,6 +344,26 @@ def _write_status(workspace, report, status):
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(temporary, path)
+    folder = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(folder)
+    finally:
+        os.close(folder)
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _write_admission(workspace, admission):
+    """Durably register the transaction and its fixed participants pre-PREPARE."""
+    path = workspace / "admission.json"
+    raw = (json.dumps(admission, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        with os.fdopen(fd, "wb", closefd=False) as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+    finally:
+        os.close(fd)
     folder = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         os.fsync(folder)
@@ -429,6 +458,20 @@ def _run_installed():
                    local_hybrid_agent_id=hybrid, expected_controller_uid=uid,
                    expected_worker_uid=uid, operator_reviewed=True)
     workspace = STATE / ("transaction-" + tx)
+    workspace.mkdir(mode=0o700)
+    parent = os.open(STATE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+    admission = {"kind": "DSM928InstalledAdmission", "schema_version": 1,
+                 "scope": {key: options[key] for key in ("transaction_id", "release_sha256",
+                     "issued_at", "expires_at", "expected_agent_ids")},
+                 "local_hybrid_agent_id": hybrid, "product_identity": [uid, gid],
+                 "product_file_journal_sha256": None,
+                 "planned_paths": paths, "restart_required": restart_required,
+                 "live_no_drain_authorized": False}
+    admission_digest = _write_admission(workspace, admission)
     with lease.retain_installed_host_scope(**options) as scope:
         _require_retained_admission(scope, options)
         if restart_required and not callable(scope.get("restart_control_plane")):
@@ -454,12 +497,6 @@ def _run_installed():
                 raise InstalledTransactionBlocked("reviewed_operational_evidence_changed:" + field)
         _require_forward_version(INSTALLED, TARGET)
         scope["checkpoint"]()
-        workspace.mkdir(mode=0o700)
-        parent = os.open(STATE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            os.fsync(parent)
-        finally:
-            os.close(parent)
         engine = _engine(module, workspace, (uid, gid), scope, digest, tx)
         # Recheck both classifiers and signed binding immediately before snapshot.
         impact = preflight.plan.analyze(INSTALLED, TARGET)
@@ -479,7 +516,11 @@ def _run_installed():
                       "issued_at", "expires_at", "expected_agent_ids")},
                   "local_hybrid_agent_id": hybrid,
                   "product_file_journal_sha256": engine.journal_digest(),
-                  "product_identity": [uid, gid], "live_no_drain_authorized": False}
+                  "product_identity": [uid, gid], "recovery_mode": "product_transaction",
+                  "live_no_drain_authorized": False}
+        if admission_digest != hashlib.sha256(
+                (json.dumps(admission, sort_keys=True, separators=(",", ":")) + "\n").encode()).hexdigest():
+            raise InstalledTransactionBlocked("durable_admission_record_changed")
         _write_status(workspace, report, "prepared")
         try:
             outcome = _execute_file_transaction(engine, scope, restart_required=restart_required,
@@ -510,15 +551,21 @@ def _run_installed():
 def _validate_recovery_report(report, tx, now):
     """Recovery never adopts a new release, inventory or lease window."""
     if (type(tx) is not str or not re.fullmatch(r"[0-9a-f]{32}", tx)
-            or type(report) is not dict or set(report) != {
+            or type(report) is not dict or set(report) not in ({
                 "kind", "schema_version", "scope", "local_hybrid_agent_id",
                 "product_file_journal_sha256", "product_identity",
-                "live_no_drain_authorized", "status"}
+                "live_no_drain_authorized", "status"}, {
+                "kind", "schema_version", "scope", "local_hybrid_agent_id",
+                "product_file_journal_sha256", "product_identity", "recovery_mode",
+                "live_no_drain_authorized", "status"})
             or report["kind"] != "DSM928InstalledUptimeTransaction"
             or report["schema_version"] != 2
             or report["live_no_drain_authorized"] is not False
             or report["status"] not in ("prepared", "verified", "rolled_back", "recovered_rollback")):
         raise InstalledTransactionBlocked("installed_recovery_journal_invalid_or_manual_review_required")
+    recovery_mode = report.get("recovery_mode", "product_transaction")
+    if recovery_mode not in ("product_transaction", "admission_only"):
+        raise InstalledTransactionBlocked("installed_recovery_mode_invalid")
     scope = report["scope"]
     identity = report["product_identity"]
     if (type(scope) is not dict or set(scope) != {
@@ -540,6 +587,7 @@ def _validate_recovery_report(report, tx, now):
         raise InstalledTransactionBlocked("installed_recovery_inventory_invalid")
     return {**scope, "local_hybrid_agent_id": report["local_hybrid_agent_id"],
             "expected_controller_uid": identity[0], "expected_worker_uid": identity[0],
+            "recovery_mode": recovery_mode,
             "recover_existing": True, "operator_reviewed": True}
 
 
@@ -573,6 +621,119 @@ def _read_recovery_report(workspace):
     return report, hashlib.sha256(raw).hexdigest()
 
 
+def _read_admission(workspace, tx):
+    """Read the immutable pre-PREPARE manifest used to recover partial admission."""
+    _trusted(workspace, directory=True)
+    path = workspace / "admission.json"
+    _trusted(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    try:
+        before = os.fstat(fd)
+        fingerprint = lambda item: (item.st_dev, item.st_ino, item.st_uid, item.st_mode,
+            item.st_nlink, item.st_size, item.st_mtime_ns, item.st_ctime_ns)
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0
+                or stat.S_IMODE(before.st_mode) != 0o600 or before.st_nlink != 1
+                or not 0 < before.st_size <= 65536
+                or fingerprint(before) != fingerprint(path.lstat())):
+            raise InstalledTransactionBlocked("distributed_admission_manifest_untrusted")
+        with os.fdopen(os.dup(fd), "rb") as stream:
+            raw = stream.read(65537)
+        if (len(raw) != before.st_size or fingerprint(before) != fingerprint(os.fstat(fd))
+                or fingerprint(before) != fingerprint(path.lstat())):
+            raise InstalledTransactionBlocked("distributed_admission_manifest_changed")
+    finally:
+        os.close(fd)
+    manifest = json.loads(raw)
+    if raw != (json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n").encode():
+        raise InstalledTransactionBlocked("distributed_admission_manifest_not_canonical")
+    if (type(manifest) is not dict or set(manifest) != {
+            "kind", "schema_version", "scope", "local_hybrid_agent_id",
+            "product_identity", "product_file_journal_sha256", "planned_paths",
+            "restart_required", "live_no_drain_authorized"}
+            or manifest["kind"] != "DSM928InstalledAdmission"
+            or manifest["schema_version"] != 1
+            or manifest["live_no_drain_authorized"] is not False
+            or manifest["product_file_journal_sha256"] is not None):
+        raise InstalledTransactionBlocked("distributed_admission_manifest_invalid")
+    scope = manifest["scope"]
+    if (type(scope) is not dict or set(scope) != {
+            "transaction_id", "release_sha256", "issued_at", "expires_at", "expected_agent_ids"}
+            or scope["transaction_id"] != tx
+            or type(scope["release_sha256"]) is not str
+            or not re.fullmatch(r"[0-9a-f]{64}", scope["release_sha256"])
+            or type(scope["issued_at"]) is not int or type(scope["expires_at"]) is not int
+            or not scope["issued_at"] <= int(time.time()) < scope["expires_at"]
+            or scope["expires_at"] > scope["issued_at"] + 900
+            or type(scope["expected_agent_ids"]) is not list
+            or not 1 <= len(scope["expected_agent_ids"]) <= 64
+            or any(type(item) is not str or not re.fullmatch(r"[A-Za-z0-9._-]{1,191}", item)
+                   for item in scope["expected_agent_ids"])
+            or scope["expected_agent_ids"] != sorted(set(scope["expected_agent_ids"]))
+            or manifest["local_hybrid_agent_id"] not in scope["expected_agent_ids"]
+            or type(manifest["product_identity"]) is not list
+            or len(manifest["product_identity"]) != 2
+            or any(type(item) is not int or item <= 0 for item in manifest["product_identity"])
+            or type(manifest["planned_paths"]) is not list
+            or type(manifest["restart_required"]) is not bool):
+        raise InstalledTransactionBlocked("distributed_admission_scope_invalid_or_expired")
+    return manifest, hashlib.sha256(raw).hexdigest()
+
+
+def _recover_partial_admission(tx, workspace):
+    """Reconcile PREPARE-only participants and close the exact transaction.
+
+    The durable apply marker is written immediately before the first product
+    mutation. Its absence proves this recovery path may abort admission without
+    touching product files; any ambiguity or expiry remains blocked.
+    """
+    manifest, admission_sha = _read_admission(workspace, tx)
+    report_path = workspace / "game-uptime-transaction.json"
+    existing_report = existing_terminal = None
+    if os.path.lexists(report_path):
+        existing_report, existing_terminal = _read_recovery_report(workspace)
+        if (existing_report.get("recovery_mode") != "admission_only"
+                or existing_report.get("status") != "recovered_rollback"
+                or existing_report.get("product_file_journal_sha256") != admission_sha
+                or existing_report.get("scope") != manifest["scope"]
+                or existing_report.get("local_hybrid_agent_id") != manifest["local_hybrid_agent_id"]
+                or existing_report.get("product_identity") != manifest["product_identity"]):
+            raise InstalledTransactionBlocked("partial_admission_terminal_journal_mismatch")
+    apply_path = STATE / ("distributed-apply-started-" + tx + ".json")
+    if os.path.lexists(apply_path):
+        raise InstalledTransactionBlocked("product_mutation_without_transaction_journal")
+    options = dict(manifest["scope"])
+    options.update(local_hybrid_agent_id=manifest["local_hybrid_agent_id"],
+                   expected_controller_uid=manifest["product_identity"][0],
+                   expected_worker_uid=manifest["product_identity"][0],
+                   recover_existing=True, operator_reviewed=True)
+    review = _load("game-uptime-operational-release-review.py").verify_reviewed_artifact(TARGET)
+    if (review.get("artifact_origin_verified") is not True
+            or review.get("target_tree_bound_to_signed_tar") is not True
+            or review.get("verified_archive_sha256") != options["release_sha256"]):
+        raise InstalledTransactionBlocked("original_signed_recovery_payload_unverified")
+    lease = _load("game-uptime-local-scope-lease.py")
+    with lease.retain_installed_host_scope(**options) as scope:
+        _require_retained_admission(scope, options)
+        scope["checkpoint"]()
+        if os.path.lexists(apply_path):
+            raise InstalledTransactionBlocked("product_mutation_marker_appeared_during_recovery")
+        report = existing_report or {"kind": "DSM928InstalledUptimeTransaction", "schema_version": 2,
+                  "scope": {key: options[key] for key in ("transaction_id", "release_sha256",
+                      "issued_at", "expires_at", "expected_agent_ids")},
+                  "local_hybrid_agent_id": options["local_hybrid_agent_id"],
+                  "product_file_journal_sha256": admission_sha,
+                  "product_identity": manifest["product_identity"],
+                  "recovery_mode": "admission_only",
+                  "live_no_drain_authorized": False}
+        terminal = existing_terminal or _write_status(workspace, report, "recovered_rollback")
+        result = scope["finalize_terminal"](terminal)
+        if result.get("status") != "installed_terminal_holds_released":
+            raise InstalledTransactionBlocked("partial_admission_terminal_release_incomplete")
+    return {"status": "recovered_rollback", "transaction_id": tx,
+            "product_mutation_started": False, "game_drain_performed": False,
+            "terminal_holds_released": True}
+
+
 def recover(tx):
     """Reacquire only the original, still valid installed recovery scope.
 
@@ -588,8 +749,12 @@ def _recover_installed(tx):
     if type(tx) is not str or not re.fullmatch(r"[0-9a-f]{32}", tx):
         raise InstalledTransactionBlocked("invalid_installed_recovery_transaction")
     workspace = STATE / ("transaction-" + tx)
+    if not os.path.lexists(workspace / "game-uptime-transaction.json"):
+        return _recover_partial_admission(tx, workspace)
     report, terminal = _read_recovery_report(workspace)
     options = _validate_recovery_report(report, tx, int(time.time()))
+    if options.pop("recovery_mode") == "admission_only":
+        return _recover_partial_admission(tx, workspace)
     digest = options["release_sha256"]
     review = _load("game-uptime-operational-release-review.py").verify_reviewed_artifact(TARGET)
     if (review.get("artifact_origin_verified") is not True
