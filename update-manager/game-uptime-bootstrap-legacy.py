@@ -306,6 +306,7 @@ class InstalledFence:
             def checkpoint():
                 if self.scope._evidence_identity(path) != pin:
                     raise BootstrapBlocked("updater_admission_inode_changed")
+                return pin
             checkpoint()
             yield checkpoint
             checkpoint()
@@ -361,7 +362,7 @@ class InstalledFence:
                                 raise BootstrapBlocked("legacy_standalone_participant_inventory_changed")
                         self._check_policy_loaded(daemons, uid)
                         self._check_detached(daemons)
-                        return {"daemons": daemons,
+                        return {"daemons": daemons, "mutator_locks": pins,
                                 "remote": remote_checkpoint() if remote_checkpoint else {},
                                 "games": self.coordinator._installed_game_snapshot()}
 

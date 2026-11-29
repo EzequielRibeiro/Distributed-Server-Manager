@@ -11,6 +11,7 @@ on:
       - 'database/customer_cli.py'
       - 'database/contract_cli.py'
       - 'tests/update*_test.sh'
+      - 'tests/update_game_uptime_bootstrap_legacy_test.py'
       - 'tests/v208_admin_cli_and_database_guard_test.py'
       - 'tests/release_build_test.sh'
       - 'release/**'
@@ -65,6 +66,9 @@ jobs:
 
       - name: Test safe rc4 to stable bootstrap guards
         run: bash tests/safe_rc_bootstrap_test.sh
+
+      - name: Test legacy bootstrap admission, publication and recovery
+        run: python3 -m unittest tests/update_game_uptime_bootstrap_legacy_test.py -v
 
       - name: Test Update Manager
         run: bash tests/update_manager_test.sh

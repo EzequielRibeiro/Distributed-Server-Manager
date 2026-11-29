@@ -44,7 +44,7 @@ class FixtureFence:
     @contextmanager
     def update_mutex(self):
         with self._exclusive(self.updater):
-            yield lambda: None
+            yield lambda: self.updater.stat().st_ino
 
     @contextmanager
     def drained(self, wait):
@@ -54,7 +54,7 @@ class FixtureFence:
                     raise bootstrap.Blocked(self.blocker)
                 return {"games": (("fixture-game.service", 123),),
                         "daemons": {"generation": self.generation},
-                        "queues": {}}
+                        "queues": {}, "mutator_locks": [self.mutator.stat().st_ino]}
             yield snapshot
 
 
@@ -157,6 +157,38 @@ class BootstrapTest(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             self.run_phase("apply")
         self.assertTrue(self.pending.exists())
+        self.assertEqual(self.run_phase("recover")["phase"], "recovered")
+        self.assertFalse(self.blocked_admission())
+
+    def test_recover_after_pending_is_written_before_runtime_hold(self):
+        original_record = bootstrap._record
+
+        def interrupt(path, *args, **kwargs):
+            if path == self.hold:
+                raise OSError("interrupted before runtime hold")
+            return original_record(path, *args, **kwargs)
+
+        with patch.object(bootstrap, "_record", side_effect=interrupt):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                self.run_phase("prepare")
+        self.assertTrue(self.blocked_admission())
+        self.assertFalse(self.hold.exists())
+        self.assertEqual(self.run_phase("recover")["phase"], "recovered")
+        self.assertFalse(self.blocked_admission())
+        self.assertEqual((self.destination / "payload").read_text(), "original")
+
+    def test_apply_rejects_replaced_admission_inodes(self):
+        self.run_phase("prepare")
+        for lock in (self.fence.updater, self.fence.mutator):
+            with self.subTest(lock=lock.name):
+                previous = lock.with_suffix(".previous")
+                lock.rename(previous)
+                lock.touch(mode=0o600)
+                with self.assertRaisesRegex(bootstrap.Blocked, "witness_changed"):
+                    self.run_phase("apply")
+                previous.replace(lock)
+        self.assertFalse((self.work / "apply.json").exists())
+        self.assertTrue(self.blocked_admission())
 
 
 class LegacyContractTest(unittest.TestCase):

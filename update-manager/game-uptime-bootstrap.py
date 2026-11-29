@@ -141,7 +141,7 @@ class Bootstrap:
         self.boot_id = boot_id
         self.clock = clock
 
-    def _open(self, role, *, create=False):
+    def _open(self, role, *, create=False, recover=False):
         request_path = self.root / "request.json"
         if not request_path.exists():
             if not create:
@@ -174,6 +174,8 @@ class Bootstrap:
                 raise Blocked("bootstrap_pending_ownership_changed")
             if not os.path.lexists(self.hold):
                 _record(self.hold, hold, mode=0o644)
+        if recover and not os.path.lexists(self.hold) and _read(self.pending) == request:
+            _record(self.hold, hold, mode=0o644)
         self._check_gate(request, hold)
         return request, hold
 
@@ -273,7 +275,7 @@ class Bootstrap:
 
     def run(self, role, phase, *, wait=0):
         with self.fence.update_mutex() as updater:
-            request, hold = self._open(role, create=phase == "prepare")
+            request, hold = self._open(role, create=phase == "prepare", recover=phase == "recover")
             terminal = self.root / "terminal.json"
             if terminal.exists():
                 if phase != "recover":
@@ -285,10 +287,11 @@ class Bootstrap:
 
             with self.fence.drained(wait) as observe:
                 def checkpoint():
-                    updater()
+                    updater_identity = updater()
                     self._check_gate(request, hold)
                     # Normalize tuples returned by the existing inventories.
                     witness = observe()
+                    witness["updater_lock"] = updater_identity
                     if phase in ("prepare", "apply") and any(
                             item["expires_at"] <= self.clock()
                             for item in witness.get("remote", {}).values()):
@@ -368,9 +371,11 @@ class Bootstrap:
                     if (set(message) != {"challenge"} or type(challenge) is not str
                             or not re.fullmatch(r"[0-9a-f]{32}", challenge)):
                         raise Blocked("invalid_bootstrap_witness_challenge")
-                    updater()
+                    updater_identity = updater()
                     self._check_gate(request, hold)
-                    witness = json.dumps(observe(), sort_keys=True)
+                    evidence = observe()
+                    evidence["updater_lock"] = updater_identity
+                    witness = json.dumps(evidence, sort_keys=True)
                     if json.loads(witness) != prepared["witness"]:
                         raise Blocked("standalone_bootstrap_witness_changed")
                     protocol._session_write(1, {
