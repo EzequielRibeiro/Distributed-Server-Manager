@@ -217,9 +217,9 @@ class LegacyContractTest(unittest.TestCase):
                 "30-backup-retention.conf": "Environment=DSM_TRACKED_BACKUP_RETENTION_ENABLED=1",
             }
             for name, value in profiles.items():
-                (folder / name).write_text("[Service]\\n" + value + "\\n")
+                (folder / name).write_text("[Service]\n" + value + "\n")
             def show(*args):
-                return "\\n".join(("LoadState=loaded", "FragmentPath=" + str(fragment),
+                return "\n".join(("LoadState=loaded", "FragmentPath=" + str(fragment),
                     "NeedDaemonReload=no", "KillMode=control-group",
                     "DropInPaths=" + " ".join(str(p) for p in sorted(folder.glob("*.conf")))))
             scope = SimpleNamespace(_systemd_read=show,
@@ -237,9 +237,9 @@ class LegacyContractTest(unittest.TestCase):
                 first = fence._unit(unit, b"fixture")
                 self.assertEqual(len(first), 3)
                 extra = folder / "70-workshop-update-detection.conf"
-                extra.write_text("[Service]\\nEnvironment=DSM_WORKSHOP_UPDATE_DETECTION_ENABLED=1\\n")
+                extra.write_text("[Service]\nEnvironment=DSM_WORKSHOP_UPDATE_DETECTION_ENABLED=1\n")
                 self.assertNotEqual(first, fence._unit(unit, b"fixture"))
-                extra.write_text("[Service]\\nExecStart=/bin/false\\n")
+                extra.write_text("[Service]\nExecStart=/bin/false\n")
                 with self.assertRaisesRegex(bootstrap.Blocked, "unverified_rc12_dropin"):
                     fence._unit(unit, b"fixture")
                 extra.unlink()

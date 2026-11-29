@@ -125,8 +125,10 @@ class InstalledFence:
         for path in sorted(found):
             before = path.lstat()
             content, changed = self.scope._mutator_bytes(path, owner=0)
-            if (content != ("[Service]\\n" + profiles[path] + "\\n").encode()
-                    or path.lstat() != before):
+            identity = lambda item: (item.st_dev, item.st_ino, item.st_mode,
+                                     item.st_uid, item.st_size, item.st_ctime_ns)
+            if (content != ("[Service]\n" + profiles[path] + "\n").encode()
+                    or identity(path.lstat()) != identity(before)):
                 raise BootstrapBlocked("unverified_rc12_dropin:" + path.name)
             entry = profiles[path]
             if entry.startswith("SupplementaryGroups="):
@@ -145,7 +147,7 @@ class InstalledFence:
         # Removing a drop-in and reloading systemd does not change the
         # environment of an already-running Controller or Worker.
         for _, pid, _ in inventory[2]:
-            entries = (Path("/proc") / str(pid) / "environ").read_bytes().split(b"\\0")
+            entries = (Path("/proc") / str(pid) / "environ").read_bytes().split(b"\0")
             for entry in entries:
                 key, _, value = entry.partition(b"=")
                 if ((key == b"CAPIVARA_SERVERPACK_MIGRATION_MODE"
