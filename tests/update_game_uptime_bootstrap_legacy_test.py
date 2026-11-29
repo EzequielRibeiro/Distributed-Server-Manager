@@ -200,6 +200,58 @@ class LegacyContractTest(unittest.TestCase):
         with self.assertRaisesRegex(bootstrap.Blocked, "uncovered_legacy_unit:dsm-extra-mutation"):
             fence._installed_units(bootstrap.legacy.CONTROLLER_SERVICES)
 
+    def test_reviewed_worker_dropins_are_pinned_and_unknown_or_changed_block(self):
+        legacy = bootstrap.legacy
+        with tempfile.TemporaryDirectory() as temp:
+            units = Path(temp)
+            unit = "dsm-dashboard-worker.service"
+            folder = units / (unit + ".d")
+            folder.mkdir(mode=0o755)
+            fragment = units / unit
+            fragment.write_bytes(b"fixture")
+            profiles = {
+                "40-hybrid-backup-restore.conf":
+                    "Environment=CAPIVARA_BACKUP_RESTORE_UNIT_TEMPLATE=dsm-hybrid-agent-backup-restore@{command_id}.service",
+                "45-hybrid-native-command.conf":
+                    "Environment=CAPIVARA_NATIVE_COMMAND_UNIT_TEMPLATE=dsm-hybrid-agent-native-command@{command_id}.service",
+                "30-backup-retention.conf": "Environment=DSM_TRACKED_BACKUP_RETENTION_ENABLED=1",
+            }
+            for name, value in profiles.items():
+                (folder / name).write_text("[Service]\\n" + value + "\\n")
+            def show(*args):
+                return "\\n".join(("LoadState=loaded", "FragmentPath=" + str(fragment),
+                    "NeedDaemonReload=no", "KillMode=control-group",
+                    "DropInPaths=" + " ".join(str(p) for p in sorted(folder.glob("*.conf")))))
+            scope = SimpleNamespace(_systemd_read=show,
+                _mutator_bytes=lambda path, owner=None: (path.read_bytes(), path.stat().st_ctime_ns))
+            fence = legacy.InstalledFence("controller", (scope, None, None, None, None, None), ROOT, {})
+            # CI runs unprivileged; only the directory owner observation is
+            # substituted. The real bytes and inode identities are checked.
+            original = Path.lstat
+            def lstat(path):
+                info = original(path)
+                if path == folder:
+                    return SimpleNamespace(st_mode=info.st_mode, st_uid=0)
+                return info
+            with patch.object(legacy, "UNITS", units), patch.object(Path, "lstat", lstat):
+                first = fence._unit(unit, b"fixture")
+                self.assertEqual(len(first), 3)
+                extra = folder / "70-workshop-update-detection.conf"
+                extra.write_text("[Service]\\nEnvironment=DSM_WORKSHOP_UPDATE_DETECTION_ENABLED=1\\n")
+                self.assertNotEqual(first, fence._unit(unit, b"fixture"))
+                extra.write_text("[Service]\\nExecStart=/bin/false\\n")
+                with self.assertRaisesRegex(bootstrap.Blocked, "unverified_rc12_dropin"):
+                    fence._unit(unit, b"fixture")
+                extra.unlink()
+                unknown = folder / "99-unknown.conf"
+                unknown.touch()
+                with self.assertRaisesRegex(bootstrap.Blocked, "unverified_rc12_controller_unit"):
+                    fence._unit(unit, b"fixture")
+                unknown.unlink()
+                (folder / "60-minecraft005-migration.conf").touch()
+                with self.assertRaisesRegex(bootstrap.Blocked, "migration_requires_review"):
+                    fence._unit(unit, b"fixture")
+
     @unittest.skipUnless(shutil.which("node"), "Node is required for the polkit rule fixture")
     def test_rc12_direct_systemd_admission_rule(self):
         source = ROOT / "update-manager/game-uptime-bootstrap-polkit.rules"

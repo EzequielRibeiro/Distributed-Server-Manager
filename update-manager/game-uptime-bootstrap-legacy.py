@@ -2,6 +2,8 @@
 
 from contextlib import ExitStack, contextmanager
 import fcntl
+import grp
+import stat
 import hashlib
 import json
 import os
@@ -69,34 +71,88 @@ class InstalledFence:
                 "DropInPaths=", "NeedDaemonReload=no",
             } or self.scope._mutator_bytes(UNITS / unit, owner=0)[0] != expected:
                 raise BootstrapBlocked("unverified_legacy_path:" + unit)
-        elif unit == "dsm-dashboard-worker.service":
-            names = {
-                "40-hybrid-backup-restore.conf": "CAPIVARA_BACKUP_RESTORE_UNIT_TEMPLATE="
-                                                "dsm-hybrid-agent-backup-restore@{command_id}.service",
-                "45-hybrid-native-command.conf": "CAPIVARA_NATIVE_COMMAND_UNIT_TEMPLATE="
-                                                 "dsm-hybrid-agent-native-command@{command_id}.service",
-            }
-            paths = {UNITS / (unit + ".d") / name: value for name, value in names.items()}
-            evidence = self.scope._systemd_read(
-                "show", unit, "--no-pager",
-                "--property=LoadState,FragmentPath,DropInPaths,NeedDaemonReload,KillMode")
-            dropins = next((line for line in evidence.splitlines()
-                            if line.startswith("DropInPaths=")), "")
-            found = set(dropins.removeprefix("DropInPaths=").split())
-            required = {"LoadState=loaded", "FragmentPath=" + str(UNITS / unit),
-                        "NeedDaemonReload=no", "KillMode=control-group", dropins}
-            if (set(evidence.splitlines()) != required
-                    or found != {str(path) for path in paths}
-                    or self.scope._mutator_bytes(UNITS / unit, owner=0)[0] != expected):
-                raise BootstrapBlocked("unverified_rc12_worker_unit_or_dropins")
-            for path, value in paths.items():
-                if self.scope._mutator_bytes(path, owner=0)[0] != (
-                        "[Service]\nEnvironment=" + value + "\n").encode():
-                    raise BootstrapBlocked("unverified_rc12_worker_dropin:" + path.name)
+        elif unit in ("dsm-dashboard.service", "dsm-dashboard-worker.service"):
+            return self._controller_unit(unit, expected)
         else:
             self.scope._effective_mutator_unit(
                 unit.replace("@.", "@dsm928-probe."), UNITS / unit, expected,
                 systemctl=self.scope._systemd_read)
+
+    def _controller_unit(self, unit, expected):
+        # Exact reviewed profiles, not a general-purpose systemd parser.
+        required = {}
+        optional = {}
+        if unit == "dsm-dashboard-worker.service":
+            required = {
+                "40-hybrid-backup-restore.conf":
+                    "Environment=CAPIVARA_BACKUP_RESTORE_UNIT_TEMPLATE=dsm-hybrid-agent-backup-restore@{command_id}.service",
+                "45-hybrid-native-command.conf":
+                    "Environment=CAPIVARA_NATIVE_COMMAND_UNIT_TEMPLATE=dsm-hybrid-agent-native-command@{command_id}.service",
+            }
+            optional = {
+                "20-hybrid-materializer.conf":
+                    'Environment="CAPIVARA_MATERIALIZER_UNIT_TEMPLATE=dsm-hybrid-agent-materialize@{instance_id}.service"',
+                "30-backup-retention.conf": "Environment=DSM_TRACKED_BACKUP_RETENTION_ENABLED=1",
+                "30-capivara-agent-group.conf": "SupplementaryGroups=capivara-agent",
+                "50-journal-access.conf": "SupplementaryGroups=capivara-agent systemd-journal",
+                "70-workshop-update-detection.conf": "Environment=DSM_WORKSHOP_UPDATE_DETECTION_ENABLED=1",
+            }
+        folder = UNITS / (unit + ".d")
+        evidence = self.scope._systemd_read(
+            "show", unit, "--no-pager",
+            "--property=LoadState,FragmentPath,DropInPaths,NeedDaemonReload,KillMode")
+        dropins = next((line for line in evidence.splitlines()
+                        if line.startswith("DropInPaths=")), "")
+        fields = dropins.removeprefix("DropInPaths=").split()
+        found = {Path(path) for path in fields}
+        required_paths = {folder / name for name in required}
+        profiles = {folder / name: value for name, value in {**required, **optional}.items()}
+        if folder / "60-minecraft005-migration.conf" in found:
+            raise BootstrapBlocked("legacy_serverpack_migration_requires_review:" + unit)
+        contract = {"LoadState=loaded", "FragmentPath=" + str(UNITS / unit),
+                    "NeedDaemonReload=no", "KillMode=control-group", dropins}
+        if (not dropins or len(evidence.splitlines()) != len(contract)
+                or set(evidence.splitlines()) != contract
+                or len(fields) != len(found) or not required_paths <= found
+                or not found <= profiles.keys()
+                or self.scope._mutator_bytes(UNITS / unit, owner=0)[0] != expected):
+            raise BootstrapBlocked("unverified_rc12_controller_unit_or_dropins:" + unit)
+        if found:
+            info = folder.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                raise BootstrapBlocked("untrusted_rc12_dropin_directory:" + unit)
+        pins = {}
+        for path in sorted(found):
+            before = path.lstat()
+            content, changed = self.scope._mutator_bytes(path, owner=0)
+            if (content != ("[Service]\\n" + profiles[path] + "\\n").encode()
+                    or path.lstat() != before):
+                raise BootstrapBlocked("unverified_rc12_dropin:" + path.name)
+            entry = profiles[path]
+            if entry.startswith("SupplementaryGroups="):
+                for name in entry.split("=", 1)[1].split():
+                    if grp.getgrnam(name).gr_gid == 0:
+                        raise BootstrapBlocked("privileged_rc12_dropin_group:" + name)
+            pins[str(path)] = [before.st_dev, before.st_ino, before.st_mode,
+                               before.st_uid, changed, hashlib.sha256(content).hexdigest()]
+        if self.scope._systemd_read(
+                "show", unit, "--no-pager",
+                "--property=LoadState,FragmentPath,DropInPaths,NeedDaemonReload,KillMode") != evidence:
+            raise BootstrapBlocked("rc12_dropin_inventory_changed:" + unit)
+        return pins
+
+    def _check_live_migration_disabled(self, inventory):
+        # Removing a drop-in and reloading systemd does not change the
+        # environment of an already-running Controller or Worker.
+        for _, pid, _ in inventory[2]:
+            entries = (Path("/proc") / str(pid) / "environ").read_bytes().split(b"\\0")
+            for entry in entries:
+                key, _, value = entry.partition(b"=")
+                if ((key == b"CAPIVARA_SERVERPACK_MIGRATION_MODE"
+                     and value.strip().lower() not in (b"", b"off", b"disabled"))
+                        or (key == b"CAPIVARA_ENABLE_SERVERPACK_MIGRATION_HOMOLOGATION"
+                            and value.strip().upper() == b"YES")):
+                    raise BootstrapBlocked("legacy_live_serverpack_migration_requires_review")
 
     def _installed_units(self, known):
         patterns = ("dsm-*", "dsm928-*", "capivara-*")
@@ -179,14 +235,16 @@ class InstalledFence:
         helpers = tuple("dsm-hybrid-agent-" + kind + "@.service"
                         for kind in self.scope._HYBRID_HELPERS)
         self._installed_units((*CONTROLLER_SERVICES, *helpers))
+        evidence = {}
         for name in CONTROLLER_SERVICES:
             raw = (self.reference / "systemd" / name).read_bytes()
             # The installer renders the same user/group used by the live unit.
             group = self.scope._systemd_read("show", name, "--property=Group", "--value").strip()
             if not re.fullmatch(r"[A-Za-z0-9_-]*", group):
                 raise BootstrapBlocked("unverified_controller_service_group")
-            self._unit(name, raw.replace(b"{{DSM_USER}}", os.fsencode(account))
+            evidence[name] = self._unit(name, raw.replace(b"{{DSM_USER}}", os.fsencode(account))
                        .replace(b"{{DSM_GROUP}}", os.fsencode(group)))
+        self.controller_unit_evidence = evidence
         return user.pw_uid
 
     def _controller_inventory(self, uid):
@@ -197,6 +255,7 @@ class InstalledFence:
         if not isinstance(hybrid, str) or not hybrid:
             raise BootstrapBlocked("legacy_hybrid_identity_unverified")
         inventory = self.scope._read_installed_controller_agents(None, hybrid, expected_uid=uid)
+        self._check_live_migration_disabled(inventory)
         before = self.identity._controller_identity()
         paths = ("update.sh", "dashboard/server_part22.py", "monitor/alert_engine.py",
                  "dashboard/game_uptime_controller_agent_http_flock.py",
@@ -364,6 +423,7 @@ class InstalledFence:
                         self._check_detached(daemons)
                         return {"daemons": daemons, "mutator_locks": pins,
                                 "remote": remote_checkpoint() if remote_checkpoint else {},
+                                "controller_units": self.controller_unit_evidence if uid is not None else {},
                                 "games": self.coordinator._installed_game_snapshot()}
 
                     yield checkpoint
