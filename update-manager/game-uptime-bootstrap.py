@@ -1,0 +1,554 @@
+#!/usr/bin/env python3
+"""Transactional publication of the reviewed #928 bootstrap snapshots."""
+
+from contextlib import contextmanager
+import argparse
+import ctypes
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import secrets
+import select
+import re
+import shutil
+import stat
+import sys
+import time
+
+HERE = Path(__file__).resolve().parent
+
+
+def _load(filename):
+    spec = importlib.util.spec_from_file_location(
+        filename.replace("-", "_"), HERE / filename)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+stage = _load("game-uptime-bootstrap-stage.py")
+legacy = _load("game-uptime-bootstrap-legacy.py")
+Blocked = legacy.BootstrapBlocked
+
+
+def _sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _sync_file(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _record(path, payload, *, mode=0o600):
+    data = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    fd, temporary = _temporary(path)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fchmod(stream.fileno(), mode)
+            os.fsync(stream.fileno())
+        os.link(temporary, path, follow_symlinks=False)
+    finally:
+        temporary.unlink()
+    _sync_dir(path.parent)
+
+
+def _temporary(path):
+    name = path.with_name("." + path.name + "-" + secrets.token_hex(12))
+    return os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), name
+
+
+def _read(path):
+    stage._trusted(path)
+    if path.stat().st_size > 1048576:
+        raise Blocked("bootstrap_record_too_large:" + path.name)
+    return json.loads(path.read_bytes())
+
+
+def _fingerprint(path):
+    if not os.path.lexists(path):
+        return None
+    directory = stat.S_ISDIR(path.lstat().st_mode)
+    if directory:
+        stage._trusted_tree(path, no_bytecode=True)
+    else:
+        stage._trusted(path)
+    checksum = hashlib.sha256()
+    entries = [path, *sorted(path.rglob("*"))] if directory else [path]
+    for entry in entries:
+        info = entry.lstat()
+        digest = None
+        if stat.S_ISREG(info.st_mode):
+            with entry.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        record = (str(entry.relative_to(path)), info.st_mode, info.st_uid, info.st_gid, digest)
+        checksum.update(json.dumps(record).encode() + b"\n")
+    return checksum.hexdigest()
+
+
+def _durable_copy(source, candidate):
+    if source.is_dir():
+        shutil.copytree(source, candidate)
+        for folder, _, names in os.walk(candidate, topdown=False):
+            for name in names:
+                _sync_file(Path(folder) / name)
+            _sync_dir(folder)
+    else:
+        stage._copy_file(source, candidate)
+        _sync_file(candidate)
+    _sync_dir(candidate.parent)
+    if _fingerprint(source) != _fingerprint(candidate):
+        raise Blocked("bootstrap_stage_copy_mismatch")
+
+
+def _rename(source, destination):
+    if os.path.lexists(destination):
+        raise Blocked("bootstrap_destination_changed:" + destination.name)
+    os.rename(source, destination)
+    _sync_dir(destination.parent)
+
+
+def _exchange(one, two):
+    # Both paths are on the same filesystem. Keep a live name visible even
+    # while updating a directory another service may already reference.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renameat2(-100, os.fsencode(one), -100, os.fsencode(two), 2) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+    _sync_dir(one.parent)
+
+
+class Bootstrap:
+    def __init__(self, root, hold, pending, fence, stage_inputs, destinations,
+                 *, boot_id, clock=time.time):
+        self.root = root
+        self.hold = hold
+        self.pending = pending
+        self.fence = fence
+        self.stage_inputs = stage_inputs
+        self.destinations = destinations
+        self.boot_id = boot_id
+        self.clock = clock
+
+    def _open(self, role, *, create=False):
+        request_path = self.root / "request.json"
+        if not request_path.exists():
+            if not create:
+                raise Blocked("bootstrap_prepare_required")
+            if self.hold.parent.stat().st_mode & 0o001 == 0:
+                raise Blocked("bootstrap_hold_directory_not_searchable")
+            if self.pending.parent.stat().st_mode & 0o001 == 0:
+                raise Blocked("bootstrap_pending_directory_not_searchable")
+            if os.path.lexists(self.pending) or os.path.lexists(self.hold):
+                raise Blocked("existing_maintenance_requires_review")
+            issued = int(self.clock())
+            _record(request_path, {
+                "kind": "DSM928LegacyBootstrap", "role": role, "boot": self.boot_id(),
+                "transaction_id": secrets.token_hex(16), "issued_at": issued,
+                "expires_at": issued + 900,
+            })
+        request = _read(request_path)
+        if (request["role"] != role or request["boot"] != self.boot_id()
+                or request["kind"] != "DSM928LegacyBootstrap"):
+            raise Blocked("bootstrap_role_or_boot_changed")
+        hold = {"kind": "CapivaraDSMNoDrainMaintenanceHold", "schema_version": 1,
+                **{key: request[key] for key in ("transaction_id", "issued_at", "expires_at")}}
+        terminal = self.root / "terminal.json"
+        if terminal.exists():
+            return request, hold
+        if create and not (self.root / "prepared.json").exists():
+            if not os.path.lexists(self.pending):
+                _record(self.pending, request)
+            if _read(self.pending) != request:
+                raise Blocked("bootstrap_pending_ownership_changed")
+            if not os.path.lexists(self.hold):
+                _record(self.hold, hold, mode=0o644)
+        self._check_gate(request, hold)
+        return request, hold
+
+    def _check_gate(self, request, hold):
+        if (request["boot"] != self.boot_id() or _read(self.pending) != request
+                or _read(self.hold) != hold or stat.S_IMODE(self.hold.stat().st_mode) != 0o644):
+            raise Blocked("bootstrap_admission_evidence_changed")
+
+    def _paths(self, name, tx):
+        destination = self.destinations[name]
+        stage._trusted(destination.parent, directory=True)
+        return (destination, destination.with_name("." + destination.name + ".incoming-" + tx),
+                destination.with_name("." + destination.name + ".backup-" + tx))
+
+    def _prepare(self, role, request, hold, checkpoint):
+        prepared_path = self.root / "prepared.json"
+        if prepared_path.exists():
+            result = _read(prepared_path)
+            if result["witness"] != checkpoint():
+                raise Blocked("bootstrap_quiescence_witness_changed")
+            return result
+        witness = checkpoint()
+        sources, proof = self.stage_inputs(role, self.root)
+        if sources.keys() != self.destinations.keys():
+            raise Blocked("bootstrap_publication_inventory_mismatch")
+        entries = {}
+        for name, source in sources.items():
+            destination, candidate, backup = self._paths(name, request["transaction_id"])
+            before, after = _fingerprint(destination), _fingerprint(source)
+            if os.path.lexists(backup) or after is None:
+                raise Blocked("bootstrap_publication_input_invalid:" + name)
+            if before != after:
+                if not os.path.lexists(candidate):
+                    _durable_copy(source, candidate)
+                if _fingerprint(candidate) != after:
+                    raise Blocked("bootstrap_staged_candidate_changed:" + name)
+            entries[name] = {"before": before, "after": after}
+        self._check_gate(request, hold)
+        if checkpoint() != witness:
+            raise Blocked("bootstrap_quiescence_witness_changed")
+        result = {"entries": entries, "proof": proof, "witness": witness}
+        _record(prepared_path, result)
+        return result
+
+    def _publication(self, request, prepared, checkpoint, *, rollback):
+        if set(prepared["entries"]) != set(self.destinations):
+            raise Blocked("bootstrap_publication_inventory_changed")
+        names = list(self.destinations)
+        for name in reversed(names) if rollback else names:
+            checkpoint()
+            destination, candidate, backup = self._paths(name, request["transaction_id"])
+            entry = prepared["entries"][name]
+            before, after = entry["before"], entry["after"]
+            state = tuple(_fingerprint(path) for path in (destination, candidate, backup))
+            if before == after:
+                if state != (before, None, None):
+                    raise Blocked("bootstrap_unchanged_entry_drift:" + name)
+                continue
+            original = (before, after, None)
+            exchanged = (after, before, None)
+            applied = (after, None, before)
+            restoring = (before, None, after)
+            if state not in (original, exchanged, applied, restoring):
+                raise Blocked("bootstrap_entry_has_unrecorded_state:" + name)
+            if rollback:
+                if state == applied:
+                    if before is None:
+                        _rename(destination, candidate)
+                    else:
+                        _exchange(backup, destination)
+                        _rename(backup, candidate)
+                elif state == exchanged:
+                    _exchange(candidate, destination)
+                elif state == restoring:
+                    _rename(backup, candidate)
+                expected = original
+            else:
+                if state != original:
+                    raise Blocked("bootstrap_apply_entry_not_original:" + name)
+                if before is None:
+                    _rename(candidate, destination)
+                else:
+                    _exchange(candidate, destination)
+                    _rename(candidate, backup)
+                expected = applied
+            if tuple(_fingerprint(path) for path in (destination, candidate, backup)) != expected:
+                raise Blocked("bootstrap_publication_verification_failed:" + name)
+        checkpoint()
+
+    def _release(self, request, hold):
+        for path, expected in ((self.hold, hold), (self.pending, request)):
+            if os.path.lexists(path):
+                if _read(path) != expected:
+                    raise Blocked("bootstrap_refuses_to_clear_foreign_marker:" + path.name)
+                path.unlink()
+                _sync_dir(path.parent)
+
+    def run(self, role, phase, *, wait=0):
+        with self.fence.update_mutex() as updater:
+            request, hold = self._open(role, create=phase == "prepare")
+            terminal = self.root / "terminal.json"
+            if terminal.exists():
+                if phase != "recover":
+                    raise Blocked("bootstrap_already_terminal")
+                result = _read(terminal)
+                updater()
+                self._release(request, hold)
+                return result
+
+            with self.fence.drained(wait) as observe:
+                def checkpoint():
+                    updater()
+                    self._check_gate(request, hold)
+                    # Normalize tuples returned by the existing inventories.
+                    witness = observe()
+                    if phase in ("prepare", "apply") and any(
+                            item["expires_at"] <= self.clock()
+                            for item in witness.get("remote", {}).values()):
+                        raise Blocked("standalone_bootstrap_prepare_expired")
+                    return json.loads(json.dumps(witness, sort_keys=True))
+
+                prepared_path = self.root / "prepared.json"
+                intent = self.root / "apply.json"
+                if phase == "prepare":
+                    if intent.exists() or not request["issued_at"] <= self.clock() < request["expires_at"]:
+                        raise Blocked("bootstrap_apply_intent_or_expired_prepare")
+                    self._prepare(role, request, hold, checkpoint)
+                    return {"phase": "prepared", "transaction_id": request["transaction_id"],
+                            "live_no_drain_authorized": False}
+
+                if phase == "apply" and (not prepared_path.exists() or intent.exists()):
+                    raise Blocked("bootstrap_apply_requires_fresh_prepare")
+
+                if prepared_path.exists():
+                    prepared = _read(prepared_path)
+
+                    def pinned_checkpoint():
+                        if phase == "apply" and not request["issued_at"] <= self.clock() < request["expires_at"]:
+                            raise Blocked("bootstrap_apply_window_expired")
+                        if checkpoint() != prepared["witness"]:
+                            raise Blocked("bootstrap_quiescence_witness_changed")
+
+                    pinned_checkpoint()
+                    if phase == "apply":
+                        _record(intent, request)
+                        self._publication(request, prepared, pinned_checkpoint, rollback=False)
+                    elif intent.exists():
+                        if _read(intent) != request:
+                            raise Blocked("bootstrap_apply_intent_changed")
+                        self._publication(request, prepared, pinned_checkpoint, rollback=True)
+                elif intent.exists():
+                    raise Blocked("bootstrap_prepared_record_missing")
+                else:
+                    checkpoint()
+
+                result = {"phase": "applied" if phase == "apply" else "recovered",
+                          "transaction_id": request["transaction_id"],
+                          "live_no_drain_authorized": False}
+                _record(terminal, result)
+                updater()
+                self._release(request, hold)
+                return result
+
+
+    def serve_witness(self, ssh, protocol):
+        raw = ssh._root_file(ssh.LOCAL_ID, 192)
+        agent = raw.decode("ascii").removesuffix("\n")
+        config = Path("/etc/capivara-agent/agent.json")
+        actual = self.fence.scope._mutator_bytes(config)[0]
+        if (not ssh._ID.fullmatch(agent) or raw != (agent + "\n").encode("ascii")
+                or json.loads(actual).get("agent_id") != agent):
+            raise Blocked("standalone_bootstrap_identity_mismatch")
+        with self.fence.update_mutex() as updater:
+            request, hold = self._open("agent")
+            prepared = _read(self.root / "prepared.json")
+            if (self.root / "apply.json").exists() or (self.root / "terminal.json").exists():
+                raise Blocked("standalone_bootstrap_prepare_not_retained")
+            with self.fence.drained(0) as observe:
+                protocol._session_write(1, {
+                    "protocol": "dsm928-bootstrap-witness-v1",
+                    "status": "authenticated_endpoint_ready", "agent_id": agent,
+                    "live_no_drain_authorized": False,
+                }, time.monotonic() + 5)
+                while select.select([0], [], [], 120)[0]:
+                    try:
+                        message = protocol._session_read(0, time.monotonic() + 5)
+                    except protocol.HoldPreparationBlocked as exc:
+                        if str(exc) == "agent_session_disconnected":
+                            return
+                        raise
+                    challenge = message.get("challenge")
+                    if (set(message) != {"challenge"} or type(challenge) is not str
+                            or not re.fullmatch(r"[0-9a-f]{32}", challenge)):
+                        raise Blocked("invalid_bootstrap_witness_challenge")
+                    updater()
+                    self._check_gate(request, hold)
+                    witness = json.dumps(observe(), sort_keys=True)
+                    if json.loads(witness) != prepared["witness"]:
+                        raise Blocked("standalone_bootstrap_witness_changed")
+                    protocol._session_write(1, {
+                        "challenge": challenge, "agent_id": agent,
+                        "transaction_id": request["transaction_id"], "proof": prepared["proof"],
+                        "witness_sha256": hashlib.sha256(witness.encode()).hexdigest(),
+                        "expires_at": request["expires_at"],
+                    }, time.monotonic() + 5)
+
+
+def _verified_reference(review, role):
+    reference = legacy.STATE / ("bootstrap-legacy-" + role)
+    version, commit = legacy.LEGACY[role]
+    stage._trusted_tree(reference, no_bytecode=True)
+    proof = review._verify_fixed_artifact(reference / "payload", reference)
+    if (proof["verified_release_commit"] != commit
+            or (reference / "payload/version").read_text().strip() != version):
+        raise Blocked("unsupported_legacy_release")
+    root = legacy.CONTROLLER if role == "controller" else legacy.AGENT
+    stage._trusted(root, directory=True)
+    marker = root / ("version" if role == "controller" else "VERSION")
+    stage._trusted(marker)
+    if marker.read_text().strip() != version:
+        raise Blocked("installed_legacy_version_mismatch")
+    return reference
+
+
+@contextmanager
+def _installed_runtime():
+    runtime = HERE.parent / "agents/linux/runtime"
+    stage._trusted_tree(runtime, no_bytecode=True)
+    sys.path.insert(0, str(runtime))
+    try:
+        import game_uptime_hold_coordinator as coordinator
+        import game_uptime_privileged_flock as privileged
+        import game_uptime_finalization_flock as finalization
+        import game_uptime_ssh_transport as ssh
+        yield (_load("game-uptime-local-scope-lease.py"),
+               _load("game-uptime-live-daemon-identity.py"),
+               coordinator, privileged, finalization, ssh)
+    finally:
+        sys.path.remove(str(runtime))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("phase", choices=("prepare", "apply", "recover", "admin-topology", "install-admin-gate", "witness"))
+    parser.add_argument("role", choices=legacy.LEGACY)
+    args = parser.parse_args()
+    if os.geteuid() != 0 or not (sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode):
+        parser.exit(2, "Use root and python3 -I -S -B from independently audited source.\n")
+    os.environ.clear()
+    os.environ.update(PATH="/usr/bin:/bin", LANG="C.UTF-8")
+    try:
+        for root in (HERE, legacy.STATE, legacy.LIBEXEC, legacy.RUNTIME):
+            for path in (*reversed(root.parents), root):
+                stage._trusted(path, directory=True)
+        if args.phase == "install-admin-gate":
+            for path in (legacy.POLICY.parent.parent, legacy.POLICY.parent):
+                stage._trusted(path, directory=True)
+            stage._trusted(legacy.POLICY_SOURCE)
+            if not os.path.lexists(legacy.POLICY):
+                stage._copy_file(legacy.POLICY_SOURCE, legacy.POLICY, mode=0o644)
+                _sync_file(legacy.POLICY)
+                _sync_dir(legacy.POLICY.parent)
+            stage._trusted(legacy.POLICY)
+            if legacy.POLICY.read_bytes() != legacy.POLICY_SOURCE.read_bytes():
+                raise Blocked("independent_systemd_admission_policy_differs")
+            return 0
+        review = _load("game-uptime-operational-release-review.py")
+        reference = _verified_reference(review, args.role)
+        with _installed_runtime() as modules:
+            proof = (None if args.phase in ("admin-topology", "install-admin-gate", "witness")
+                     else review.verify_reviewed_artifact(stage.REVIEWED / "payload"))
+            fence = legacy.InstalledFence(args.role, modules, reference, proof)
+            if args.phase == "admin-topology":
+                if args.role != "controller":
+                    raise Blocked("topology_requires_legacy_controller")
+                import game_uptime_maintenance_hold as hold
+                import subprocess
+
+                relative = Path("systemd/controller-service-topology.sh")
+                with fence.privileged.shared_privileged_helper_lock(enabled=True):
+                    if hold.observe()["active"] is not False:
+                        raise Blocked("administrative_topology_admission_closed")
+                    if (fence.scope._mutator_bytes(legacy.CONTROLLER / relative)[0]
+                            != fence.scope._mutator_bytes(reference / "payload" / relative, owner=0)[0]):
+                        raise Blocked("administrative_topology_source_changed")
+                    return subprocess.run(("/bin/bash", str(legacy.CONTROLLER / relative)),
+                                          check=False, cwd="/").returncode
+
+            fence.verify_policy_file()
+            work = legacy.STATE / ("bootstrap-" + args.role)
+            if args.phase == "prepare":
+                work.mkdir(mode=0o700, exist_ok=True)
+                _sync_dir(work.parent)
+            stage._trusted(work, directory=True)
+            if stat.S_IMODE(work.stat().st_mode) != 0o700:
+                raise Blocked("bootstrap_transaction_storage_not_private")
+            destinations = {"agent": legacy.LIBEXEC / "capivara-dsm-928-agent"}
+            if args.role == "controller":
+                destinations = {
+                    "updater": legacy.LIBEXEC / "capivara-dsm-928-updater",
+                    "installed-baseline": legacy.STATE / "installed-baseline",
+                    "supervisor-versions": legacy.STATE / "supervisor-versions",
+                }
+
+            def stage_inputs(role, root):
+                version = (stage.REVIEWED / "payload/version").read_text().strip()
+                bundle = root / "bundle"
+                bundle.mkdir(mode=0o700, exist_ok=True)
+                if not any(bundle.iterdir()):
+                    stage._stage_bundle(stage.REVIEWED, bundle, version=version,
+                                        commit=proof["verified_release_commit"],
+                                        digest=proof["verified_archive_sha256"])
+                else:
+                    # A partially staged or unverified bundle stays private.
+                    stage._trusted_tree(bundle, no_bytecode=True)
+                verification = review._verify_fixed_artifact(
+                    bundle / "installed-baseline/payload", bundle / "installed-baseline")
+                if verification != proof:
+                    raise Blocked("staged_bootstrap_package_mismatch")
+                payload = bundle / "installed-baseline/payload"
+                for name in ("agents", "dashboard", "systemd", "update-manager"):
+                    if _fingerprint(bundle / "updater" / name) != _fingerprint(payload / name):
+                        raise Blocked("staged_updater_snapshot_mismatch:" + name)
+                for name in stage.MODULES:
+                    if ((bundle / "agent" / name).read_bytes()
+                            != (payload / "agents/linux/runtime" / name).read_bytes()):
+                        raise Blocked("staged_agent_snapshot_mismatch:" + name)
+                if set(path.name for path in (bundle / "agent").iterdir()) != set(stage.MODULES):
+                    raise Blocked("staged_agent_snapshot_inventory_changed")
+                sources = {name: bundle / name for name in destinations}
+                if role == "controller":
+                    sources["installed-baseline"] = reference
+                    versions = root / "supervisor-publication"
+                    if not versions.exists():
+                        previous = destinations["supervisor-versions"]
+                        if os.path.lexists(previous):
+                            stage._trusted_tree(previous, no_bytecode=True)
+                            shutil.copytree(previous, versions)
+                        else:
+                            versions.mkdir(mode=0o755)
+                        supervisor = _load("game-uptime-supervisor-stage.py")
+                        source = payload / "agents/linux/runtime/console_supervisor.py"
+                        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+                        supervisor.stage_supervisor(source, versions, expected_sha256=digest)
+                        pin = versions / "active-pin.json"
+                        if pin.exists():
+                            stage._trusted(pin)
+                            pin.unlink()
+                        _record(pin, {"sha256": digest}, mode=0o644)
+                    source = payload / "agents/linux/runtime/console_supervisor.py"
+                    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+                    if (_read(versions / "active-pin.json") != {"sha256": digest}
+                            or hashlib.sha256((versions / ("console-supervisor-" + digest + ".py"))
+                                              .read_bytes()).hexdigest() != digest):
+                        raise Blocked("staged_supervisor_pin_mismatch")
+                    sources["supervisor-versions"] = versions
+                return sources, proof
+
+            coordinator = Bootstrap(
+                work, modules[2].HOLD_PATH, modules[2].PENDING_PATH,
+                fence, stage_inputs, destinations,
+                boot_id=lambda: Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+            if args.phase == "witness":
+                if args.role != "agent":
+                    raise Blocked("bootstrap_witness_requires_standalone_agent")
+                coordinator.serve_witness(modules[-1], modules[2])
+                return 0
+            if args.phase == "apply" and _read(work / "prepared.json")["proof"] != proof:
+                raise Blocked("reviewed_bootstrap_artifact_changed")
+            result = coordinator.run(args.role, args.phase, wait=45 if args.phase == "prepare" else 0)
+            print(json.dumps(result, sort_keys=True))
+    except (OSError, RuntimeError, ValueError, KeyError) as exc:
+        parser.exit(2, str(exc) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

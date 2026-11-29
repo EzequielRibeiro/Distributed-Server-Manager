@@ -1,0 +1,211 @@
+from contextlib import contextmanager
+import fcntl
+import importlib.util
+import shutil
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location(
+    "dsm928_bootstrap_test", ROOT / "update-manager/game-uptime-bootstrap.py")
+bootstrap = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(bootstrap)
+
+sys.path.insert(0, str(ROOT / "agents/linux/runtime"))
+try:
+    import game_uptime_maintenance_hold as admission
+finally:
+    sys.path.pop(0)
+
+
+class FixtureFence:
+    def __init__(self, root):
+        self.updater = root / "updater.lock"
+        self.mutator = root / "mutator.lock"
+        for path in (self.updater, self.mutator):
+            path.touch(mode=0o600)
+        self.blocker = None
+        self.generation = 1
+
+    @contextmanager
+    def _exclusive(self, path):
+        with path.open("rb") as entry:
+            try:
+                fcntl.flock(entry, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise bootstrap.Blocked("legacy_mutator_active_or_lock_unverified") from exc
+            yield
+
+    @contextmanager
+    def update_mutex(self):
+        with self._exclusive(self.updater):
+            yield lambda: None
+
+    @contextmanager
+    def drained(self, wait):
+        with self._exclusive(self.mutator):
+            def snapshot():
+                if self.blocker:
+                    raise bootstrap.Blocked(self.blocker)
+                return {"games": (("fixture-game.service", 123),),
+                        "daemons": {"generation": self.generation},
+                        "queues": {}}
+            yield snapshot
+
+
+class BootstrapTest(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        runtime = self.root / "runtime"
+        runtime.mkdir(mode=0o755)
+        data = self.root / "data"
+        data.mkdir(mode=0o755)
+        work = self.root / "transaction"
+        work.mkdir(mode=0o700)
+        self.hold, self.pending = runtime / "hold", data / "pending"
+        self.work = work
+        self.fence = FixtureFence(data)
+        self.source = data / "source"
+        self.source.mkdir(mode=0o755)
+        (self.source / "payload").write_text("candidate")
+        (self.source / "payload").chmod(0o644)
+        self.destination = data / "installed"
+        self.destination.mkdir(mode=0o755)
+        (self.destination / "payload").write_text("original")
+        (self.destination / "payload").chmod(0o644)
+        self.now = 1000
+        self.runner = bootstrap.Bootstrap(
+            work, self.hold, self.pending, self.fence,
+            lambda *_: ({"snapshot": self.source}, {"review": "fixture"}),
+            {"snapshot": self.destination}, boot_id=lambda: "fixture",
+            clock=lambda: self.now)
+
+    def blocked_admission(self):
+        return admission.observe(
+            path=self.hold, pending_path=self.pending, trusted_uid=self.root.stat().st_uid,
+            now=self.now)["active"]
+
+    def run_phase(self, phase):
+        return self.runner.run("agent", phase)
+
+    def start_mutator(self):
+        process = subprocess.Popen(
+            [sys.executable, "-c",
+             "import fcntl, sys; f = open(sys.argv[1]); "
+             "fcntl.flock(f, fcntl.LOCK_SH); print('ready', flush=True); sys.stdin.read()",
+             str(self.fence.mutator)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.wait, 3)
+        self.addCleanup(process.stdin.close)
+        self.assertEqual(process.stdout.readline().strip(), "ready")
+        return process
+
+    def test_active_mutator_blocks_even_with_empty_queues_then_can_finish(self):
+        process = self.start_mutator()
+        with self.assertRaisesRegex(bootstrap.Blocked, "mutator_active"):
+            self.run_phase("prepare")
+        self.assertTrue(self.blocked_admission())
+        with self.assertRaisesRegex(bootstrap.Blocked, "mutator_active"):
+            self.run_phase("apply")
+        self.assertFalse((self.work / "apply.json").exists())
+        self.assertEqual((self.destination / "payload").read_text(), "original")
+        process.stdin.close()
+        self.assertEqual(process.wait(3), 0)
+        self.assertEqual(self.run_phase("prepare")["phase"], "prepared")
+        self.assertEqual(self.run_phase("apply")["phase"], "applied")
+        self.assertEqual((self.destination / "payload").read_text(), "candidate")
+        self.assertFalse(self.blocked_admission())
+
+    def test_reacquisition_and_unknown_mutators_block_apply(self):
+        self.run_phase("prepare")
+        self.fence.blocker = "uncovered_legacy_unit:new-mutator.service"
+        with self.assertRaisesRegex(bootstrap.Blocked, "uncovered"):
+            self.run_phase("apply")
+        self.fence.blocker = None
+        self.fence.generation += 1
+        with self.assertRaisesRegex(bootstrap.Blocked, "witness_changed"):
+            self.run_phase("apply")
+        self.assertTrue(self.blocked_admission())
+        self.assertFalse((self.work / "apply.json").exists())
+
+    def test_recover_after_exchange_before_backup_rename(self):
+        self.run_phase("prepare")
+        with patch.object(bootstrap, "_rename", side_effect=OSError("interrupted")):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                self.run_phase("apply")
+        self.assertEqual((self.destination / "payload").read_text(), "candidate")
+        self.assertTrue(self.blocked_admission())
+        with self.assertRaisesRegex(bootstrap.Blocked, "requires_fresh_prepare"):
+            self.run_phase("apply")
+        self.now += 901
+        self.assertEqual(self.run_phase("recover")["phase"], "recovered")
+        self.assertEqual((self.destination / "payload").read_text(), "original")
+        self.assertFalse(self.blocked_admission())
+        self.assertEqual(self.run_phase("recover")["phase"], "recovered")
+
+    def test_pending_marker_blocks_after_runtime_hold_is_lost(self):
+        self.run_phase("prepare")
+        self.hold.unlink()
+        self.assertTrue(self.blocked_admission())
+        with self.assertRaises(FileNotFoundError):
+            self.run_phase("apply")
+        self.assertTrue(self.pending.exists())
+
+
+class LegacyContractTest(unittest.TestCase):
+    def test_unknown_installed_unit_fails_even_with_empty_live_listing(self):
+        scope = SimpleNamespace(_systemd_read=lambda verb, *_: (
+            "dsm-extra-mutation.service disabled -\n" if verb == "list-unit-files" else ""))
+        fence = bootstrap.legacy.InstalledFence(
+            "controller", (scope, None, None, None, None, None), ROOT, {})
+        with self.assertRaisesRegex(bootstrap.Blocked, "uncovered_legacy_unit:dsm-extra-mutation"):
+            fence._installed_units(bootstrap.legacy.CONTROLLER_SERVICES)
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required for the polkit rule fixture")
+    def test_rc12_direct_systemd_admission_rule(self):
+        source = ROOT / "update-manager/game-uptime-bootstrap-polkit.rules"
+        program = """
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+let rule, held = false;
+const polkit = {
+    addRule: callback => { rule = callback; },
+    Result: {YES: 'yes', NO: 'no'},
+    spawn: args => {
+        const script = args[2];
+        assert.ok(script.includes('no-drain-pending.json'));
+        assert.ok(script.includes('no-drain-maintenance.json'));
+        if (held) throw Error('marker exists');
+    }
+};
+vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), {polkit});
+function check(unit, verb, user = 'dsm') {
+    const values = {unit, verb};
+    return rule({id: 'org.freedesktop.systemd1.manage-units',
+                 lookup: name => values[name]}, {user});
+}
+const game = 'capivara-instance-dayz-002.service';
+const probe = 'dsm928-bootstrap-policy-probe.service';
+assert.equal(check(game, 'stop'), undefined);
+assert.equal(check(probe, 'dsm928-bootstrap-probe'), 'no');
+held = true;
+assert.equal(check(game, 'stop'), 'no');
+assert.equal(check(game, 'restart'), 'no');
+assert.equal(check('capivara-agent-materialize@dayz-002.service', 'start'), 'no');
+assert.equal(check('dsm-hybrid-agent-native-command@dayz-002.service', 'start'), 'no');
+assert.equal(check(probe, 'dsm928-bootstrap-probe'), 'yes');
+assert.equal(check('ssh.service', 'restart'), undefined);
+"""
+        subprocess.run(["node", "-e", program, str(source)], check=True, timeout=10)
+
+
+if __name__ == "__main__":
+    unittest.main()

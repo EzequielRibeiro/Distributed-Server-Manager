@@ -1,0 +1,370 @@
+"""Installed rc.9/rc.12 bootstrap admission and discovery."""
+
+from contextlib import ExitStack, contextmanager
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import subprocess
+import time
+
+STATE = Path("/var/lib/capivara-dsm-928")
+RUNTIME = Path("/run/capivara-dsm")
+LIBEXEC = Path("/usr/local/libexec")
+CONTROLLER = Path("/opt/dsm")
+AGENT = Path("/opt/capivara-agent")
+UNITS = Path("/etc/systemd/system")
+LEGACY = {
+    "controller": ("2.0.133-rc.12", "0e943acf5e988244f7891a4ba3ab569c35ed1b21"),
+    "agent": ("2.0.133-rc.9", "ae347f69bc359458b6ad06e4ebd0e29d071e6b54"),
+}
+AGENT_MANIFEST_SHA256 = "3d0e40a83f35559cd2ebbffb87ef8ec5b0634a537d797a395bdbd5b609cb4aaa"
+AGENT_SELECTORS = {
+    b"CAPIVARA_BACKUP_CREATE_UNIT_TEMPLATE": b"capivara-agent-backup-create@{command_id}.service",
+    b"CAPIVARA_BACKUP_RESTORE_UNIT_TEMPLATE": b"capivara-agent-backup-restore@{command_id}.service",
+}
+AGENT_SERVICES = (
+    "capivara-agent.service", "capivara-agent-console-reader.service",
+    "capivara-agent-runtime-identity.service", "capivara-agent-update.path",
+    "capivara-agent-update.service", "capivara-agent-uninstall.path",
+    "capivara-agent-uninstall.service", "capivara-agent-backup-create@.service",
+    "capivara-agent-backup-restore@.service", "capivara-agent-firewall@.service",
+    "capivara-agent-materialize@.service",
+)
+CONTROLLER_SERVICES = (
+    "dsm-dashboard.service", "dsm-dashboard-worker.service", "dsm-alert-engine.service",
+    "dsm-controller-log-reader.service", "dsm-controller-service-topology.service",
+)
+# These units are static definitions which may exist but must be inactive.
+INACTIVE_CONTROLLER_SERVICES = {
+    "dsm-watchdog.service", "dsm928-wire-replay.socket", "dsm928-wire-replay@.service",
+}
+POLICY = Path("/etc/polkit-1/rules.d/00-capivara-dsm-bootstrap.rules")
+POLICY_SOURCE = Path(__file__).with_name("game-uptime-bootstrap-polkit.rules")
+FINALIZER = Path("/run/capivara-agent-uninstall-finalize.sh")
+
+
+class BootstrapBlocked(RuntimeError):
+    pass
+
+
+class InstalledFence:
+    def __init__(self, role, modules, reference, proof):
+        self.role = role
+        (self.scope, self.identity, self.coordinator, self.privileged,
+         self.finalization, self.ssh) = modules
+        self.reference = reference / "payload"
+        self.proof = proof
+
+    def _unit(self, unit, expected):
+        if unit.endswith(".path"):
+            probe = self.scope._systemd_read(
+                "show", unit, "--no-pager",
+                "--property=LoadState,FragmentPath,DropInPaths,NeedDaemonReload")
+            if set(probe.splitlines()) != {
+                "LoadState=loaded", "FragmentPath=" + str(UNITS / unit),
+                "DropInPaths=", "NeedDaemonReload=no",
+            } or self.scope._mutator_bytes(UNITS / unit, owner=0)[0] != expected:
+                raise BootstrapBlocked("unverified_legacy_path:" + unit)
+        elif unit == "dsm-dashboard-worker.service":
+            names = {
+                "40-hybrid-backup-restore.conf": "CAPIVARA_BACKUP_RESTORE_UNIT_TEMPLATE="
+                                                "dsm-hybrid-agent-backup-restore@{command_id}.service",
+                "45-hybrid-native-command.conf": "CAPIVARA_NATIVE_COMMAND_UNIT_TEMPLATE="
+                                                 "dsm-hybrid-agent-native-command@{command_id}.service",
+            }
+            paths = {UNITS / (unit + ".d") / name: value for name, value in names.items()}
+            evidence = self.scope._systemd_read(
+                "show", unit, "--no-pager",
+                "--property=LoadState,FragmentPath,DropInPaths,NeedDaemonReload,KillMode")
+            dropins = next((line for line in evidence.splitlines()
+                            if line.startswith("DropInPaths=")), "")
+            found = set(dropins.removeprefix("DropInPaths=").split())
+            required = {"LoadState=loaded", "FragmentPath=" + str(UNITS / unit),
+                        "NeedDaemonReload=no", "KillMode=control-group", dropins}
+            if (set(evidence.splitlines()) != required
+                    or found != {str(path) for path in paths}
+                    or self.scope._mutator_bytes(UNITS / unit, owner=0)[0] != expected):
+                raise BootstrapBlocked("unverified_rc12_worker_unit_or_dropins")
+            for path, value in paths.items():
+                if self.scope._mutator_bytes(path, owner=0)[0] != (
+                        "[Service]\nEnvironment=" + value + "\n").encode():
+                    raise BootstrapBlocked("unverified_rc12_worker_dropin:" + path.name)
+        else:
+            self.scope._effective_mutator_unit(
+                unit.replace("@.", "@dsm928-probe."), UNITS / unit, expected,
+                systemctl=self.scope._systemd_read)
+
+    def _installed_units(self, known):
+        patterns = ("dsm-*", "dsm928-*", "capivara-*")
+        files = self.scope._systemd_read("list-unit-files", "--no-legend", "--no-pager", *patterns)
+        active = self.scope._systemd_read(
+            "list-units", "--no-legend", "--no-pager", "--plain",
+            "--state=active,activating,reloading,deactivating", *patterns)
+        for listing, allowed in ((files, set(known) | INACTIVE_CONTROLLER_SERVICES),
+                                 (active, set(known))):
+            for line in listing.splitlines():
+                fields = line.split()
+                if len(fields) < 2:
+                    raise BootstrapBlocked("unverified_legacy_unit_inventory")
+                unit = re.sub(r"@[^@]+\.service$", "@.service", fields[0])
+                if (unit not in allowed
+                        and not re.fullmatch(r"capivara-instance-[A-Za-z0-9_.-]+\.service", unit)):
+                    raise BootstrapBlocked("uncovered_legacy_unit:" + fields[0])
+
+    def _source_files(self, installed, mapping, starts):
+        latest = 0
+        for relative, expected in mapping.items():
+            actual, changed = self.scope._mutator_bytes(installed / relative)
+            if hashlib.sha256(actual).hexdigest() != expected:
+                raise BootstrapBlocked("legacy_mutator_source_changed:" + relative)
+            latest = max(latest, changed)
+        boot = [line.split()[1] for line in Path("/proc/stat").read_text().splitlines()
+                if line.startswith("btime ")]
+        if len(boot) != 1 or not boot[0].isdecimal():
+            raise BootstrapBlocked("legacy_boot_time_unverified")
+        for start in starts:
+            if int(boot[0]) * 10**9 + start * 10**9 // os.sysconf("SC_CLK_TCK") <= latest:
+                raise BootstrapBlocked("legacy_process_predates_verified_source")
+
+    def _agent(self):
+        before = self.coordinator._installed_agent_daemon_snapshot()
+        manifest = self.scope._mutator_bytes(AGENT / "manifest.json", owner=0)[0]
+        if hashlib.sha256(manifest).hexdigest() != AGENT_MANIFEST_SHA256:
+            raise BootstrapBlocked("unsupported_standalone_rc9_package_manifest")
+        package = json.loads(manifest)["files"]
+        mapping = {name.removeprefix("agent/"): meta["sha256"] for name, meta in package.items()
+                   if name.startswith("agent/") and name.endswith(".py")}
+        installed = set()
+        for directory in ("runtime", "privileged", "updater", "common"):
+            for path in (AGENT / directory).rglob("*"):
+                if path.is_symlink() or path.suffix in (".pyc", ".pyo"):
+                    raise BootstrapBlocked("unverified_standalone_python_import:" + path.name)
+                if path.suffix == ".py":
+                    installed.add(path.relative_to(AGENT).as_posix())
+        if installed != set(mapping):
+            raise BootstrapBlocked("standalone_mutator_source_inventory_mismatch")
+        self._source_files(AGENT, mapping, [before["start_ticks"]])
+        self._installed_units(AGENT_SERVICES)
+        for name in AGENT_SERVICES:
+            expected = (self.reference / "agents/linux/services" / name).read_bytes()
+            if hashlib.sha256(expected).hexdigest() != package["services/" + name]["sha256"]:
+                raise BootstrapBlocked("standalone_unit_contract_differs_from_rc9:" + name)
+            self._unit(name, expected)
+        env = (Path("/proc") / str(before["pid"]) / "environ").read_bytes()
+        seen = set()
+        for item in env.split(b"\0"):
+            key, _, value = item.partition(b"=")
+            if key.startswith(b"CAPIVARA_") and key.endswith(b"_UNIT_TEMPLATE"):
+                if key in seen or AGENT_SELECTORS.get(key) != value:
+                    raise BootstrapBlocked("uncovered_standalone_helper_selector")
+                seen.add(key)
+        if self.coordinator._installed_agent_daemon_snapshot() != before:
+            raise BootstrapBlocked("standalone_daemon_identity_changed")
+        return before
+
+    def _controller(self):
+        account = self.identity._systemd_status("dsm-dashboard.service")["User"]
+        worker = self.identity._systemd_status("dsm-dashboard-worker.service")["User"]
+        if not account or account != worker:
+            raise BootstrapBlocked("controller_worker_account_mismatch")
+        user = pwd.getpwnam(account)
+        self.scope._check_controller_topology_settled()
+        self.scope._check_hybrid_mutators(
+            CONTROLLER, self.reference, UNITS, systemctl=self.scope._systemd_read,
+            identity=self.identity)
+        helpers = tuple("dsm-hybrid-agent-" + kind + "@.service"
+                        for kind in self.scope._HYBRID_HELPERS)
+        self._installed_units((*CONTROLLER_SERVICES, *helpers))
+        for name in CONTROLLER_SERVICES:
+            raw = (self.reference / "systemd" / name).read_bytes()
+            # The installer renders the same user/group used by the live unit.
+            group = self.scope._systemd_read("show", name, "--property=Group", "--value").strip()
+            if not re.fullmatch(r"[A-Za-z0-9_-]*", group):
+                raise BootstrapBlocked("unverified_controller_service_group")
+            self._unit(name, raw.replace(b"{{DSM_USER}}", os.fsencode(account))
+                       .replace(b"{{DSM_GROUP}}", os.fsencode(group)))
+        return user.pw_uid
+
+    def _controller_inventory(self, uid):
+        # Obtain the Hybrid id without accepting any omitted Agent. The
+        # installed reader subsequently verifies the whole active registry.
+        config = CONTROLLER / "runtime/hybrid-agent-state/agent.json"
+        hybrid = json.loads(self.scope._mutator_bytes(config)[0]).get("agent_id")
+        if not isinstance(hybrid, str) or not hybrid:
+            raise BootstrapBlocked("legacy_hybrid_identity_unverified")
+        inventory = self.scope._read_installed_controller_agents(None, hybrid, expected_uid=uid)
+        before = self.identity._controller_identity()
+        paths = ("update.sh", "dashboard/server_part22.py", "monitor/alert_engine.py",
+                 "dashboard/game_uptime_controller_agent_http_flock.py",
+                 "dashboard/game_uptime_controller_mutation_gate.py",
+                 "agents/linux/runtime/game_uptime_maintenance_hold.py",
+                 *(f"dashboard/workers/{name}.py" for name in self.scope.WORKERS
+                   if name != "scheduler_worker"),
+                 "dashboard/workers/scheduler_worker.sh")
+        self._source_files(CONTROLLER, {
+            path: hashlib.sha256((self.reference / path).read_bytes()).hexdigest()
+            for path in paths},
+                           [row[2] for row in inventory[2]])
+        if self.identity._controller_identity() != before:
+            raise BootstrapBlocked("controller_daemon_identity_changed")
+        return inventory
+
+    def verify_policy_file(self):
+        for directory in (POLICY.parent, Path("/usr/share/polkit-1/rules.d")):
+            if any(path.name <= POLICY.name and path != POLICY
+                   for path in directory.glob("*.rules")):
+                raise BootstrapBlocked("unreviewed_preceding_systemd_admission_rule")
+        if (self.scope._mutator_bytes(POLICY, owner=0)[0]
+                != self.scope._mutator_bytes(POLICY_SOURCE, owner=0)[0]):
+            raise BootstrapBlocked("independent_systemd_admission_policy_unverified")
+
+    def _check_policy_loaded(self, daemons, uid):
+        self.verify_policy_file()
+        if self.role == "agent":
+            pid, start, uid = daemons["pid"], daemons["start_ticks"], daemons["uid"]
+        else:
+            _, pid, start = next(row for row in daemons[2] if row[0] == "controller")
+        checks = (
+            ("dsm928-bootstrap-policy-probe.service", "dsm928-bootstrap-probe", 0),
+            ("capivara-instance-dsm928-bootstrap-probe.service", "stop", 1),
+        )
+        for unit, verb, expected in checks:
+            check = subprocess.run(
+                ("/usr/bin/pkcheck", "--action-id", "org.freedesktop.systemd1.manage-units",
+                 "--process", f"{pid},{start},{uid}", "--detail", "unit", unit,
+                 "--detail", "verb", verb),
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env={"PATH": "/usr/bin:/bin", "LANG": "C"}, timeout=5, check=False)
+            if check.returncode != expected:
+                raise BootstrapBlocked("independent_systemd_admission_policy_not_enforced")
+
+    def _check_detached(self, daemons):
+        pids = ({daemons["pid"]} if self.role == "agent"
+                else {pid for _, pid, _ in daemons[2]})
+        read_only = (b"/system.slice/capivara-agent-console-reader.service",
+                     b"/system.slice/dsm-controller-log-reader.service")
+        executable = re.compile(
+            rb"(?:^|/)(?:update\.sh|uninstall_agent\.py|capivara-agent-uninstall-finalize\.sh|"
+            rb"controller-service-topology\.sh|minecraft_serverpack_finalization_worker\.py)$")
+        for folder in Path("/proc").iterdir():
+            if not folder.name.isdecimal() or int(folder.name) in pids:
+                continue
+            try:
+                argv = (folder / "cmdline").read_bytes().split(b"\0")[:-1]
+                if not argv:
+                    continue
+                cgroups = (folder / "cgroup").read_bytes().splitlines()
+                groups = {line.split(b":", 2)[-1] for line in cgroups}
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            if any(executable.search(arg) for arg in argv):
+                raise BootstrapBlocked("legacy_detached_mutator_active:" + folder.name)
+            if any(arg.startswith((b"/opt/dsm/", b"/opt/capivara-agent/"))
+                   and arg.endswith((b".py", b".sh")) for arg in argv):
+                if groups.isdisjoint(read_only) and not any(
+                        re.fullmatch(rb"/system.slice/capivara-instance-[A-Za-z0-9_.-]+\.service",
+                                     group) for group in groups):
+                    raise BootstrapBlocked("legacy_uncovered_process:" + folder.name)
+
+    def _open_standalone_witnesses(self, stack, inventory):
+        agents = [agent for agent, role in inventory[0] if role == "agent"]
+        if not agents:
+            return lambda: {}
+        openers = stack.enter_context(self.ssh._pinned_ssh_openers(agents, bootstrap=True))
+        channels = {agent: stack.enter_context(openers[agent]()) for agent in agents}
+
+        def checkpoint():
+            result = {}
+            for agent, (reader, writer) in channels.items():
+                deadline = time.monotonic() + 20
+                challenge = os.urandom(16).hex()
+                self.coordinator._session_write(writer, {"challenge": challenge}, deadline)
+                response = self.coordinator._session_read(reader, deadline)
+                if (set(response) != {"challenge", "agent_id", "transaction_id",
+                                      "proof", "witness_sha256", "expires_at"}
+                        or response["challenge"] != challenge or response["agent_id"] != agent
+                        or response["proof"] != self.proof
+                        or type(response["expires_at"]) is not int
+                        or not re.fullmatch(r"[0-9a-f]{32}", str(response["transaction_id"]))
+                        or not re.fullmatch(r"[0-9a-f]{64}", str(response["witness_sha256"]))):
+                    raise BootstrapBlocked("unverified_standalone_bootstrap_witness:" + agent)
+                del response["challenge"]
+                result[agent] = response
+            return result
+
+        return checkpoint
+
+    @contextmanager
+    def update_mutex(self):
+        path = self.privileged.UPDATE_ADMISSION_LOCK
+        pin = self.scope._evidence_identity(path)
+        with self.privileged.exclusive_update_admission(provision=False):
+            def checkpoint():
+                if self.scope._evidence_identity(path) != pin:
+                    raise BootstrapBlocked("updater_admission_inode_changed")
+            checkpoint()
+            yield checkpoint
+            checkpoint()
+
+    @contextmanager
+    def drained(self, wait):
+        """Close admission first via the hold, then acquire the actual legacy locks."""
+        uid = self._controller() if self.role == "controller" else None
+        locks = [] if uid is None else [
+            (self.scope.CONTROLLER_ADMISSION_LOCK, uid), (self.scope.CONTROLLER_LOCK, uid),
+            *((self.scope.WORKER_LOCK_DIR / (name + ".lock"), uid)
+              for name in self.scope.WORKERS),
+        ]
+        helper = self.privileged.LOCK_PATH
+        child = self.finalization.LOCK_PATH
+        paths = [path for path, _ in locks] + [helper, child]
+        pins = tuple(self.scope._evidence_identity(path) for path in paths)
+        deadline = time.monotonic() + wait
+        while True:
+            with ExitStack() as stack:
+                try:
+                    for path, owner in locks:
+                        fd = self.scope._open_existing_lock(path, owner_uid=owner)
+                        stack.callback(os.close, fd)
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    stack.enter_context(self.finalization.exclusive_finalization_lock(path=child))
+                    stack.enter_context(self.privileged.exclusive_privileged_helper_lock(path=helper))
+                except (BlockingIOError, self.privileged.PrivilegedHelperFenceUnavailable,
+                        self.finalization.FinalizationFenceUnavailable) as exc:
+                    if time.monotonic() >= deadline:
+                        raise BootstrapBlocked("legacy_mutator_active_or_lock_unverified") from exc
+                else:
+                    remote_inventory = None
+                    remote_checkpoint = None
+
+                    def checkpoint():
+                        nonlocal remote_checkpoint, remote_inventory
+                        if tuple(self.scope._evidence_identity(path) for path in paths) != pins:
+                            raise BootstrapBlocked("legacy_lock_identity_changed")
+                        self.coordinator._check_installed_systemd_work()
+                        if os.path.lexists(FINALIZER):
+                            raise BootstrapBlocked("legacy_uninstall_finalizer_script_present")
+                        if uid is None:
+                            daemons = self._agent()
+                        else:
+                            if self._controller() != uid:
+                                raise BootstrapBlocked("controller_service_account_changed")
+                            daemons = self._controller_inventory(uid)
+                            if remote_checkpoint is None:
+                                remote_checkpoint = self._open_standalone_witnesses(stack, daemons)
+                                remote_inventory = daemons[0]
+                            if remote_inventory != daemons[0]:
+                                raise BootstrapBlocked("legacy_standalone_participant_inventory_changed")
+                        self._check_policy_loaded(daemons, uid)
+                        self._check_detached(daemons)
+                        return {"daemons": daemons,
+                                "remote": remote_checkpoint() if remote_checkpoint else {},
+                                "games": self.coordinator._installed_game_snapshot()}
+
+                    yield checkpoint
+                    return
+            time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))

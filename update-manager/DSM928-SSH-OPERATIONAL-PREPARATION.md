@@ -224,3 +224,63 @@ Do not place secrets in the evidence reference. This is a separately approved
 conventional maintenance operation, not a distributed ACK or release admission.
 If any precondition fails, keep the rows blocking and investigate; do not
 manually change status or bypass the fence.
+
+### Bootstrap transacional de rc.12 e rc.9
+
+O comando independente `game-uptime-bootstrap.py` publica os snapshots do
+updater, do endpoint Agent e do supervisor. O baseline do Controller
+corresponde ao pacote legado instalado. A identidade do candidato continua
+vinculada ao pacote assinado em `reviewed-release`. A transação é específica
+para o Controller rc.12 e o Agent standalone rc.9 do contrato revisado.
+
+Em laboratório, instale a árvore auditada em
+`/usr/local/libexec/capivara-dsm-928-bootstrap` com arquivos e diretórios
+protegidos por root. Coloque os pacotes DSM legados verificados e seus
+payloads em `bootstrap-legacy-controller` e `bootstrap-legacy-agent` sob
+`/var/lib/capivara-dsm-928`, conforme o papel do host. Cada diretório usa
+o mesmo formato assinado do baseline. O Agent também valida o manifesto
+do pacote standalone rc.9 e todos os módulos Python instalados.
+
+A via direta de D-Bus/systemd usa autorização polkit. O instalador Hybrid
+rc.12 concede ao usuário DSM operações sobre units de jogos sem passar
+pela admissão HTTP ou pelo lock do Worker. Provisione a proteção
+independente com `install-admin-gate controller` ou
+`install-admin-gate agent`, sempre com `python3 -I -S -B` e a cópia
+auditada. O bootstrap sonda a regra carregada pelo polkit e verifica uma
+recusa para o verbo `stop` com `pkcheck` usando uma unit fictícia. A
+sondagem não executa nenhuma operação systemd. Execute reconciliação
+administrativa manual de topologia pela via `admin-topology controller`,
+que usa o lock de helpers e a admissão persistente. O acesso root direto
+a systemd e à árvore de instalação é parte da fronteira administrativa.
+Outros agendadores ou automações precisam passar pela via protegida.
+
+O Controller usa uma chave dedicada e um inventário de endpoints
+`bootstrap-agent-ssh-key` e `bootstrap-agent-endpoints.json` em
+`/etc/capivara-dsm`, com o mesmo formato e permissões dos pins SSH já
+usados pelo #928. A chave pública usa este comando forçado em cada Agent,
+com a identidade local em `agent-session-id`:
+
+```text
+restrict,command="/usr/bin/python3 -I -S -B /usr/local/libexec/capivara-dsm-928-bootstrap/update-manager/game-uptime-bootstrap.py witness agent" ssh-ed25519 <PUBLIC_KEY>
+```
+
+1. Execute `prepare agent` nos participantes standalone e
+   `prepare controller` no Controller. O hold e o sentinela persistente
+   fecham a admissão. O comando aguarda os locks dos mutadores e retorna
+   erro se surgirem processos, units, agendamentos ou fontes sem
+   cobertura verificável. Filas, processos, units e jogos são conferidos
+   sob exclusividade. A prova dos Agents usa SSH autenticado e refaz a
+   verificação dos locks enquanto a sessão está aberta.
+2. Execute `apply controller` enquanto todos os Agents continuam
+   preparados. Depois, execute `apply agent` em cada standalone. O
+   comando exige o recibo original, o mesmo inventário e a janela
+   vigente. Os snapshots anteriores ficam preservados junto aos destinos.
+3. Após uma interrupção, execute `recover` para o mesmo papel e no
+   mesmo boot. Mantenha os Agents preparados até concluir a recuperação
+   do Controller. Se houver intenção de aplicação, a recuperação
+   restaura apenas os estados registrados. Uma evidência divergente,
+   um reboot ou a ausência de um participante mantém o bloqueio para
+   revisão. O sentinela persistente sai por último, após o recibo terminal.
+
+O comando não reinicia serviços, altera units de jogos, aplica a release
+DSM, muda o estado de #1068 ou autoriza `update.sh --no-drain`.
