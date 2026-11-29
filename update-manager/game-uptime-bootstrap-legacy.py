@@ -313,7 +313,8 @@ class InstalledFence:
                  "agents/linux/runtime/game_uptime_maintenance_hold.py",
                  *(f"dashboard/workers/{name}.py" for name in self.scope.WORKERS
                    if name != "scheduler_worker"),
-                 "dashboard/workers/scheduler_worker.sh")
+                 "dashboard/workers/scheduler_worker.sh",
+                 "dashboard/workers/maintenance_hold_gate.py")
         self._source_files(CONTROLLER, {
             path: hashlib.sha256((self.reference / path).read_bytes()).hexdigest()
             for path in paths},
@@ -351,7 +352,82 @@ class InstalledFence:
             if check.returncode != expected:
                 raise BootstrapBlocked("independent_systemd_admission_policy_not_enforced")
 
-    def _check_detached(self, daemons):
+    def _scheduler_gate_covered(self, folder, argv, groups, daemons, *, uid, lock_fd):
+        """Only the signed scheduler gate, while its actual cycle lock is retained.
+
+        Do not admit the --once mutator or any arbitrary Worker descendant.
+        The caller holds the exclusive scheduler lock across all checkpoints.
+        The helper may exist waiting for that lock but cannot enter its cycle.
+        """
+        worker_group = b"/system.slice/dsm-dashboard-worker.service"
+        gate = str(CONTROLLER / "dashboard/workers/maintenance_hold_gate.py").encode()
+        if (self.role != "controller" or lock_fd is None or not uid
+                or groups != {worker_group}
+                or argv not in ([b"python3", b"-B", gate, b"--scheduler-tick"],
+                                [b"/usr/bin/python3", b"-B", gate, b"--scheduler-tick"])):
+            return False
+        lock = self.scope.WORKER_LOCK_DIR / "scheduler_worker.lock"
+        info, opened = lock.lstat(), os.fstat(lock_fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid
+                or info.st_nlink != 1 or info.st_size != 0
+                or stat.S_IMODE(info.st_mode) != 0o600
+                or (info.st_dev, info.st_ino) != (opened.st_dev, opened.st_ino)):
+            return False
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        parents = [(pid, ticks) for name, pid, ticks in daemons[2]
+                   if name == "scheduler_worker"]
+        if len(parents) != 1:
+            return False
+        parent_pid, parent_ticks = parents[0]
+
+        def proc_identity(path):
+            raw = (path / "stat").read_text()
+            end = raw.rfind(")")
+            if end < 0 or not raw.startswith(path.name + " ("):
+                raise ValueError("invalid scheduler process stat")
+            fields = raw[end + 2:].split()
+            if len(fields) < 20 or fields[0] in ("Z", "X", "x"):
+                raise ValueError("inactive scheduler process")
+            status = dict(line.split(":", 1) for line in
+                          (path / "status").read_text().splitlines() if ":" in line)
+            cgroup = (path / "cgroup").read_bytes().splitlines()
+            cmd = (path / "cmdline").read_bytes()
+            return (int(fields[19]), int(fields[1]),
+                    tuple(int(x) for x in status["Uid"].split()),
+                    {line.split(b":", 2)[-1] for line in cgroup}, cmd)
+
+        try:
+            parent = folder.parent / str(parent_pid)
+            child_first = proc_identity(folder)
+            parent_first = proc_identity(parent)
+            scheduler = str(CONTROLLER / "dashboard/workers/scheduler_worker.sh").encode()
+            parent_args = parent_first[4].split(b"\\0")[:-1]
+            if (child_first[0] <= 0 or child_first[1] != parent_pid
+                    or child_first[2] != (uid,) * 4
+                    or child_first[3] != {worker_group}
+                    or child_first[4] != b"\\0".join(argv) + b"\\0"
+                    or parent_first[0] != parent_ticks
+                    or parent_first[2] != (uid,) * 4
+                    or parent_first[3] != {worker_group}
+                    or parent_args not in ([b"/bin/bash", scheduler],
+                                           [b"bash", scheduler],
+                                           [b"/usr/bin/bash", scheduler])
+                    or not os.path.samefile(folder / "exe", "/usr/bin/python3")):
+                return False
+            # Verify the gate itself, not just the scheduler that invokes it.
+            installed = CONTROLLER / "dashboard/workers/maintenance_hold_gate.py"
+            expected = self.reference / "dashboard/workers/maintenance_hold_gate.py"
+            if self.scope._mutator_bytes(installed)[0] != self.scope._mutator_bytes(expected, owner=0)[0]:
+                return False
+            return (proc_identity(parent) == parent_first
+                    and proc_identity(folder) == child_first)
+        except (OSError, ValueError, KeyError):
+            return False
+
+    def _check_detached(self, daemons, *, uid=None, scheduler_fd=None):
         pids = ({daemons["pid"]} if self.role == "agent"
                 else {pid for _, pid, _ in daemons[2]})
         read_only = (b"/system.slice/capivara-agent-console-reader.service",
@@ -377,6 +453,12 @@ class InstalledFence:
                 if groups.isdisjoint(read_only) and not any(
                         re.fullmatch(rb"/system.slice/capivara-instance-[A-Za-z0-9_.-]+\.service",
                                      group) for group in groups):
+                    if self._scheduler_gate_covered(
+                            folder, argv, groups, daemons, uid=uid, lock_fd=scheduler_fd):
+                        continue
+                    # A short-lived helper can exit during identity inspection.
+                    if not folder.exists():
+                        continue
                     raise BootstrapBlocked("legacy_uncovered_process:" + folder.name)
 
     def _open_standalone_witnesses(self, stack, inventory):
@@ -437,10 +519,13 @@ class InstalledFence:
         while True:
             with ExitStack() as stack:
                 try:
+                    scheduler_fd = None
                     for path, owner in locks:
                         fd = self.scope._open_existing_lock(path, owner_uid=owner)
                         stack.callback(os.close, fd)
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        if path == self.scope.WORKER_LOCK_DIR / "scheduler_worker.lock":
+                            scheduler_fd = fd
                     stack.enter_context(self.finalization.exclusive_finalization_lock(
                         path=child, wait_seconds=max(0, deadline - time.monotonic()) if uid is None else 0))
                     stack.enter_context(self.privileged.exclusive_privileged_helper_lock(path=helper))
@@ -471,7 +556,7 @@ class InstalledFence:
                             if remote_inventory != daemons[0]:
                                 raise BootstrapBlocked("legacy_standalone_participant_inventory_changed")
                         self._check_policy_loaded(daemons, uid)
-                        self._check_detached(daemons)
+                        self._check_detached(daemons, uid=uid, scheduler_fd=scheduler_fd)
                         return {"daemons": daemons, "mutator_locks": pins,
                                 "remote": remote_checkpoint() if remote_checkpoint else {},
                                 "controller_units": self.controller_unit_evidence if uid is not None else {},

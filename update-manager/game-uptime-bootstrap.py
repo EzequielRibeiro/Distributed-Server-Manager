@@ -207,12 +207,27 @@ class Bootstrap:
             before, after = _fingerprint(destination), _fingerprint(source)
             if os.path.lexists(backup) or after is None:
                 raise Blocked("bootstrap_publication_input_invalid:" + name)
+            entries[name] = {"before": before, "after": after}
+        staging = self.root / "staging.json"
+        plan = {"transaction_id": request["transaction_id"], "entries": entries}
+        if staging.exists():
+            if _read(staging) != plan:
+                raise Blocked("bootstrap_staging_plan_changed")
+        else:
+            if any(os.path.lexists(self._paths(name, request["transaction_id"])[1])
+                   for name in entries):
+                raise Blocked("bootstrap_unrecorded_staged_candidate")
+            _record(staging, plan)
+        for name, source in sources.items():
+            _, candidate, _ = self._paths(name, request["transaction_id"])
+            before, after = entries[name]["before"], entries[name]["after"]
             if before != after:
                 if not os.path.lexists(candidate):
                     _durable_copy(source, candidate)
                 if _fingerprint(candidate) != after:
                     raise Blocked("bootstrap_staged_candidate_changed:" + name)
-            entries[name] = {"before": before, "after": after}
+            elif os.path.lexists(candidate):
+                raise Blocked("bootstrap_unexpected_unchanged_candidate:" + name)
         self._check_gate(request, hold)
         if checkpoint() != witness:
             raise Blocked("bootstrap_quiescence_witness_changed")
@@ -273,6 +288,103 @@ class Bootstrap:
                 path.unlink()
                 _sync_dir(path.parent)
 
+    def _cancel_staging(self, request, hold, updater):
+        """Archive private staging without a remote witness or publication.
+
+        The updater mutex excludes prepare/apply; absence of apply intent
+        and unchanged destinations exclude publication. Every candidate
+        remains on its original filesystem. A durable cancel intent makes
+        the sequence resumable, including interruption after any rename.
+        """
+        tx = request["transaction_id"]
+        if not re.fullmatch(r"[0-9a-f]{32}", tx):
+            raise Blocked("bootstrap_cancel_invalid_transaction")
+        names = {p.name for p in self.root.iterdir()}
+        allowed = {"request.json", "bundle", "supervisor-publication",
+                   "staging.json", "cancel-intent.json"}
+        if "request.json" not in names or not names <= allowed:
+            raise Blocked("bootstrap_cancel_requires_request_only")
+        for name in ("bundle", "supervisor-publication"):
+            path = self.root / name
+            if os.path.lexists(path):
+                stage._trusted_tree(path, no_bytecode=True)
+        staging = self.root / "staging.json"
+        plan = _read(staging) if staging.exists() else None
+        if plan is not None and (set(plan) != {"transaction_id", "entries"}
+                or plan["transaction_id"] != tx
+                or set(plan["entries"]) != set(self.destinations)):
+            raise Blocked("bootstrap_cancel_staging_plan_invalid")
+        intent = self.root / "cancel-intent.json"
+        existing = _read(intent) if intent.exists() else None
+        evidence, moves = {}, []
+        for name in self.destinations:
+            destination, candidate, backup = self._paths(name, tx)
+            archived = candidate.with_name(candidate.name + ".cancelled")
+            if os.path.lexists(backup):
+                raise Blocked("bootstrap_cancel_publication_evidence")
+            before = _fingerprint(destination)
+            incoming, saved = _fingerprint(candidate), _fingerprint(archived)
+            if plan is None:
+                if incoming is not None or saved is not None:
+                    raise Blocked("bootstrap_cancel_publication_evidence")
+            else:
+                entry = plan["entries"][name]
+                if (set(entry) != {"before", "after"} or entry["before"] != before
+                        or entry["after"] is None
+                        or (before == entry["after"] and (incoming is not None or saved is not None))
+                        or (incoming is not None and incoming != entry["after"])
+                        or (saved is not None and saved != entry["after"])):
+                    raise Blocked("bootstrap_cancel_staged_state_changed:" + name)
+            if saved is not None and (existing is None or incoming is not None):
+                raise Blocked("bootstrap_cancel_archive_conflict:" + name)
+            evidence[name] = {"before": before,
+                              "candidate": incoming if incoming is not None else saved}
+            if incoming is not None:
+                moves.append((candidate, archived))
+        record = {"transaction_id": tx, "entries": evidence}
+        if existing is not None and existing != record:
+            raise Blocked("bootstrap_cancel_intent_changed")
+        # Preserve the request-only fast path used by earlier versions.
+        if names != {"request.json"} and existing is None:
+            _record(intent, record)
+        for candidate, archived in moves:
+            updater()
+            self._check_gate(request, hold)
+            _rename(candidate, archived)
+        for name, entry in evidence.items():
+            destination, candidate, backup = self._paths(name, tx)
+            archived = candidate.with_name(candidate.name + ".cancelled")
+            if (_fingerprint(destination) != entry["before"]
+                    or os.path.lexists(candidate) or os.path.lexists(backup)
+                    or _fingerprint(archived) != entry["candidate"]):
+                raise Blocked("bootstrap_cancel_postcheck_failed:" + name)
+
+    def _verify_cancelled_archive(self, request):
+        tx = request["transaction_id"]
+        names = {p.name for p in self.root.iterdir()}
+        if names == {"request.json", "terminal.json"}:
+            entries = {name: {"candidate": None} for name in self.destinations}
+        else:
+            if not {"request.json", "terminal.json", "cancel-intent.json"} <= names or not names <= {
+                    "request.json", "terminal.json", "cancel-intent.json",
+                    "staging.json", "bundle", "supervisor-publication"}:
+                raise Blocked("bootstrap_cancelled_archive_unverified")
+            intent = _read(self.root / "cancel-intent.json")
+            if (set(intent) != {"transaction_id", "entries"}
+                    or intent["transaction_id"] != tx
+                    or set(intent["entries"]) != set(self.destinations)):
+                raise Blocked("bootstrap_cancelled_archive_unverified")
+            entries = intent["entries"]
+            for name in ("bundle", "supervisor-publication"):
+                if (self.root / name).exists():
+                    stage._trusted_tree(self.root / name, no_bytecode=True)
+        for name in self.destinations:
+            _, incoming, backup = self._paths(name, tx)
+            if (os.path.lexists(incoming) or os.path.lexists(backup)
+                    or _fingerprint(incoming.with_name(incoming.name + ".cancelled"))
+                    != entries[name]["candidate"]):
+                raise Blocked("bootstrap_cancel_publication_evidence")
+
     def run(self, role, phase, *, wait=0):
         with self.fence.update_mutex() as updater:
             # A completed request-only cancellation can be archived for a
@@ -286,13 +398,9 @@ class Bootstrap:
                             or old["role"] != role or old["kind"] != "DSM928LegacyBootstrap"
                             or terminal_record != {"phase": "cancelled", "transaction_id": tx,
                                 "publication_performed": False, "live_no_drain_authorized": False}
-                            or {p.name for p in self.root.iterdir()} != {"request.json", "terminal.json"}
                             or os.path.lexists(self.hold) or os.path.lexists(self.pending)):
                         raise Blocked("bootstrap_cancelled_archive_unverified")
-                    for name in self.destinations:
-                        _, incoming, backup = self._paths(name, tx)
-                        if os.path.lexists(incoming) or os.path.lexists(backup):
-                            raise Blocked("bootstrap_cancel_publication_evidence")
+                    self._verify_cancelled_archive(old)
                     updater()
                     _rename(self.root, self.root.with_name(self.root.name + "-cancelled-" + tx))
                     self.root.mkdir(mode=0o700)
@@ -307,16 +415,12 @@ class Bootstrap:
                 self._release(request, hold)
                 return result
 
-            # Cancellation is deliberately limited to the request-only
-            # state. No publication, staged candidate, or apply intent may
-            # exist. It closes no jobs and confers no update authorization.
+            # Cancel only before prepared/apply intent; preserve private
+            # staging and never publish or roll back a live destination here.
             if phase == "cancel":
-                if {path.name for path in self.root.iterdir()} != {"request.json"}:
-                    raise Blocked("bootstrap_cancel_requires_request_only")
-                for name in self.destinations:
-                    _, candidate, backup = self._paths(name, request["transaction_id"])
-                    if os.path.lexists(candidate) or os.path.lexists(backup):
-                        raise Blocked("bootstrap_cancel_publication_evidence")
+                updater()
+                self._check_gate(request, hold)
+                self._cancel_staging(request, hold, updater)
                 updater()
                 self._check_gate(request, hold)
                 result = {"phase": "cancelled", "transaction_id": request["transaction_id"],
@@ -326,6 +430,8 @@ class Bootstrap:
                 self._release(request, hold)
                 return result
 
+            if (self.root / "cancel-intent.json").exists():
+                raise Blocked("bootstrap_cancel_in_progress_resume_cancel")
             with self.fence.drained(wait) as observe:
                 def checkpoint():
                     updater_identity = updater()

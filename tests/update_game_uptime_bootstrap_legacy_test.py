@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 import fcntl
+import os
 import importlib.util
 import shutil
 from pathlib import Path
@@ -142,6 +143,62 @@ class BootstrapTest(unittest.TestCase):
         self.assertTrue(self.work.with_name(self.work.name + "-cancelled-" +
                                            result["transaction_id"]).is_dir())
 
+    def test_cancel_incomplete_staging_and_rotate(self):
+        original = bootstrap._record
+        def interrupt(path, *args, **kwargs):
+            if path.name == "prepared.json":
+                raise OSError("interrupted after staging")
+            return original(path, *args, **kwargs)
+        with patch.object(bootstrap, "_record", side_effect=interrupt):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                self.run_phase("prepare")
+        request = bootstrap._read(self.work / "request.json")
+        _, incoming, backup = self.runner._paths("snapshot", request["transaction_id"])
+        self.assertTrue(incoming.exists())
+        self.assertFalse(backup.exists())
+        with patch.object(bootstrap, "_rename", side_effect=OSError("interrupted cancel")):
+            with self.assertRaisesRegex(OSError, "interrupted cancel"):
+                self.run_phase("cancel")
+        self.assertTrue(self.blocked_admission())
+        with self.assertRaisesRegex(bootstrap.Blocked, "resume_cancel"):
+            self.run_phase("prepare")
+        result = self.run_phase("cancel")
+        self.assertEqual(result["phase"], "cancelled")
+        self.assertFalse(result["publication_performed"])
+        self.assertFalse(self.blocked_admission())
+        self.assertEqual((self.destination / "payload").read_text(), "original")
+        self.assertFalse(incoming.exists())
+        self.assertEqual((incoming.with_name(incoming.name + ".cancelled") /
+                          "payload").read_text(), "candidate")
+        self.assertEqual(self.run_phase("prepare")["phase"], "prepared")
+
+    def test_cancel_incomplete_private_bundle_without_candidate(self):
+        def incomplete(*args):
+            bundle = self.work / "bundle"
+            bundle.mkdir(mode=0o700)
+            (bundle / "private").write_text("partial")
+            raise OSError("interrupted bundle")
+        self.runner.stage_inputs = incomplete
+        with self.assertRaisesRegex(OSError, "interrupted bundle"):
+            self.run_phase("prepare")
+        self.assertEqual(self.run_phase("cancel")["phase"], "cancelled")
+        self.assertTrue((self.work / "bundle/private").exists())
+        self.assertFalse(self.blocked_admission())
+
+    def test_cancel_incomplete_staging_refuses_drift(self):
+        original = bootstrap._record
+        def interrupt(path, *args, **kwargs):
+            if path.name == "prepared.json":
+                raise OSError("interrupted after staging")
+            return original(path, *args, **kwargs)
+        with patch.object(bootstrap, "_record", side_effect=interrupt):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                self.run_phase("prepare")
+        (self.destination / "payload").write_text("unexpected")
+        with self.assertRaisesRegex(bootstrap.Blocked, "staged_state_changed"):
+            self.run_phase("cancel")
+        self.assertTrue(self.blocked_admission())
+
     def test_cancel_refuses_prepared_transaction(self):
         self.run_phase("prepare")
         with self.assertRaisesRegex(bootstrap.Blocked, "cancel_requires_request_only"):
@@ -263,6 +320,55 @@ class FinalizationAdmissionTest(unittest.TestCase):
 
 
 class LegacyContractTest(unittest.TestCase):
+    def test_scheduler_gate_requires_exact_identity_and_retained_lock(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            proc = root / "proc"
+            proc.mkdir()
+            uid = os.getuid() or 996
+            lock = root / "scheduler_worker.lock"
+            lock.touch(mode=0o600)
+            if os.getuid() == 0:
+                os.chown(lock, uid, os.getgid())
+            group = b"/system.slice/dsm-dashboard-worker.service"
+            gate = b"/opt/dsm/dashboard/workers/maintenance_hold_gate.py"
+            scheduler = b"/opt/dsm/dashboard/workers/scheduler_worker.sh"
+            argv = [b"python3", b"-B", gate, b"--scheduler-tick"]
+            def process(pid, parent, ticks, args):
+                p = proc / str(pid)
+                p.mkdir()
+                fields = ["S", str(parent)] + ["0"] * 17 + [str(ticks)]
+                (p / "stat").write_text(f"{pid} (fixture) " + " ".join(fields))
+                (p / "status").write_text("Uid: " + " ".join([str(uid)] * 4))
+                (p / "cgroup").write_bytes(b"0::" + group + b"\\n")
+                (p / "cmdline").write_bytes(b"\\0".join(args) + b"\\0")
+                return p
+            parent = process(111, 1, 100, [b"/bin/bash", scheduler])
+            child = process(222, 111, 200, argv)
+            (child / "exe").symlink_to("/usr/bin/python3")
+            fence = bootstrap.legacy.InstalledFence(
+                "controller", (SimpleNamespace(WORKER_LOCK_DIR=root,
+                    _mutator_bytes=lambda *a, **k: (b"verified", 0)),
+                    None, None, None, None, None), root, None)
+            daemons = ((), (), (("scheduler_worker", 111, 100),))
+            with lock.open("rb") as stream:
+                fd = stream.fileno()
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                def covered(args=argv, groups={group}, lock_fd=fd):
+                    return fence._scheduler_gate_covered(
+                        child, args, groups, daemons, uid=uid, lock_fd=lock_fd)
+                self.assertTrue(covered())
+                self.assertFalse(covered(lock_fd=None))
+                self.assertFalse(covered(args=argv + [b"--once"]))
+                self.assertFalse(covered(groups={b"/other.slice"}))
+                with patch.object(fence.scope, "_mutator_bytes",
+                                  side_effect=[(b"changed", 0), (b"signed", 0)]):
+                    self.assertFalse(covered())
+                (parent / "stat").write_text("111 (fixture) S 1 " +
+                    " ".join(["0"] * 17 + ["101"]))
+                self.assertFalse(covered())
+
+
     def test_unknown_installed_unit_fails_even_with_empty_live_listing(self):
         scope = SimpleNamespace(_systemd_read=lambda verb, *_: (
             "dsm-extra-mutation.service disabled -\n" if verb == "list-unit-files" else ""))
