@@ -275,12 +275,53 @@ class Bootstrap:
 
     def run(self, role, phase, *, wait=0):
         with self.fence.update_mutex() as updater:
-            request, hold = self._open(role, create=phase == "prepare", recover=phase == "recover")
+            # A completed request-only cancellation can be archived for a
+            # fresh prepare; never rotate a prepared/applied transaction.
+            if phase == "prepare" and (self.root / "terminal.json").exists():
+                terminal_record = _read(self.root / "terminal.json")
+                if terminal_record.get("phase") == "cancelled":
+                    old = _read(self.root / "request.json")
+                    tx = old["transaction_id"]
+                    if (not re.fullmatch(r"[0-9a-f]{32}", tx)
+                            or old["role"] != role or old["kind"] != "DSM928LegacyBootstrap"
+                            or terminal_record != {"phase": "cancelled", "transaction_id": tx,
+                                "publication_performed": False, "live_no_drain_authorized": False}
+                            or {p.name for p in self.root.iterdir()} != {"request.json", "terminal.json"}
+                            or os.path.lexists(self.hold) or os.path.lexists(self.pending)):
+                        raise Blocked("bootstrap_cancelled_archive_unverified")
+                    for name in self.destinations:
+                        _, incoming, backup = self._paths(name, tx)
+                        if os.path.lexists(incoming) or os.path.lexists(backup):
+                            raise Blocked("bootstrap_cancel_publication_evidence")
+                    updater()
+                    _rename(self.root, self.root.with_name(self.root.name + "-cancelled-" + tx))
+                    self.root.mkdir(mode=0o700)
+                    _sync_dir(self.root.parent)
+            request, hold = self._open(role, create=phase == "prepare", recover=phase in ("recover", "cancel"))
             terminal = self.root / "terminal.json"
             if terminal.exists():
-                if phase != "recover":
+                if phase not in ("recover", "cancel") or (phase == "cancel" and _read(terminal).get("phase") != "cancelled"):
                     raise Blocked("bootstrap_already_terminal")
                 result = _read(terminal)
+                updater()
+                self._release(request, hold)
+                return result
+
+            # Cancellation is deliberately limited to the request-only
+            # state. No publication, staged candidate, or apply intent may
+            # exist. It closes no jobs and confers no update authorization.
+            if phase == "cancel":
+                if {path.name for path in self.root.iterdir()} != {"request.json"}:
+                    raise Blocked("bootstrap_cancel_requires_request_only")
+                for name in self.destinations:
+                    _, candidate, backup = self._paths(name, request["transaction_id"])
+                    if os.path.lexists(candidate) or os.path.lexists(backup):
+                        raise Blocked("bootstrap_cancel_publication_evidence")
+                updater()
+                self._check_gate(request, hold)
+                result = {"phase": "cancelled", "transaction_id": request["transaction_id"],
+                          "publication_performed": False, "live_no_drain_authorized": False}
+                _record(terminal, result)
                 updater()
                 self._release(request, hold)
                 return result
@@ -354,7 +395,7 @@ class Bootstrap:
             prepared = _read(self.root / "prepared.json")
             if (self.root / "apply.json").exists() or (self.root / "terminal.json").exists():
                 raise Blocked("standalone_bootstrap_prepare_not_retained")
-            with self.fence.drained(0) as observe:
+            with self.fence.drained(5) as observe:
                 protocol._session_write(1, {
                     "protocol": "dsm928-bootstrap-witness-v1",
                     "status": "authenticated_endpoint_ready", "agent_id": agent,
@@ -422,7 +463,7 @@ def _installed_runtime():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("prepare", "apply", "recover", "admin-topology", "install-admin-gate", "witness"))
+    parser.add_argument("phase", choices=("prepare", "apply", "recover", "cancel", "admin-topology", "install-admin-gate", "witness"))
     parser.add_argument("role", choices=legacy.LEGACY)
     args = parser.parse_args()
     if os.geteuid() != 0 or not (sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode):
@@ -548,7 +589,7 @@ def main():
                 return 0
             if args.phase == "apply" and _read(work / "prepared.json")["proof"] != proof:
                 raise Blocked("reviewed_bootstrap_artifact_changed")
-            result = coordinator.run(args.role, args.phase, wait=45 if args.phase == "prepare" else 0)
+            result = coordinator.run(args.role, args.phase, wait=45 if args.phase == "prepare" else (5 if args.role == "agent" else 0))
             print(json.dumps(result, sort_keys=True))
     except (OSError, RuntimeError, ValueError, KeyError) as exc:
         parser.exit(2, str(exc) + "\n")

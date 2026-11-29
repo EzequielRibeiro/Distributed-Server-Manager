@@ -4,6 +4,7 @@ After=systemd-journald.service
 Before=capivara-agent.service
 
 [Service]
+Environment=PYTHONDONTWRITEBYTECODE=1
 Type=simple
 User=root
 Group=capivara-agent

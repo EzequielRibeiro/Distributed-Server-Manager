@@ -71,12 +71,56 @@ class InstalledFence:
                 "DropInPaths=", "NeedDaemonReload=no",
             } or self.scope._mutator_bytes(UNITS / unit, owner=0)[0] != expected:
                 raise BootstrapBlocked("unverified_legacy_path:" + unit)
+        elif unit == "capivara-agent.service":
+            return self._agent_unit(unit, expected)
         elif unit in ("dsm-dashboard.service", "dsm-dashboard-worker.service"):
             return self._controller_unit(unit, expected)
         else:
             self.scope._effective_mutator_unit(
                 unit.replace("@.", "@dsm928-probe."), UNITS / unit, expected,
                 systemctl=self.scope._systemd_read)
+
+    def _agent_unit(self, unit, expected):
+        # Only the two reviewed operational drop-ins are permitted. Pin
+        # exact bytes/inodes, not a general systemd environment parser.
+        folder = UNITS / (unit + ".d")
+        evidence = self.scope._systemd_read(
+            "show", unit, "--no-pager",
+            "--property=LoadState,FragmentPath,DropInPaths,NeedDaemonReload,KillMode")
+        line = next((s for s in evidence.splitlines() if s.startswith("DropInPaths=")), "")
+        fields = line.removeprefix("DropInPaths=").split()
+        found = {Path(path) for path in fields}
+        steam = folder / "30-steam-account.conf"
+        restore = folder / "96-capivara-backup-restore.conf"
+        contract = {"LoadState=loaded", "FragmentPath=" + str(UNITS / unit),
+                    "NeedDaemonReload=no", "KillMode=control-group", line}
+        if (not line or len(evidence.splitlines()) != len(contract)
+                or set(evidence.splitlines()) != contract
+                or len(fields) != len(found) or not found <= {steam, restore}
+                or self.scope._mutator_bytes(UNITS / unit, owner=0)[0] != expected):
+            raise BootstrapBlocked("unverified_rc9_agent_unit_or_dropins")
+        pins = {}
+        if found:
+            info = folder.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                raise BootstrapBlocked("untrusted_rc9_agent_dropin_directory")
+        for path in sorted(found):
+            before = path.lstat()
+            content, changed = self.scope._mutator_bytes(path, owner=0)
+            identity = lambda item: (item.st_dev, item.st_ino, item.st_mode,
+                                     item.st_uid, item.st_size, item.st_ctime_ns)
+            valid = (re.fullmatch(rb'\[Service\]\nEnvironment="DSM_STEAM_USER=[A-Za-z0-9_]{3,32}"\n', content)
+                     if path == steam else content ==
+                     b"[Service]\nEnvironment=CAPIVARA_BACKUP_RESTORE_UNIT_TEMPLATE=capivara-agent-backup-restore@{command_id}.service\n")
+            if not valid or identity(path.lstat()) != identity(before):
+                raise BootstrapBlocked("unverified_rc9_agent_dropin:" + path.name)
+            pins[str(path)] = [before.st_dev, before.st_ino, before.st_mode,
+                               before.st_uid, changed, hashlib.sha256(content).hexdigest()]
+        if self.scope._systemd_read(
+                "show", unit, "--no-pager",
+                "--property=LoadState,FragmentPath,DropInPaths,NeedDaemonReload,KillMode") != evidence:
+            raise BootstrapBlocked("rc9_agent_dropin_inventory_changed")
+        return pins
 
     def _controller_unit(self, unit, expected):
         # Exact reviewed profiles, not a general-purpose systemd parser.
@@ -211,7 +255,9 @@ class InstalledFence:
             expected = (self.reference / "agents/linux/services" / name).read_bytes()
             if hashlib.sha256(expected).hexdigest() != package["services/" + name]["sha256"]:
                 raise BootstrapBlocked("standalone_unit_contract_differs_from_rc9:" + name)
-            self._unit(name, expected)
+            pins = self._unit(name, expected)
+            if name == "capivara-agent.service":
+                agent_unit_evidence = pins
         env = (Path("/proc") / str(before["pid"]) / "environ").read_bytes()
         seen = set()
         for item in env.split(b"\0"):
@@ -222,7 +268,9 @@ class InstalledFence:
                 seen.add(key)
         if self.coordinator._installed_agent_daemon_snapshot() != before:
             raise BootstrapBlocked("standalone_daemon_identity_changed")
-        return before
+        # Keep the signed source/daemon witness intact and bind the exact
+        # reviewed local configuration to every prepare/apply checkpoint.
+        return {**before, "agent_unit_evidence": agent_unit_evidence}
 
     def _controller(self):
         account = self.identity._systemd_status("dsm-dashboard.service")["User"]
@@ -393,7 +441,8 @@ class InstalledFence:
                         fd = self.scope._open_existing_lock(path, owner_uid=owner)
                         stack.callback(os.close, fd)
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    stack.enter_context(self.finalization.exclusive_finalization_lock(path=child))
+                    stack.enter_context(self.finalization.exclusive_finalization_lock(
+                        path=child, wait_seconds=max(0, deadline - time.monotonic()) if uid is None else 0))
                     stack.enter_context(self.privileged.exclusive_privileged_helper_lock(path=helper))
                 except (BlockingIOError, self.privileged.PrivilegedHelperFenceUnavailable,
                         self.finalization.FinalizationFenceUnavailable) as exc:

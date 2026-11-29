@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -19,6 +20,7 @@ SPEC.loader.exec_module(bootstrap)
 sys.path.insert(0, str(ROOT / "agents/linux/runtime"))
 try:
     import game_uptime_maintenance_hold as admission
+    import game_uptime_finalization_flock as finalization
 finally:
     sys.path.pop(0)
 
@@ -123,6 +125,29 @@ class BootstrapTest(unittest.TestCase):
         self.assertEqual((self.destination / "payload").read_text(), "candidate")
         self.assertFalse(self.blocked_admission())
 
+    def test_cancel_request_only_while_mutator_busy(self):
+        process = self.start_mutator()
+        with self.assertRaisesRegex(bootstrap.Blocked, "mutator_active"):
+            self.run_phase("prepare")
+        result = self.run_phase("cancel")
+        self.assertEqual(result["phase"], "cancelled")
+        self.assertFalse(result["publication_performed"])
+        self.assertFalse(result["live_no_drain_authorized"])
+        self.assertFalse(self.blocked_admission())
+        self.assertEqual((self.destination / "payload").read_text(), "original")
+        self.assertEqual(self.run_phase("recover"), result)
+        process.stdin.close()
+        self.assertEqual(process.wait(3), 0)
+        self.assertEqual(self.run_phase("prepare")["phase"], "prepared")
+        self.assertTrue(self.work.with_name(self.work.name + "-cancelled-" +
+                                           result["transaction_id"]).is_dir())
+
+    def test_cancel_refuses_prepared_transaction(self):
+        self.run_phase("prepare")
+        with self.assertRaisesRegex(bootstrap.Blocked, "cancel_requires_request_only"):
+            self.run_phase("cancel")
+        self.assertTrue(self.blocked_admission())
+
     def test_reacquisition_and_unknown_mutators_block_apply(self):
         self.run_phase("prepare")
         self.fence.blocker = "uncovered_legacy_unit:new-mutator.service"
@@ -191,6 +216,52 @@ class BootstrapTest(unittest.TestCase):
         self.assertTrue(self.blocked_admission())
 
 
+class FinalizationAdmissionTest(unittest.TestCase):
+    def test_closed_hold_never_acquires_shared_lock(self):
+        with patch.object(admission, "observe", return_value={"active": True}), \
+                patch.object(finalization, "shared_finalization_lock") as shared:
+            with finalization.tracked_agent_operation() as allowed:
+                self.assertFalse(allowed)
+                shared.assert_not_called()
+
+    def test_hold_race_releases_shared_before_denied_caller(self):
+        events = []
+
+        @contextmanager
+        def shared():
+            events.append("acquire")
+            try:
+                yield True
+            finally:
+                events.append("release")
+
+        with patch.object(admission, "observe", side_effect=[{"active": False}, {"active": True}]), \
+                patch.object(finalization, "shared_finalization_lock", shared):
+            with finalization.tracked_agent_operation() as allowed:
+                self.assertFalse(allowed)
+                self.assertEqual(events, ["acquire", "release"])
+
+    def test_bounded_kernel_wait_times_out_then_acquires(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "private"
+            root.mkdir(mode=0o700)
+            path = root / "finalization.lock"
+            path.touch(mode=0o660)
+            path.chmod(0o660)
+            kwargs = {"path": path, "trusted_uid": path.stat().st_uid,
+                      "group_gid": path.stat().st_gid, "wait_seconds": 0.1}
+            with path.open("rb") as holder:
+                fcntl.flock(holder, fcntl.LOCK_SH)
+                start = time.monotonic()
+                with self.assertRaisesRegex(finalization.FinalizationFenceUnavailable,
+                                            "finalization_lock_busy"):
+                    with finalization.exclusive_finalization_lock(**kwargs):
+                        self.fail("shared owner was not drained")
+                self.assertLess(time.monotonic() - start, 2)
+            with finalization.exclusive_finalization_lock(**kwargs):
+                pass
+
+
 class LegacyContractTest(unittest.TestCase):
     def test_unknown_installed_unit_fails_even_with_empty_live_listing(self):
         scope = SimpleNamespace(_systemd_read=lambda verb, *_: (
@@ -199,6 +270,36 @@ class LegacyContractTest(unittest.TestCase):
             "controller", (scope, None, None, None, None, None), ROOT, {})
         with self.assertRaisesRegex(bootstrap.Blocked, "uncovered_legacy_unit:dsm-extra-mutation"):
             fence._installed_units(bootstrap.legacy.CONTROLLER_SERVICES)
+
+    def test_reviewed_agent_steam_dropin_is_pinned_and_rejects_extra_directives(self):
+        legacy = bootstrap.legacy
+        with tempfile.TemporaryDirectory() as temp:
+            units = Path(temp)
+            unit = "capivara-agent.service"
+            folder = units / (unit + ".d")
+            folder.mkdir(mode=0o755)
+            fragment = units / unit
+            fragment.write_bytes(b"fixture")
+            steam = folder / "30-steam-account.conf"
+            steam.write_text('[Service]\nEnvironment="DSM_STEAM_USER=fixture_user"\n')
+            def show(*args):
+                return "\n".join(("LoadState=loaded", "FragmentPath=" + str(fragment),
+                    "NeedDaemonReload=no", "KillMode=control-group",
+                    "DropInPaths=" + " ".join(str(p) for p in sorted(folder.glob("*.conf")))))
+            scope = SimpleNamespace(_systemd_read=show,
+                _mutator_bytes=lambda path, owner=None: (path.read_bytes(), path.stat().st_ctime_ns))
+            fence = legacy.InstalledFence("agent", (scope, None, None, None, None, None), ROOT, {})
+            original = Path.lstat
+            def lstat(path):
+                info = original(path)
+                if path == folder:
+                    return SimpleNamespace(st_mode=info.st_mode, st_uid=0)
+                return info
+            with patch.object(legacy, "UNITS", units), patch.object(Path, "lstat", lstat):
+                self.assertEqual(len(fence._unit(unit, b"fixture")), 1)
+                steam.write_text(steam.read_text() + "ExecStart=/bin/false\n")
+                with self.assertRaisesRegex(bootstrap.Blocked, "unverified_rc9_agent_dropin"):
+                    fence._unit(unit, b"fixture")
 
     def test_reviewed_worker_dropins_are_pinned_and_unknown_or_changed_block(self):
         legacy = bootstrap.legacy
