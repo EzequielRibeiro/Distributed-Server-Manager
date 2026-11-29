@@ -13,11 +13,12 @@ import unittest
 from release import private_candidate_signing as signing
 
 
-PACKAGING_PATHS = [
-    "version", "release/readiness-v2.json",
-    "release/RELEASE_NOTES_2.0.133-rc.15.md",
-    "release/private-candidate-source-map.json",
-]
+def packaging_paths(version: str) -> list[str]:
+    return [
+        "version", "release/readiness-v2.json",
+        f"release/RELEASE_NOTES_{version}.md",
+        "release/private-candidate-source-map.json",
+    ]
 
 
 def run(*args, cwd: Path) -> str:
@@ -29,7 +30,7 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def make_repo(root: Path) -> tuple[str, str, Path]:
+def make_repo(root: Path, version: str = "2.0.133-rc.15") -> tuple[str, str, Path]:
     run("git", "init", "-q", cwd=root)
     run("git", "config", "user.name", "DSM candidate fixture", cwd=root)
     run("git", "config", "user.email", "fixture@example.invalid", cwd=root)
@@ -45,19 +46,19 @@ def make_repo(root: Path) -> tuple[str, str, Path]:
     run("git", "commit", "-qm", "approved source", cwd=root)
     source = run("git", "rev-parse", "HEAD", cwd=root)
     source_tree = run("git", "rev-parse", "HEAD^{tree}", cwd=root)
-    (root / "version").write_text("2.0.133-rc.15\n", encoding="ascii")
+    (root / "version").write_text(version + "\n", encoding="ascii")
     readiness = {
-        "release_version": "2.0.133-rc.15", "tag_name": "v2.0.133-rc.15",
+        "release_version": version, "tag_name": f"v{version}",
         "status": "candidate", "publish_release": False,
         "release_authorized": False,
     }
     (root / "release/readiness-v2.json").write_text(json.dumps(readiness) + "\n", encoding="utf-8")
-    (root / "release/RELEASE_NOTES_2.0.133-rc.15.md").write_text(
+    (root / f"release/RELEASE_NOTES_{version}.md").write_text(
         "Private homologation candidate\n", encoding="utf-8")
     source_map = {
         "schema_version": 1, "kind": "CapivaraPrivateCandidateSourceMap",
-        "candidate_version": "2.0.133-rc.15", "approved_source_commit": source,
-        "approved_source_tree": source_tree, "packaging_only_paths": PACKAGING_PATHS,
+        "candidate_version": version, "approved_source_commit": source,
+        "approved_source_tree": source_tree, "packaging_only_paths": packaging_paths(version),
         "publish_release": False, "release_authorized": False,
     }
     (root / "release/private-candidate-source-map.json").write_text(
@@ -68,9 +69,9 @@ def make_repo(root: Path) -> tuple[str, str, Path]:
     allowlist = root / "private-candidate-allowlist.json"
     allowlist.write_text(json.dumps({
         "schema_version": 1, "kind": "CapivaraPrivateCandidateAllowlist",
-        "candidates": [{"version": "2.0.133-rc.15", "package_commit": package,
+        "candidates": [{"version": version, "package_commit": package,
                         "approved_source_commit": source, "approved_source_tree": source_tree,
-                        "packaging_only_paths": PACKAGING_PATHS}],
+                        "packaging_only_paths": packaging_paths(version)}],
     }), encoding="utf-8")
     return source, package, allowlist
 
@@ -91,16 +92,21 @@ def add_bytes(tar: tarfile.TarFile, name: str, payload: bytes) -> None:
 
 class PrivateCandidateSigningTests(unittest.TestCase):
     def test_validates_revision_packages_and_signs_both_artifacts(self):
+        for version in ("2.0.133-rc.15", "2.0.133-rc.16"):
+            with self.subTest(version=version):
+                self._validate_sign_and_bundle(version)
+
+    def _validate_sign_and_bundle(self, version):
         with tempfile.TemporaryDirectory(prefix="dsm-private-candidate-test-") as tmp:
             root = Path(tmp) / "repo"
             root.mkdir()
-            source, package, allowlist = make_repo(root)
+            source, package, allowlist = make_repo(root, version)
             identity = signing.validate_candidate_commit(root, allowlist, package)
             self.assertEqual(identity["approved_source_commit"], source)
+            self.assertEqual(identity["version"], version)
 
             dist = Path(tmp) / "dist"
             dist.mkdir(mode=0o700)
-            version = "2.0.133-rc.15"
             source_map = (root / "release/private-candidate-source-map.json").read_bytes()
             controller_name = f"capivara-dsm-{version}.tar.gz"
             controller_manifest = {
@@ -170,6 +176,23 @@ class PrivateCandidateSigningTests(unittest.TestCase):
                 "python3 -m release.private_candidate_signing sign \\",
                 release_workflow,
             )
+            signer_job = release_workflow.split("  private_candidate_sign:\n", 1)[1]
+            self.assertNotRegex(signer_job, r"--version\s+[\"']?2\.0\.133-rc\.")
+            validation = signer_job.split(
+                "- name: Fetch and independently validate the allowlisted candidate", 1
+            )[1].split("\n      - name:", 1)[0]
+            self.assertIn("id: identity", validation)
+            self.assertIn('printf \'version=%s\\n\' "${VERSION}" >>"${GITHUB_OUTPUT}"', validation)
+            self.assertLess(validation.index("validate-commit"), validation.index("VERSION=$(git"))
+            for step_name in (
+                "Decrypt recipient-bound build artifact after environment approval",
+                "Store signed private candidate artifacts",
+            ):
+                step = signer_job.split("- name: " + step_name, 1)[1].split(
+                    "\n      - name:", 1
+                )[0]
+                self.assertIn("VERSION: ${{ steps.identity.outputs.version }}", step)
+                self.assertIn('--version "${VERSION}"', step)
             process = subprocess.run(
                 [
                     "python3", "-m", "release.private_candidate_signing", "sign",
@@ -246,8 +269,8 @@ class PrivateCandidateSigningTests(unittest.TestCase):
             signed_extract = Path(tmp) / "signed-extract"
             signed_extract.mkdir(mode=0o700)
             signing.unbundle_artifacts(signed_bundle, signed_extract, version, signed=True)
-            self.assertTrue((signed_extract / "capivara-dsm-2.0.133-rc.15.provenance.sig").is_file())
-            self.assertTrue((signed_extract / "capivara-agent-linux-2.0.133-rc.15.private-candidate.sig").is_file())
+            self.assertTrue((signed_extract / f"capivara-dsm-{version}.provenance.sig").is_file())
+            self.assertTrue((signed_extract / f"capivara-agent-linux-{version}.private-candidate.sig").is_file())
 
     def test_recalculated_self_hashes_do_not_override_independent_build_reference(self):
         with tempfile.TemporaryDirectory(prefix="dsm-private-candidate-source-bind-") as tmp:

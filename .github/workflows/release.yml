@@ -233,6 +233,7 @@ jobs:
           persist-credentials: false
 
       - name: Fetch and independently validate the allowlisted candidate
+        id: identity
         env:
           PACKAGE_COMMIT: ${{ inputs.package_commit }}
         shell: bash
@@ -256,6 +257,9 @@ jobs:
             --repo "${GITHUB_WORKSPACE}/candidate" \
             --allowlist "${GITHUB_WORKSPACE}/release/private-candidate-allowlist.json" \
             --package-commit "${PACKAGE_COMMIT}"
+          VERSION=$(git -C "${GITHUB_WORKSPACE}/candidate" show "${PACKAGE_COMMIT}:version" | tr -d '\r\n')
+          [[ "${VERSION}" =~ ^2\.0\.133-rc\.[1-9][0-9]*$ ]] || { echo 'Invalid validated candidate version.' >&2; exit 2; }
+          printf 'version=%s\n' "${VERSION}" >>"${GITHUB_OUTPUT}"
 
       - name: Download independent reference from its separate runner
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -283,6 +287,7 @@ jobs:
 
       - name: Decrypt recipient-bound build artifact after environment approval
         env:
+          VERSION: ${{ steps.identity.outputs.version }}
           AGE_RECIPIENT: ${{ vars.CAPIVARA_DSM_PRIVATE_CANDIDATE_ARTIFACT_AGE_RECIPIENT }}
           AGE_IDENTITY: ${{ secrets.CAPIVARA_DSM_PRIVATE_CANDIDATE_ARTIFACT_AGE_IDENTITY }}
         shell: bash
@@ -302,7 +307,7 @@ jobs:
           mkdir -m 0700 -p "${RUNNER_TEMP}/dsm-private-dist"
           python3 release/private_candidate_signing.py unbundle \
             --bundle "${BUNDLE}" --dist "${RUNNER_TEMP}/dsm-private-dist" \
-            --version 2.0.133-rc.15
+            --version "${VERSION}"
           rm -f -- "${BUNDLE}" "${INCOMING}" "${INCOMING}.sha256"
 
       - name: Confirm the encrypted handoff retained the independent reference
@@ -352,6 +357,7 @@ jobs:
 
       - name: Store signed private candidate artifacts
         env:
+          VERSION: ${{ steps.identity.outputs.version }}
           AGE_RECIPIENT: ${{ vars.CAPIVARA_DSM_PRIVATE_CANDIDATE_ARTIFACT_AGE_RECIPIENT }}
         shell: bash
         run: |
@@ -361,7 +367,7 @@ jobs:
           BUNDLE="${RUNNER_TEMP}/dsm-private-signed.tar.gz"
           python3 release/private_candidate_signing.py bundle \
             --dist "${RUNNER_TEMP}/dsm-private-dist" --output "${BUNDLE}" \
-            --version 2.0.133-rc.15 --signed
+            --version "${VERSION}" --signed
           age -r "${AGE_RECIPIENT}" -o "${BUNDLE}.age" "${BUNDLE}"
           (cd "${RUNNER_TEMP}" && sha256sum "$(basename "${BUNDLE}").age" >"$(basename "${BUNDLE}").age.sha256")
           rm -rf -- "${RUNNER_TEMP}/dsm-private-dist" "${BUNDLE}"
