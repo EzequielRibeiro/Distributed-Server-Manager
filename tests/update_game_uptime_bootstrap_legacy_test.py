@@ -340,8 +340,8 @@ class LegacyContractTest(unittest.TestCase):
                 fields = ["S", str(parent)] + ["0"] * 17 + [str(ticks)]
                 (p / "stat").write_text(f"{pid} (fixture) " + " ".join(fields))
                 (p / "status").write_text("Uid: " + " ".join([str(uid)] * 4))
-                (p / "cgroup").write_bytes(b"0::" + group + b"\\n")
-                (p / "cmdline").write_bytes(b"\\0".join(args) + b"\\0")
+                (p / "cgroup").write_bytes(b"0::" + group + b"\n")
+                (p / "cmdline").write_bytes(b"\0".join(args) + b"\0")
                 return p
             parent = process(111, 1, 100, [b"/bin/bash", scheduler])
             child = process(222, 111, 200, argv)

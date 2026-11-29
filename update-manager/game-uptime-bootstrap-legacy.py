@@ -404,11 +404,11 @@ class InstalledFence:
             child_first = proc_identity(folder)
             parent_first = proc_identity(parent)
             scheduler = str(CONTROLLER / "dashboard/workers/scheduler_worker.sh").encode()
-            parent_args = parent_first[4].split(b"\\0")[:-1]
+            parent_args = parent_first[4].split(b"\0")[:-1]
             if (child_first[0] <= 0 or child_first[1] != parent_pid
                     or child_first[2] != (uid,) * 4
                     or child_first[3] != {worker_group}
-                    or child_first[4] != b"\\0".join(argv) + b"\\0"
+                    or child_first[4] != b"\0".join(argv) + b"\0"
                     or parent_first[0] != parent_ticks
                     or parent_first[2] != (uid,) * 4
                     or parent_first[3] != {worker_group}
