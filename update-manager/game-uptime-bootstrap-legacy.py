@@ -412,9 +412,11 @@ class InstalledFence:
                     or parent_first[0] != parent_ticks
                     or parent_first[2] != (uid,) * 4
                     or parent_first[3] != {worker_group}
-                    or parent_args not in ([b"/bin/bash", scheduler],
-                                           [b"bash", scheduler],
-                                           [b"/usr/bin/bash", scheduler])
+                    # The signed worker.sh launcher uses bash <script> daemon.
+                    # Match that complete command, never the offline --once path.
+                    or parent_args not in ([b"/bin/bash", scheduler, b"daemon"],
+                                           [b"bash", scheduler, b"daemon"],
+                                           [b"/usr/bin/bash", scheduler, b"daemon"])
                     or not os.path.samefile(folder / "exe", "/usr/bin/python3")):
                 return False
             # Verify the gate itself, not just the scheduler that invokes it.

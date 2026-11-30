@@ -343,7 +343,7 @@ class LegacyContractTest(unittest.TestCase):
                 (p / "cgroup").write_bytes(b"0::" + group + b"\n")
                 (p / "cmdline").write_bytes(b"\0".join(args) + b"\0")
                 return p
-            parent = process(111, 1, 100, [b"/bin/bash", scheduler])
+            parent = process(111, 1, 100, [b"bash", scheduler, b"daemon"])
             child = process(222, 111, 200, argv)
             (child / "exe").symlink_to("/usr/bin/python3")
             fence = bootstrap.legacy.InstalledFence(
@@ -361,6 +361,17 @@ class LegacyContractTest(unittest.TestCase):
                 self.assertFalse(covered(lock_fd=None))
                 self.assertFalse(covered(args=argv + [b"--once"]))
                 self.assertFalse(covered(groups={b"/other.slice"}))
+                for shell in (b"bash", b"/bin/bash", b"/usr/bin/bash"):
+                    (parent / "cmdline").write_bytes(
+                        b"\0".join([shell, scheduler, b"daemon"]) + b"\0")
+                    self.assertTrue(covered())
+                for args in ([b"bash", scheduler],
+                             [b"bash", scheduler, b"--once"],
+                             [b"bash", scheduler, b"daemon", b"extra"]):
+                    (parent / "cmdline").write_bytes(b"\0".join(args) + b"\0")
+                    self.assertFalse(covered())
+                (parent / "cmdline").write_bytes(
+                    b"\0".join([b"bash", scheduler, b"daemon"]) + b"\0")
                 with patch.object(fence.scope, "_mutator_bytes",
                                   side_effect=[(b"changed", 0), (b"signed", 0)]):
                     self.assertFalse(covered())
