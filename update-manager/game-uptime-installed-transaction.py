@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+import tempfile
 import time
 import uuid
 
@@ -421,6 +422,94 @@ def run(target):
         return _run_installed()
 
 
+def provision_operational_inputs():
+    """Capture real installed evidence for the fixed signed candidate."""
+    _require_trusted_snapshot(TARGET)
+    with _installed_runtime_imports():
+        from game_uptime_maintenance_hold import observe
+        from game_uptime_privileged_flock import exclusive_update_admission
+
+        with exclusive_update_admission(provision=False):
+            if observe().get("active") is not False:
+                raise InstalledTransactionBlocked("existing_hold_or_recovery_unverified")
+            review = _load("game-uptime-operational-release-review.py")
+            preflight = _load("game-uptime-preflight.py")
+            proof = review.verify_reviewed_artifact(TARGET)
+            baseline = review.verify_installed_baseline()
+            version = (INSTALLED / "version").read_text().strip()
+            if version != (review.BASELINE_DIR / "payload/version").read_text().strip():
+                raise InstalledTransactionBlocked("installed_version_baseline_mismatch")
+            _require_forward_version(INSTALLED, TARGET)
+            versions = STATE / "supervisor-versions"
+            _trusted(versions, directory=True)
+            supervisor_sha256 = review._active_supervisor_pin(versions)
+            pinned = versions / ("console-supervisor-" + supervisor_sha256 + ".py")
+            _trusted(pinned)
+            if hashlib.sha256(pinned.read_bytes()).hexdigest() != supervisor_sha256:
+                raise InstalledTransactionBlocked("versioned_supervisor_hash_mismatch")
+            contracts = {
+                role: review._wire_contract(review.BASELINE_DIR / "payload", relative)
+                for role, relative in review._CONTRACTS
+            }
+            if any(review._wire_contract(root, relative) != contracts[role]
+                   for role, relative in review._CONTRACTS for root in (INSTALLED, TARGET)):
+                raise InstalledTransactionBlocked("signed_wire_contract_mismatch")
+            daemon_witness = review.installed_daemon_witness()
+            inventory = preflight.reporter.report()
+            witness = preflight._handoff_witness(inventory)
+            if witness["verified_for_disposable_rehearsal"] is not True:
+                raise InstalledTransactionBlocked("active_game_inventory_unverified")
+            units = [entry["unit"] for entry in witness["original_units"]]
+            inputs = {
+                "expected_active_units": units,
+                "expected_game_witness": witness["original_units"],
+                "supervisor_versions_dir": versions,
+                "supervisor_expected_sha256": supervisor_sha256,
+                **contracts,
+            }
+            result = preflight.preflight(INSTALLED, TARGET, **inputs)
+            _select_candidate({**result, "operational_release_review": proof})
+            if (any(result.get(key) is not True for key in (
+                    "no_drain_handoff_witness_verified",
+                    "no_drain_operational_coverage_verified", "no_drain_compatibility_verified"))
+                    or (result.get("release_impact") or {}).get(
+                        "installed_baseline_review", {}).get("verified_archive_sha256")
+                        != baseline["verified_archive_sha256"]
+                    or review.installed_daemon_witness() != daemon_witness
+                    or review._active_supervisor_pin(versions) != supervisor_sha256
+                    or review.verify_reviewed_artifact(TARGET) != proof
+                    or observe().get("active") is not False):
+                raise InstalledTransactionBlocked("operational_inputs_observation_unstable")
+
+            evidence = {
+                "schema_version": 2, "release_sha256": proof["verified_archive_sha256"],
+                "baseline_sha256": baseline["verified_archive_sha256"],
+                "installed_version": version, "active_game_witness": witness["original_units"],
+                "daemon_witness": daemon_witness, "expected_active_units": units,
+                **{key: inputs[key] for key in ("supervisor_expected_sha256",
+                                                "controller_contract", "agent_contract")},
+            }
+            raw = (json.dumps(evidence, sort_keys=True, separators=(",", ":")) + "\n").encode()
+            if len(raw) > 16384:
+                raise InstalledTransactionBlocked("operational_inputs_too_large")
+            fd, temporary = tempfile.mkstemp(prefix=".operational-inputs-", dir=TARGET.parent)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(raw)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, TARGET.parent / "operational-inputs.json")
+                folder = os.open(TARGET.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    os.fsync(folder)
+                finally:
+                    os.close(folder)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
+            return {"status": "provisioned", "release_sha256": evidence["release_sha256"],
+                    "live_no_drain_authorized": False}
+
+
 def _run_installed():
     preflight = _load("game-uptime-preflight.py")
     review = preflight.collect_operational_review(INSTALLED, TARGET, include_remote_diagnostics=False)
@@ -814,12 +903,14 @@ def main():
     try:
         if len(sys.argv) == 3 and sys.argv[1] == "--recover":
             result = recover(sys.argv[2])
+        elif sys.argv[1:] == ["--provision-operational-inputs"]:
+            result = provision_operational_inputs()
         elif len(sys.argv) == 2:
             result = run(sys.argv[1])
         else:
             raise InstalledTransactionBlocked("exactly_one_reviewed_payload_or_recovery_id_required")
         print(json.dumps(result, sort_keys=True))
-        return 0 if result["status"] == "verified" else 2
+        return 0 if result["status"] in ("verified", "provisioned") else 2
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
         print(json.dumps({"status": "blocked", "reason": str(exc)[:1000],
                           "ordinary_draining_fallback": False}, sort_keys=True))

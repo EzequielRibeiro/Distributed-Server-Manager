@@ -110,6 +110,36 @@ class BootstrapTest(unittest.TestCase):
         self.assertEqual(process.stdout.readline().strip(), "ready")
         return process
 
+    def test_controller_layout_recovers_legacy_inventory_before_hybrid_publication(self):
+        state = self.work.parent
+        libexec = state / "libexec"
+        libexec.mkdir()
+        old = state / "bootstrap-controller"
+        old.mkdir(mode=0o700)
+        with patch.multiple(bootstrap.legacy, STATE=state, LIBEXEC=libexec):
+            work, destinations = bootstrap._publication_layout("controller", "prepare")
+            self.assertEqual(work, old)
+            self.assertEqual(destinations["agent"], libexec / "capivara-dsm-928-agent")
+            self.assertEqual(set(destinations),
+                             {"agent", "updater", "installed-baseline", "supervisor-versions"})
+            legacy_entries = set(destinations) - {"agent"}
+            bootstrap._record(old / "prepared.json", {"entries": dict.fromkeys(legacy_entries)})
+            with self.assertRaisesRegex(bootstrap.Blocked, "recover_legacy_bootstrap"):
+                bootstrap._publication_layout("controller", "prepare")
+            work, previous = bootstrap._publication_layout("controller", "recover")
+            self.assertEqual(work, old)
+            self.assertEqual(set(previous), legacy_entries)
+            tx = "a" * 32
+            bootstrap._record(old / "request.json", {
+                "kind": "DSM928LegacyBootstrap", "transaction_id": tx, "role": "controller",
+            })
+            bootstrap._record(old / "terminal.json", {
+                "phase": "applied", "transaction_id": tx, "live_no_drain_authorized": False,
+            })
+            repair, current = bootstrap._publication_layout("controller", "prepare")
+            self.assertEqual(repair, state / "bootstrap-controller-hybrid")
+            self.assertEqual(current, destinations)
+
     def test_active_mutator_blocks_even_with_empty_queues_then_can_finish(self):
         process = self.start_mutator()
         with self.assertRaisesRegex(bootstrap.Blocked, "mutator_active"):
@@ -231,6 +261,36 @@ class BootstrapTest(unittest.TestCase):
         self.assertEqual((self.destination / "payload").read_text(), "original")
         self.assertFalse(self.blocked_admission())
         self.assertEqual(self.run_phase("recover")["phase"], "recovered")
+
+    def test_interrupted_controller_publication_rolls_back_hybrid_and_updater(self):
+        sources, destinations = {}, {}
+        for name in ("agent", "updater", "installed-baseline", "supervisor-versions"):
+            sources[name] = self.work.parent / ("source-" + name)
+            destinations[name] = self.work.parent / ("installed-" + name)
+            sources[name].mkdir(mode=0o755)
+            destinations[name].mkdir(mode=0o755)
+            (sources[name] / "payload").write_text("candidate-" + name)
+            (destinations[name] / "payload").write_text("original-" + name)
+        self.runner.stage_inputs = lambda *_: (sources, {"review": "fixture"})
+        self.runner.destinations = destinations
+        self.runner.run("controller", "prepare")
+        rename = bootstrap._rename
+
+        def interrupted(source, target):
+            if target.name.startswith(".installed-updater.backup-"):
+                raise OSError("interrupted updater publication")
+            return rename(source, target)
+
+        with patch.object(bootstrap, "_rename", side_effect=interrupted):
+            with self.assertRaisesRegex(OSError, "interrupted updater"):
+                self.runner.run("controller", "apply")
+        self.assertEqual((destinations["agent"] / "payload").read_text(), "candidate-agent")
+        self.assertTrue(self.blocked_admission())
+        for _ in range(2):
+            self.assertEqual(self.runner.run("controller", "recover")["phase"], "recovered")
+            for name, destination in destinations.items():
+                self.assertEqual((destination / "payload").read_text(), "original-" + name)
+            self.assertFalse(self.blocked_admission())
 
     def test_pending_marker_blocks_after_runtime_hold_is_lost(self):
         self.run_phase("prepare")

@@ -567,6 +567,62 @@ def _installed_runtime():
         sys.path.remove(str(runtime))
 
 
+def _previous_terminal_phase(work, role):
+    request = _read(work / "request.json")
+    terminal = _read(work / "terminal.json")
+    phase = terminal.get("phase")
+    if (request.get("role") != role
+            or request.get("kind") != "DSM928LegacyBootstrap"
+            or not re.fullmatch(r"[0-9a-f]{32}", str(request.get("transaction_id")))
+            or terminal.get("transaction_id") != request["transaction_id"]
+            or terminal.get("live_no_drain_authorized") is not False
+            or phase not in ("applied", "recovered", "cancelled")
+            or (phase == "cancelled" and terminal.get("publication_performed") is not False)):
+        raise Blocked("previous_bootstrap_terminal_unverified")
+    return phase
+
+
+def _publication_layout(role, phase):
+    work = legacy.STATE / ("bootstrap-" + role)
+    destinations = {"agent": legacy.LIBEXEC / "capivara-dsm-928-agent"}
+    if role == "agent" and os.path.lexists(work):
+        stage._trusted(work, directory=True)
+        terminal = work / "terminal.json"
+        refresh = work.with_name("bootstrap-agent-hybrid-refresh")
+        if (terminal.exists() and _previous_terminal_phase(work, role) == "applied"
+                and (phase == "prepare" or os.path.lexists(refresh))):
+            # An applied standalone still needs a new witness for the exact
+            # signed archive used to repair the Controller publication.
+            return refresh, destinations
+    if role == "controller":
+        legacy_destinations = {
+            "updater": legacy.LIBEXEC / "capivara-dsm-928-updater",
+            "installed-baseline": legacy.STATE / "installed-baseline",
+            "supervisor-versions": legacy.STATE / "supervisor-versions",
+        }
+        destinations.update(legacy_destinations)
+        if os.path.lexists(work):
+            stage._trusted(work, directory=True)
+            records = ("prepared.json", "staging.json", "cancel-intent.json")
+            old_inventory = any(
+                set(_read(work / name)["entries"]) == set(legacy_destinations)
+                for name in records if (work / name).exists())
+            if old_inventory:
+                terminal = work / "terminal.json"
+                repair = work.with_name("bootstrap-controller-hybrid")
+                if terminal.exists() and (phase == "prepare" or repair.exists()):
+                    # Keep the prior publication and its backups for audit.
+                    # A fresh transaction will acquire the normal mutex and
+                    # holds before touching any destination.
+                    _previous_terminal_phase(work, role)
+                    work = repair
+                elif phase in ("recover", "cancel"):
+                    destinations = legacy_destinations
+                else:
+                    raise Blocked("recover_legacy_bootstrap_before_hybrid_publication")
+    return work, destinations
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=("prepare", "apply", "recover", "cancel", "admin-topology", "install-admin-gate", "witness"))
@@ -615,20 +671,13 @@ def main():
                                           check=False, cwd="/").returncode
 
             fence.verify_policy_file()
-            work = legacy.STATE / ("bootstrap-" + args.role)
+            work, destinations = _publication_layout(args.role, args.phase)
             if args.phase == "prepare":
                 work.mkdir(mode=0o700, exist_ok=True)
                 _sync_dir(work.parent)
             stage._trusted(work, directory=True)
             if stat.S_IMODE(work.stat().st_mode) != 0o700:
                 raise Blocked("bootstrap_transaction_storage_not_private")
-            destinations = {"agent": legacy.LIBEXEC / "capivara-dsm-928-agent"}
-            if args.role == "controller":
-                destinations = {
-                    "updater": legacy.LIBEXEC / "capivara-dsm-928-updater",
-                    "installed-baseline": legacy.STATE / "installed-baseline",
-                    "supervisor-versions": legacy.STATE / "supervisor-versions",
-                }
 
             def stage_inputs(role, root):
                 version = (stage.REVIEWED / "payload/version").read_text().strip()
@@ -657,7 +706,15 @@ def main():
                     raise Blocked("staged_agent_snapshot_inventory_changed")
                 sources = {name: bundle / name for name in destinations}
                 if role == "controller":
+                    previous_baseline = destinations["installed-baseline"]
                     sources["installed-baseline"] = reference
+                    if os.path.lexists(previous_baseline):
+                        stage._trusted_tree(previous_baseline, no_bytecode=True)
+                        installed_proof = review._verify_fixed_artifact(
+                            previous_baseline / "payload", previous_baseline)
+                        if installed_proof != review._verify_fixed_artifact(reference / "payload", reference):
+                            raise Blocked("existing_installed_baseline_mismatch")
+                        sources["installed-baseline"] = previous_baseline
                     versions = root / "supervisor-publication"
                     if not versions.exists():
                         previous = destinations["supervisor-versions"]

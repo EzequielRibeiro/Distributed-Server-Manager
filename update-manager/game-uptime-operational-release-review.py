@@ -95,6 +95,59 @@ def _wire_contract(root, relative):
     return ast.literal_eval(matches[0])
 
 
+def installed_daemon_witness():
+    probe = _load("dsm928_operational_inputs_identity", "game-uptime-live-daemon-identity.py")
+    controller = probe._controller_identity()
+    workers = probe._workers_identity()
+    if (controller.get("identity_verified") is not True
+            or workers.get("all_nine_workers_verified") is not True):
+        raise OperationalReviewBlocked("operational_inputs_daemon_identity_unverified")
+    identities = {"controller": controller, "worker_supervisor": workers["supervisor_identity"],
+                  **workers["worker_identities"]}
+    witness = {name: {key: item[key] for key in ("pid", "start_ticks")}
+               for name, item in identities.items()}
+    witness["boot_id"] = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    return witness
+
+
+_INPUT_FIELDS = {"schema_version", "release_sha256", "installed_version",
+                 "controller_contract", "agent_contract", "expected_active_units",
+                 "supervisor_expected_sha256"}
+_CONTRACTS = (
+    ("controller_contract", "dashboard/game_uptime_heartbeat_compat.py"),
+    ("agent_contract", "agents/linux/runtime/game_uptime_agent_wire.py"),
+)
+
+
+def _canonical(value):
+    return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+def _active_supervisor_pin(versions):
+    _trusted_root_dir(versions)
+    path = versions / "active-pin.json"
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0
+                or before.st_nlink != 1 or before.st_mode & 0o022
+                or not 0 < before.st_size <= 256):
+            raise OperationalReviewBlocked("untrusted_active_supervisor_pin")
+        raw = stream.read(257)
+        def identity(info):
+            return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
+                    info.st_size, info.st_ctime_ns, info.st_mtime_ns)
+        if (len(raw) != before.st_size or identity(before) != identity(os.fstat(stream.fileno()))
+                or identity(before) != identity(path.lstat())):
+            raise OperationalReviewBlocked("active_supervisor_pin_changed")
+    record = json.loads(raw)
+    if (type(record) is not dict or set(record) != {"sha256"}
+            or type(record["sha256"]) is not str
+            or not re.fullmatch(r"[0-9a-f]{64}", record["sha256"])):
+        raise OperationalReviewBlocked("active_supervisor_pin_invalid")
+    return record["sha256"]
+
+
 def read_operational_inputs(installed: Path, target: Path, proof: dict, *,
                             review_dir: Path = REVIEW_DIR):
     """Read an independent host review bound to the signed release bytes."""
@@ -121,12 +174,13 @@ def read_operational_inputs(installed: Path, target: Path, proof: dict, *,
     finally:
         os.close(fd)
     inputs = json.loads(raw)
-    if (raw != (json.dumps(inputs, sort_keys=True, separators=(",", ":")) + "\n").encode()
-            or type(inputs) is not dict
-            or set(inputs) != {"schema_version", "release_sha256", "installed_version",
-                               "controller_contract", "agent_contract", "expected_active_units",
-                               "supervisor_expected_sha256"}
-            or type(inputs["schema_version"]) is not int or inputs["schema_version"] != 1
+    if type(inputs) is not dict or raw != _canonical(inputs):
+        raise OperationalReviewBlocked("operational_inputs_binding_invalid")
+    schema = inputs.get("schema_version")
+    if (type(schema) is not int or schema not in (1, 2)
+            or (Path(review_dir) == REVIEW_DIR and schema != 2)
+            or set(inputs) != (_INPUT_FIELDS | ({"active_game_witness", "baseline_sha256", "daemon_witness"}
+                                                if schema == 2 else set()))
             or not re.fullmatch(r"[0-9a-f]{64}", str(inputs["release_sha256"]))
             or inputs["release_sha256"] != proof.get("verified_archive_sha256")
             or inputs["installed_version"] != (installed / "version").read_text().strip()):
@@ -134,16 +188,28 @@ def read_operational_inputs(installed: Path, target: Path, proof: dict, *,
     pin = inputs["supervisor_expected_sha256"]
     if type(pin) is not str or not re.fullmatch(r"[0-9a-f]{64}", pin):
         raise OperationalReviewBlocked("operational_supervisor_pin_invalid")
-    for role, relative in (
-            ("controller_contract", "dashboard/game_uptime_heartbeat_compat.py"),
-            ("agent_contract", "agents/linux/runtime/game_uptime_agent_wire.py")):
+    for role, relative in _CONTRACTS:
         expected = inputs[role]
         if type(expected) is not dict or any(
                 _wire_contract(root, relative) != expected for root in (installed, target)):
             raise OperationalReviewBlocked("reviewed_wire_contract_mismatch:" + role)
     versions = review_dir.parent / "supervisor-versions"
     _trusted_root_dir(versions)
+    identity = {}
+    if schema == 2:
+        baseline = verify_installed_baseline()
+        if (baseline["verified_archive_sha256"] != inputs["baseline_sha256"]
+                or inputs["installed_version"] != (BASELINE_DIR / "payload/version").read_text().strip()
+                or pin != _active_supervisor_pin(versions)):
+            raise OperationalReviewBlocked("operational_inputs_baseline_or_supervisor_changed")
+        witness = inputs["active_game_witness"]
+        if installed_daemon_witness() != inputs["daemon_witness"]:
+            raise OperationalReviewBlocked("operational_daemon_identity_changed")
+        if type(witness) is not list:
+            raise OperationalReviewBlocked("operational_game_witness_invalid")
+        identity["expected_game_witness"] = witness
     return {
+        **identity,
         "expected_active_units": inputs["expected_active_units"],
         "controller_contract": inputs["controller_contract"],
         "agent_contract": inputs["agent_contract"],
@@ -306,6 +372,17 @@ def _verify_fixed_artifact(target: Path, folder: Path) -> dict:
     return status
 
 
+def _local_fence_identities(snapshot):
+    """Use inode identity for readiness and leave occupancy to admission."""
+    if snapshot.get("status") != "incomplete_live_admission_evidence":
+        return None
+    entries = [snapshot["controller_agent_http"], *snapshot["workers"].values()]
+    if any(entry.get("status") not in ("lock_free_not_ack", "in_flight_or_fenced")
+           or not entry.get("inode_identity") for entry in entries):
+        return None
+    return {entry["path"]: entry["inode_identity"] for entry in entries}
+
+
 def evaluate(target: Path, *, review_dir: Path = REVIEW_DIR,
              trusted_inputs_only: bool = True,
              include_remote_diagnostics: bool = True) -> dict:
@@ -377,11 +454,12 @@ def evaluate(target: Path, *, review_dir: Path = REVIEW_DIR,
         else:
             controller = status["local_kernel_fences"]["controller_agent_http"]
             workers = status["local_kernel_fences"]["workers"]
-            if controller["status"] != "lock_free_not_ack":
-                status["blockers"].append("controller_http_lock_busy_or_unverified")
-            if any(entry["status"] != "lock_free_not_ack"
-                   for entry in workers.values()):
-                status["blockers"].append("worker_lock_busy_or_unverified")
+            for name, entries in (("controller_http", [controller]),
+                                  ("worker", workers.values())):
+                if any(not entry.get("inode_identity") for entry in entries):
+                    status["blockers"].append(name + "_lock_unverified")
+                elif any(entry["in_flight"] for entry in entries):
+                    status["blockers"].append(name + "_lock_busy")
     except Exception:
         status["local_kernel_fences"] = {
             "status": "diagnostic_unavailable", "controller_http_acked": False,
@@ -424,9 +502,16 @@ def evaluate(target: Path, *, review_dir: Path = REVIEW_DIR,
             raise OperationalReviewBlocked("initial_local_fence_probe_unavailable")
         second_fences = local_probe.observe_local_fences()
         first_fences = status["local_kernel_fences"]
-        stable = (first_fences == second_fences
-                  and first_fences.get("status")
-                  == "incomplete_live_admission_evidence")
+        def inode_inventory(fences):
+            if fences.get("status") != "incomplete_live_admission_evidence":
+                return {}
+            return {"controller": fences["controller_agent_http"].get("inode_identity"),
+                    **{name: entry.get("inode_identity")
+                       for name, entry in fences["workers"].items()}}
+
+        inodes = inode_inventory(first_fences)
+        stable = bool(inodes and all(inodes.values())
+                      and inodes == inode_inventory(second_fences))
         status["local_fence_drift_guard"] = {
             "status": "stable_read_only_lock_snapshots" if stable else "blocked",
             "snapshots_stable": stable,
@@ -517,6 +602,8 @@ def evaluate(target: Path, *, review_dir: Path = REVIEW_DIR,
     # unhealthy observations, fail-closed before any persistent hold.
     retained_only = {
         "no_durable_quiescence_hold_established",
+        "controller_http_lock_busy",
+        "worker_lock_busy",
         "daemon_lock_coverage_and_inflight_jobs_not_proven",
         "transactional_fence_not_held_by_live_updater",
         "remote_agent_quiescence_not_acknowledged",

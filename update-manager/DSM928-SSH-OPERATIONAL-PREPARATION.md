@@ -118,14 +118,30 @@ an earlier candidate, not the current HEAD. The first fence-aware release
 changes systemd/Agent/updater code and may require separately approved
 maintenance; never fall back to a draining update automatically.
 
-The read-only preflight consumes a canonical, independently reviewed
-`operational-inputs.json` beside the signed release. Its schema version is
-1. It names the verified archive SHA-256, installed version, Controller and
-Agent compatibility contracts, exact expected active unit names and the
-Minecraft supervisor SHA-256. The supervisor version directory is the
-root-owned `supervisor-versions` sibling of `reviewed-release`. The
-executor re-reads these inputs under the retained scope and re-checks the
-game witnesses before preparing the file journal.
+The read-only preflight consumes the root-owned schema-2
+`operational-inputs.json` beside the signed release. The installed transaction
+owner provisions it under the updater admission mutex. The record contains the
+independent candidate and baseline archive SHA-256 values, installed version,
+Controller and Agent wire contracts, exact local game inventory and process
+witnesses, Controller and Worker process identities, and the versioned
+supervisor SHA-256. The executor re-reads it under retained admission. Remote
+Agent and game evidence is collected by the authenticated transaction protocol.
+
+From the root-owned updater snapshot, run:
+
+```bash
+owner=/usr/local/libexec/capivara-dsm-928-updater/update-manager
+payload=/var/lib/capivara-dsm-928/reviewed-release/payload
+/usr/bin/python3 -I -S -B "$owner/game-uptime-installed-transaction.py" --provision-operational-inputs
+/usr/bin/python3 -I -S -B "$owner/game-uptime-preflight.py" /opt/dsm "$payload"
+/usr/bin/python3 -I -S -B "$owner/game-uptime-installed-transaction.py" "$payload"
+```
+
+Execute the third command only in the authorized validation window after
+reviewing signatures, exact file plan, and real inventory. If the operation
+returns a transaction requiring recovery, use the original transaction ID and
+reviewed payload with the installed owner's recovery entrypoint. Record the
+outcome, both hosts' process identities, and terminal hold state.
 
 The restart candidate in the file plan does not establish service ownership
 or claim a rollback result. Ownership comes from the retained service
@@ -228,10 +244,16 @@ manually change status or bypass the fence.
 ### Bootstrap transacional de rc.12 e rc.9
 
 O comando independente `game-uptime-bootstrap.py` publica os snapshots do
-updater, do endpoint Agent e do supervisor. O baseline do Controller
+updater, do endpoint Agent híbrido e do supervisor. O baseline do Controller
 corresponde ao pacote legado instalado. A identidade do candidato continua
 vinculada ao pacote assinado em `reviewed-release`. A transação é específica
 para o Controller rc.12 e o Agent standalone rc.9 do contrato revisado.
+Quando um bootstrap anterior omitiu o endpoint híbrido, a publicação
+corretiva preserva o journal anterior e usa um novo pedido. Primeiro resolva
+qualquer hold ou recuperação pendente. Use o mesmo pacote de bootstrap
+assinado nos dois hosts. Depois do recibo terminal dos dois hosts, guarde o
+pacote de bootstrap e aprovisione separadamente o candidato mínimo em
+`reviewed-release`.
 
 Em laboratório, instale a árvore auditada em
 `/usr/local/libexec/capivara-dsm-928-bootstrap` com arquivos e diretórios

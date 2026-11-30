@@ -1197,21 +1197,32 @@ def _check_hybrid_mutators(installed, snapshot, units, *, systemctl, identity):
         raise LocalScopeLeaseBlocked("installed_hybrid_worker_identity_changed")
 
 
-def observe_managed_mutator_coverage():
-    """Verify the installed paths; observations alone do not retain admission."""
+def _installed_mutator_baseline():
+    snapshot = Path(__file__).resolve().parent
+    loader = SourceFileLoader("dsm928_mutator_baseline_review",
+                              str(snapshot / "game-uptime-operational-release-review.py"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    review = importlib.util.module_from_spec(spec)
+    loader.exec_module(review)
+    return review.BASELINE_DIR / "payload", review.verify_installed_baseline()
+
+
+def observe_managed_mutator_coverage(*, baseline=None):
+    """Verify installed callers against the signed installed release."""
     try:
         _check_controller_topology_settled()
-        snapshot = Path(__file__).resolve().parents[1]
-        path = snapshot / "update-manager/game-uptime-live-daemon-identity.py"
+        if baseline is None:
+            baseline, _ = _installed_mutator_baseline()
+        path = Path(__file__).with_name("game-uptime-live-daemon-identity.py")
         loader = SourceFileLoader("dsm928_mutator_worker_identity", str(path))
         spec = importlib.util.spec_from_loader(loader.name, loader)
         identity = importlib.util.module_from_spec(spec)
         loader.exec_module(identity)
-        _check_hybrid_mutators(Path("/opt/dsm"), snapshot, Path("/etc/systemd/system"),
+        _check_hybrid_mutators(Path("/opt/dsm"), baseline, Path("/etc/systemd/system"),
                                systemctl=_systemd_read, identity=identity)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError,
             subprocess.SubprocessError) as exc:
-        reason = str(exc) if isinstance(exc, LocalScopeLeaseBlocked) else type(exc).__name__
+        reason = str(exc) or type(exc).__name__
         return ("installed_systemd_mutation_callers_unverified", reason)
     return ()
 
@@ -1376,9 +1387,17 @@ def retain_installed_host_scope(
         _check_controller_topology_settled()
         _check_installed_systemd_work()
         initial_games = _installed_game_snapshot()
+        baseline_reference = None
+
+        def managed_mutator_blockers():
+            nonlocal baseline_reference
+            if baseline_reference is None:
+                baseline_reference = _installed_mutator_baseline()
+            return observe_managed_mutator_coverage(baseline=baseline_reference[0])
+
         if not recover_existing:
             def before_prepare():
-                if observe_managed_mutator_coverage():
+                if managed_mutator_blockers():
                     raise LocalScopeLeaseBlocked("managed_local_mutator_coverage_unverified")
                 _check_controller_topology_settled()
                 _check_installed_systemd_work()
@@ -1455,7 +1474,7 @@ def retain_installed_host_scope(
                 _check_controller_topology_settled()
                 _check_installed_systemd_work()
                 daemon_checkpoint()
-                if observe_managed_mutator_coverage():
+                if managed_mutator_blockers():
                     raise LocalScopeLeaseBlocked("managed_local_mutator_coverage_unverified")
                 _check_installed_systemd_work()
                 if distributed is not None:
@@ -1471,6 +1490,8 @@ def retain_installed_host_scope(
                 A failed or partial replacement leaves the scope blocked.
                 """
                 nonlocal initial_inventory, recovery_evidence, original_evidence
+                if _installed_mutator_baseline() != baseline_reference:
+                    raise LocalScopeLeaseBlocked("signed_installed_baseline_changed_after_restart")
                 retained_fence_checkpoint()
                 _check_installed_systemd_work()
                 raw = _root_file(witness_path, 32768)
@@ -1521,7 +1542,7 @@ def retain_installed_host_scope(
                 """Fixed restart operation, gated by positive retained admission."""
                 if (scope_result.get("all_mutators_fenced") is not True
                         or scope_result.get("external_jobs_acked") is not True
-                        or observe_managed_mutator_coverage()):
+                        or managed_mutator_blockers()):
                     raise LocalScopeLeaseBlocked("retained_operational_guarantees_missing")
                 checkpoint()
                 if len(recovery_evidence) >= 2:
@@ -1611,7 +1632,7 @@ def retain_installed_host_scope(
             checkpoint()
             # checkpoint verified managed callers while every local lock is
             # retained and independently rejected queued jobs and cron work.
-            coverage = observe_managed_mutator_coverage()
+            coverage = managed_mutator_blockers()
             if coverage:
                 raise LocalScopeLeaseBlocked("managed_local_mutator_coverage_unverified")
             local_ack_payload = {
@@ -1648,7 +1669,7 @@ def retain_installed_host_scope(
                    "controller_registry_inventory_matched": True,
                    "known_database_job_queues_terminal": True,
                    "checkpoint": checkpoint,
-                   "managed_mutator_blockers": observe_managed_mutator_coverage,
+                   "managed_mutator_blockers": managed_mutator_blockers,
                    "finalize_terminal": finalize_terminal,
                    "mark_apply_started": mark_apply_started,
                    "restart_control_plane": restart_control_plane,
