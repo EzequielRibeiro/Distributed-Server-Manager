@@ -326,6 +326,25 @@ def _retain_agent_operations(stack: ExitStack, runtime_dir: Path,
         raise LocalScopeLeaseBlocked("agent_operation_lock_unavailable") from exc
 
 
+def _acquire_controller_locks(ordered, acquired, *, deadline):
+    while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise LocalScopeLeaseBlocked("local_admission_wait_deadline")
+        try:
+            for path, uid in ordered:
+                fd = _open_existing_lock(path, owner_uid=uid)
+                acquired.append(fd)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            while acquired:
+                os.close(acquired.pop())
+            if deadline is None or time.monotonic() >= deadline:
+                raise LocalScopeLeaseBlocked("controller_or_worker_operation_in_flight") from exc
+            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+        else:
+            return
+
+
 @contextmanager
 def retain_local_scopes(*, transaction_id: str, release_sha256: str,
                         expected_controller_uid: int,
@@ -459,9 +478,8 @@ def retain_local_scopes(*, transaction_id: str, release_sha256: str,
             finally:
                 sys.path.remove(runtime)
             agent_locks.enter_context(exclusive_update_admission(provision=False))
-        # Installed scopes reserve HTTP admission before waiting for current
-        # holders. Fixtures retain their original nonblocking contract.
-        # No hold or positive evidence is created until ALL locks are held.
+        # Retry the whole lock set so a worker can finish through HTTP
+        # while another lock is contested. No hold is written during retries.
         deadline = time.monotonic()
         if root is None:
             budget = 45.0
@@ -475,24 +493,8 @@ def retain_local_scopes(*, transaction_id: str, release_sha256: str,
         )
         if root is None:
             ordered = ((CONTROLLER_ADMISSION_LOCK, expected_controller_uid), *ordered)
-        for path, uid in ordered:
-            fd = _open_existing_lock(path, owner_uid=uid)
-            try:
-                while True:
-                    try:
-                        if root is None and time.monotonic() >= deadline:
-                            raise LocalScopeLeaseBlocked("local_admission_wait_deadline")
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        break
-                    except BlockingIOError as exc:
-                        if root is not None or time.monotonic() >= deadline:
-                            raise LocalScopeLeaseBlocked("controller_or_worker_operation_in_flight") from exc
-                        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-            except BaseException:
-                os.close(fd)
-                raise
-            acquired.append(fd)
-            lock_paths.append((path, uid))
+        _acquire_controller_locks(ordered, acquired, deadline=deadline if root is None else None)
+        lock_paths.extend(ordered)
         if fresh:
             agent_checkpoint = _retain_agent_operations(
                 agent_locks, controller_lock.parent, owner=owner, installed=root is None)

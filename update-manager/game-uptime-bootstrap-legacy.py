@@ -36,6 +36,33 @@ AGENT_SERVICES = (
     "capivara-agent-backup-restore@.service", "capivara-agent-firewall@.service",
     "capivara-agent-materialize@.service",
 )
+AGENT_BYTECODE_UNITS = tuple(
+    name for name in AGENT_SERVICES
+    if name.endswith(".service") and name != "capivara-agent.service"
+)
+BYTECODE_DROPIN = "99-dsm928-no-bytecode.conf"
+
+
+def bytecode_dropin(fragment):
+    """Reproduce the signed command lists with one added interpreter flag."""
+    commands = {}
+    for raw in fragment.splitlines():
+        key, _, command = raw.partition(b"=")
+        if key not in (b"ExecStartPre", b"ExecStart"):
+            continue
+        if not re.fullmatch(rb"\+?/usr/bin/python3 [^\\\r\n]+", command):
+            raise BootstrapBlocked("unverified_legacy_python_command")
+        commands.setdefault(key, []).append(
+            command.replace(b"/usr/bin/python3 ", b"/usr/bin/python3 -B ", 1))
+    if len(commands.get(b"ExecStart", [])) != 1:
+        raise BootstrapBlocked("unverified_legacy_python_entrypoint")
+    lines = [b"[Service]", b"Environment=PYTHONDONTWRITEBYTECODE=1"]
+    for key, values in commands.items():
+        lines.append(key + b"=")
+        lines.extend(key + b"=" + value for value in values)
+    return b"\n".join(lines) + b"\n"
+
+
 CONTROLLER_SERVICES = (
     "dsm-dashboard.service", "dsm-dashboard-worker.service", "dsm-alert-engine.service",
     "dsm-controller-log-reader.service", "dsm-controller-service-topology.service",
@@ -79,6 +106,32 @@ class InstalledFence:
             self.scope._effective_mutator_unit(
                 unit.replace("@.", "@dsm928-probe."), UNITS / unit, expected,
                 systemctl=self.scope._systemd_read)
+
+    def _bytecode_unit(self, name, expected):
+        unit = name.replace("@.", "@dsm928-probe.")
+        fragment = UNITS / name
+        folder = UNITS / (name + ".d")
+        dropin = folder / BYTECODE_DROPIN
+        show = lambda: self.scope._systemd_read(
+            "show", unit, "--no-pager",
+            "--property=LoadState,FragmentPath,DropInPaths,NeedDaemonReload,KillMode")
+        raw = show()
+        if raw.splitlines().count("DropInPaths=") == 1 and not os.path.lexists(dropin):
+            self.scope._effective_mutator_unit(unit, fragment, expected,
+                                               systemctl=self.scope._systemd_read)
+            return None
+        info = folder.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise BootstrapBlocked("untrusted_rc9_bytecode_dropin_directory")
+        required = {"LoadState=loaded", "FragmentPath=" + str(fragment),
+                    "DropInPaths=" + str(dropin), "NeedDaemonReload=no",
+                    "KillMode=control-group"}
+        if (len(raw.splitlines()) != len(required) or set(raw.splitlines()) != required
+                or self.scope._mutator_bytes(fragment, owner=0)[0] != expected
+                or self.scope._mutator_bytes(dropin, owner=0)[0] != bytecode_dropin(expected)
+                or show() != raw):
+            raise BootstrapBlocked("unverified_rc9_bytecode_unit:" + name)
+        return self.scope._evidence_identity(dropin)
 
     def _agent_unit(self, unit, expected):
         # Only the two reviewed operational drop-ins are permitted. Pin
@@ -251,11 +304,17 @@ class InstalledFence:
             raise BootstrapBlocked("standalone_mutator_source_inventory_mismatch")
         self._source_files(AGENT, mapping, [before["start_ticks"]])
         self._installed_units(AGENT_SERVICES)
+        bytecode_evidence = {}
         for name in AGENT_SERVICES:
             expected = (self.reference / "agents/linux/services" / name).read_bytes()
             if hashlib.sha256(expected).hexdigest() != package["services/" + name]["sha256"]:
                 raise BootstrapBlocked("standalone_unit_contract_differs_from_rc9:" + name)
-            pins = self._unit(name, expected)
+            if name in AGENT_BYTECODE_UNITS:
+                pins = self._bytecode_unit(name, expected)
+                if pins is not None:
+                    bytecode_evidence[name] = pins
+            else:
+                pins = self._unit(name, expected)
             if name == "capivara-agent.service":
                 agent_unit_evidence = pins
         env = (Path("/proc") / str(before["pid"]) / "environ").read_bytes()
@@ -270,7 +329,10 @@ class InstalledFence:
             raise BootstrapBlocked("standalone_daemon_identity_changed")
         # Keep the signed source/daemon witness intact and bind the exact
         # reviewed local configuration to every prepare/apply checkpoint.
-        return {**before, "agent_unit_evidence": agent_unit_evidence}
+        if bytecode_evidence and set(bytecode_evidence) != set(AGENT_BYTECODE_UNITS):
+            raise BootstrapBlocked("rc9_bytecode_unit_inventory_incomplete")
+        return {**before, "agent_unit_evidence": agent_unit_evidence,
+                **({"bytecode_units": bytecode_evidence} if bytecode_evidence else {})}
 
     def _controller(self):
         account = self.identity._systemd_status("dsm-dashboard.service")["User"]
@@ -490,6 +552,14 @@ class InstalledFence:
             return result
 
         return checkpoint
+
+    def check_ready(self):
+        """Observe work while its completion paths are still available."""
+        self.coordinator._check_installed_systemd_work()
+        if self.role == "controller":
+            self._controller_inventory(self._controller())
+        elif not self._agent().get("bytecode_units"):
+            raise BootstrapBlocked("rc9_bytecode_policy_required_before_prepare")
 
     @contextmanager
     def update_mutex(self):

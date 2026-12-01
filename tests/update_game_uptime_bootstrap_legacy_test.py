@@ -33,6 +33,7 @@ class FixtureFence:
         for path in (self.updater, self.mutator):
             path.touch(mode=0o600)
         self.blocker = None
+        self.readiness_blocker = None
         self.generation = 1
 
     @contextmanager
@@ -48,6 +49,10 @@ class FixtureFence:
     def update_mutex(self):
         with self._exclusive(self.updater):
             yield lambda: self.updater.stat().st_ino
+
+    def check_ready(self):
+        if self.readiness_blocker:
+            raise bootstrap.Blocked(self.readiness_blocker)
 
     @contextmanager
     def drained(self, wait):
@@ -144,8 +149,8 @@ class BootstrapTest(unittest.TestCase):
         process = self.start_mutator()
         with self.assertRaisesRegex(bootstrap.Blocked, "mutator_active"):
             self.run_phase("prepare")
-        self.assertTrue(self.blocked_admission())
-        with self.assertRaisesRegex(bootstrap.Blocked, "mutator_active"):
+        self.assertFalse(self.blocked_admission())
+        with self.assertRaisesRegex(bootstrap.Blocked, "already_terminal"):
             self.run_phase("apply")
         self.assertFalse((self.work / "apply.json").exists())
         self.assertEqual((self.destination / "payload").read_text(), "original")
@@ -154,6 +159,72 @@ class BootstrapTest(unittest.TestCase):
         self.assertEqual(self.run_phase("prepare")["phase"], "prepared")
         self.assertEqual(self.run_phase("apply")["phase"], "applied")
         self.assertEqual((self.destination / "payload").read_text(), "candidate")
+        self.assertFalse(self.blocked_admission())
+
+    def test_contested_worker_can_complete_through_controller_http(self):
+        lease = bootstrap._load("game-uptime-local-scope-lease.py")
+        uid = os.geteuid()
+        admission_lock = self.fence.updater
+        http_lock = self.work.parent / "http.lock"
+        http_lock.touch(mode=0o600)
+        acquired = []
+        with self.fence.mutator.open("rb") as worker:
+            fcntl.flock(worker, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+            def complete_worker(_):
+                self.assertEqual(acquired, [])
+                with self.fence._exclusive(admission_lock), self.fence._exclusive(http_lock):
+                    fcntl.flock(worker, fcntl.LOCK_UN)
+
+            try:
+                with patch.object(lease.time, "sleep", side_effect=complete_worker) as retry:
+                    lease._acquire_controller_locks(
+                        [(path, uid) for path in (admission_lock, http_lock, self.fence.mutator)],
+                        acquired, deadline=time.monotonic() + 2)
+                self.assertEqual(retry.call_count, 1)
+                self.assertEqual(len(acquired), 3)
+            finally:
+                for fd in acquired:
+                    os.close(fd)
+
+    def test_open_admission_when_queue_is_busy_before_or_after_locking(self):
+        self.fence.readiness_blocker = "controller_jobs_not_terminal"
+        with self.assertRaisesRegex(bootstrap.Blocked, self.fence.readiness_blocker):
+            self.run_phase("prepare")
+        self.assertFalse((self.work / "request.json").exists())
+        self.assertFalse(self.blocked_admission())
+        self.fence.readiness_blocker = None
+        self.fence.blocker = "controller_jobs_not_terminal"
+        with self.assertRaisesRegex(bootstrap.Blocked, self.fence.blocker):
+            self.run_phase("prepare")
+        self.assertFalse(self.blocked_admission())
+        self.assertEqual(bootstrap._read(self.work / "terminal.json")["phase"], "cancelled")
+
+    def test_rearm_recovered_prepared_preserves_prior_journal_and_candidate(self):
+        tx = self.run_phase("prepare")["transaction_id"]
+        receipt = self.run_phase("recover")
+        candidate = self.runner._paths("snapshot", tx)[1]
+        fingerprint = bootstrap._fingerprint(candidate)
+        self.assertFalse((self.work / "apply.json").exists())
+        self.assertNotEqual(self.run_phase("prepare")["transaction_id"], tx)
+        archive = self.work.with_name(self.work.name + "-recovered-" + tx)
+        self.assertEqual(bootstrap._read(archive / "terminal.json"), receipt)
+        self.assertTrue((archive / "prepared.json").is_file())
+        self.assertEqual(bootstrap._fingerprint(candidate), fingerprint)
+        self.assertEqual((self.destination / "payload").read_text(), "original")
+
+    def test_rearm_refuses_pending_marker_or_candidate_drift(self):
+        tx = self.run_phase("prepare")["transaction_id"]
+        self.run_phase("recover")
+        self.pending.symlink_to(self.pending.with_suffix(".missing"))
+        with self.assertRaisesRegex(bootstrap.Blocked, "archive_unverified"):
+            self.run_phase("prepare")
+        self.pending.unlink()
+        candidate = self.runner._paths("snapshot", tx)[1]
+        (candidate / "payload").write_text("drift")
+        with self.assertRaisesRegex(bootstrap.Blocked, "recovered_entry_changed"):
+            self.run_phase("prepare")
+        self.assertTrue((self.work / "terminal.json").is_file())
         self.assertFalse(self.blocked_admission())
 
     def test_cancel_request_only_while_mutator_busy(self):
@@ -380,6 +451,18 @@ class FinalizationAdmissionTest(unittest.TestCase):
 
 
 class LegacyContractTest(unittest.TestCase):
+    def test_legacy_bytecode_dropin_preserves_signed_command_order_and_flags(self):
+        original = (b"[Service]\nExecStartPre=+/usr/bin/python3 -I /opt/provision.py --first\n"
+                    b"ExecStartPre=+/usr/bin/python3 -I /opt/provision.py --second\n"
+                    b"ExecStart=/usr/bin/python3 /opt/restore.py %i\n")
+        self.assertEqual(bootstrap.legacy.bytecode_dropin(original), (
+            b"[Service]\nEnvironment=PYTHONDONTWRITEBYTECODE=1\nExecStartPre=\n"
+            b"ExecStartPre=+/usr/bin/python3 -B -I /opt/provision.py --first\n"
+            b"ExecStartPre=+/usr/bin/python3 -B -I /opt/provision.py --second\n"
+            b"ExecStart=\nExecStart=/usr/bin/python3 -B /opt/restore.py %i\n"))
+        with self.assertRaisesRegex(bootstrap.Blocked, "unverified_legacy_python_command"):
+            bootstrap.legacy.bytecode_dropin(original.replace(b"/usr/bin/python3", b"/bin/sh"))
+
     def test_scheduler_gate_requires_exact_identity_and_retained_lock(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

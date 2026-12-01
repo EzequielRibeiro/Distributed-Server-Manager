@@ -8,7 +8,7 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 Type=simple
 User=root
 Group=capivara-agent
-ExecStart=/usr/bin/python3 /opt/capivara-agent/privileged/console_journal_reader.py
+ExecStart=/usr/bin/python3 -B /opt/capivara-agent/privileged/console_journal_reader.py
 Restart=always
 RestartSec=2
 RuntimeDirectory=capivara-agent-console

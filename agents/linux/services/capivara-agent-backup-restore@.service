@@ -15,7 +15,7 @@ Environment=CAPIVARA_AGENT_ROOT=/opt/capivara-agent
 Environment=CAPIVARA_AGENT_STATE_DIR=/var/lib/capivara-agent
 Environment=CAPIVARA_AGENT_CONFIG=/etc/capivara-agent/agent.json
 Environment=CAPIVARA_AGENT_RESULT_USER=capivara-agent
-ExecStart=/usr/bin/python3 /opt/capivara-agent/privileged/restore_instance_backup.py %i
+ExecStart=/usr/bin/python3 -B /opt/capivara-agent/privileged/restore_instance_backup.py %i
 TimeoutStartSec=3550
 NoNewPrivileges=true
 PrivateTmp=true

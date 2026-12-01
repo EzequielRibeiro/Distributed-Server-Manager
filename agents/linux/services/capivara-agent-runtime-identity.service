@@ -12,7 +12,7 @@ Group=root
 ExecStartPre=+/usr/bin/python3 -I -B /opt/capivara-agent/runtime/game_uptime_privileged_flock.py --provision-with-state
 ExecStartPre=+/usr/bin/python3 -I -B /opt/capivara-agent/runtime/game_uptime_finalization_flock.py --provision
 Environment=DSM928_AGENT_PRIVILEGED_FLOCK=1
-ExecStart=/usr/bin/python3 /opt/capivara-agent/privileged/reconcile_runtime_identity.py
+ExecStart=/usr/bin/python3 -B /opt/capivara-agent/privileged/reconcile_runtime_identity.py
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true

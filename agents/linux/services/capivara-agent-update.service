@@ -10,7 +10,7 @@ User=root
 Group=root
 # Prepare once outside the sandbox; the updater itself never replaces the inode.
 ExecStartPre=+/usr/bin/python3 -I -B /opt/capivara-agent/runtime/game_uptime_privileged_flock.py --provision-updater-admission
-ExecStart=/usr/bin/python3 /opt/capivara-agent/updater/updater.py
+ExecStart=/usr/bin/python3 -B /opt/capivara-agent/updater/updater.py
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true

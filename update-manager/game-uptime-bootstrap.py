@@ -14,8 +14,13 @@ import select
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import time
+
+if __name__ == "__main__" and not (
+        sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode):
+    raise SystemExit("Use python3 -I -S -B from independently audited source.")
 
 HERE = Path(__file__).resolve().parent
 
@@ -131,7 +136,7 @@ def _exchange(one, two):
 
 class Bootstrap:
     def __init__(self, root, hold, pending, fence, stage_inputs, destinations,
-                 *, boot_id, clock=time.time):
+                 *, boot_id, clock=time.time, verify_archived_bundle=None):
         self.root = root
         self.hold = hold
         self.pending = pending
@@ -140,6 +145,7 @@ class Bootstrap:
         self.destinations = destinations
         self.boot_id = boot_id
         self.clock = clock
+        self.verify_archived_bundle = verify_archived_bundle
 
     def _open(self, role, *, create=False, recover=False):
         request_path = self.root / "request.json"
@@ -385,26 +391,102 @@ class Bootstrap:
                     != entries[name]["candidate"]):
                 raise Blocked("bootstrap_cancel_publication_evidence")
 
+    def _verify_recovered_archive(self, request):
+        tx = request["transaction_id"]
+        names = {path.name for path in self.root.iterdir()}
+        required = {"request.json", "staging.json", "prepared.json", "terminal.json"}
+        if names == {"request.json", "terminal.json"}:
+            self._verify_cancelled_archive(request)
+            return
+        if not required <= names <= required | {"apply.json", "bundle", "supervisor-publication"}:
+            raise Blocked("bootstrap_recovered_journal_inventory_invalid")
+        prepared = _read(self.root / "prepared.json")
+        staging = _read(self.root / "staging.json")
+        if (set(prepared) != {"entries", "proof", "witness"}
+                or not isinstance(prepared["proof"], dict) or not prepared["proof"]
+                or not isinstance(prepared["witness"], dict) or not prepared["witness"]
+                or staging != {"transaction_id": tx, "entries": prepared["entries"]}
+                or set(prepared["entries"]) != set(self.destinations)):
+            raise Blocked("bootstrap_recovered_preparation_unverified")
+        remote = prepared["witness"].get("remote", {})
+        if not isinstance(remote, dict) or any(
+                not isinstance(receipt, dict)
+                or set(receipt) != {"agent_id", "transaction_id", "proof", "witness_sha256", "expires_at"}
+                or receipt["agent_id"] != agent or receipt["proof"] != prepared["proof"]
+                or not re.fullmatch(r"[0-9a-f]{32}", str(receipt["transaction_id"]))
+                or not re.fullmatch(r"[0-9a-f]{64}", str(receipt["witness_sha256"]))
+                or type(receipt["expires_at"]) is not int
+                for agent, receipt in remote.items()):
+            raise Blocked("bootstrap_recovered_remote_receipt_invalid")
+        if "apply.json" in names and _read(self.root / "apply.json") != request:
+            raise Blocked("bootstrap_apply_intent_changed")
+        for name in ("bundle", "supervisor-publication"):
+            if name in names:
+                stage._trusted_tree(self.root / name, no_bytecode=True)
+        if self.verify_archived_bundle is not None:
+            self.verify_archived_bundle(self.root, prepared)
+        for name, entry in prepared["entries"].items():
+            destination, candidate, backup = self._paths(name, tx)
+            if set(entry) != {"before", "after"} or not entry["after"]:
+                raise Blocked("bootstrap_recovered_entry_invalid:" + name)
+            expected = None if entry["before"] == entry["after"] else entry["after"]
+            if (_fingerprint(destination) != entry["before"]
+                    or _fingerprint(candidate) != expected or os.path.lexists(backup)
+                    or os.path.lexists(candidate.with_name(candidate.name + ".cancelled"))):
+                raise Blocked("bootstrap_recovered_entry_changed:" + name)
+
+    def _rotate_terminal(self, role, updater):
+        terminal = _read(self.root / "terminal.json")
+        phase = terminal.get("phase")
+        if phase not in ("cancelled", "recovered"):
+            raise Blocked("bootstrap_already_terminal")
+        request = _read(self.root / "request.json")
+        tx = request["transaction_id"]
+        expected = {"phase": phase, "transaction_id": tx, "live_no_drain_authorized": False}
+        if phase == "cancelled":
+            expected["publication_performed"] = False
+        if (not re.fullmatch(r"[0-9a-f]{32}", tx) or request["role"] != role
+                or request["kind"] != "DSM928LegacyBootstrap" or terminal != expected
+                or terminal["live_no_drain_authorized"] is not False
+                or (phase == "cancelled" and terminal["publication_performed"] is not False)
+                or any(os.path.lexists(path) for path in (
+                    self.hold, self.pending,
+                    *(self.pending.parent / name for name in (
+                        "no-drain-release-binding.json", "no-drain-agent-inventory.json"))))):
+            raise Blocked("bootstrap_terminal_archive_unverified")
+        if phase == "recovered":
+            self._verify_recovered_archive(request)
+        else:
+            self._verify_cancelled_archive(request)
+        updater()
+        _rename(self.root, self.root.with_name(self.root.name + "-" + phase + "-" + tx))
+        self.root.mkdir(mode=0o700)
+        _sync_dir(self.root.parent)
+
+    @contextmanager
+    def _drained(self, wait, *, abandon, request, hold, updater):
+        try:
+            with self.fence.drained(wait) as observe:
+                yield observe
+        except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError):
+            if abandon and {path.name for path in self.root.iterdir()} == {"request.json"}:
+                updater()
+                self._check_gate(request, hold)
+                self._cancel_staging(request, hold, updater)
+                _record(self.root / "terminal.json", {
+                    "phase": "cancelled", "transaction_id": request["transaction_id"],
+                    "publication_performed": False, "live_no_drain_authorized": False,
+                })
+                self._release(request, hold)
+            raise
+
     def run(self, role, phase, *, wait=0):
         with self.fence.update_mutex() as updater:
-            # A completed request-only cancellation can be archived for a
-            # fresh prepare; never rotate a prepared/applied transaction.
-            if phase == "prepare" and (self.root / "terminal.json").exists():
-                terminal_record = _read(self.root / "terminal.json")
-                if terminal_record.get("phase") == "cancelled":
-                    old = _read(self.root / "request.json")
-                    tx = old["transaction_id"]
-                    if (not re.fullmatch(r"[0-9a-f]{32}", tx)
-                            or old["role"] != role or old["kind"] != "DSM928LegacyBootstrap"
-                            or terminal_record != {"phase": "cancelled", "transaction_id": tx,
-                                "publication_performed": False, "live_no_drain_authorized": False}
-                            or os.path.lexists(self.hold) or os.path.lexists(self.pending)):
-                        raise Blocked("bootstrap_cancelled_archive_unverified")
-                    self._verify_cancelled_archive(old)
-                    updater()
-                    _rename(self.root, self.root.with_name(self.root.name + "-cancelled-" + tx))
-                    self.root.mkdir(mode=0o700)
-                    _sync_dir(self.root.parent)
+            if phase == "prepare" and os.path.lexists(self.root / "terminal.json"):
+                self._rotate_terminal(role, updater)
+            fresh = phase == "prepare" and not os.path.lexists(self.root / "request.json")
+            if fresh:
+                self.fence.check_ready()
             request, hold = self._open(role, create=phase == "prepare", recover=phase in ("recover", "cancel"))
             terminal = self.root / "terminal.json"
             if terminal.exists():
@@ -432,7 +514,8 @@ class Bootstrap:
 
             if (self.root / "cancel-intent.json").exists():
                 raise Blocked("bootstrap_cancel_in_progress_resume_cancel")
-            with self.fence.drained(wait) as observe:
+            with self._drained(wait, abandon=fresh, request=request, hold=hold,
+                               updater=updater) as observe:
                 def checkpoint():
                     updater_identity = updater()
                     self._check_gate(request, hold)
@@ -623,9 +706,81 @@ def _publication_layout(role, phase):
     return work, destinations
 
 
+def _provision_locks(fence):
+    fence.privileged.provision_privileged_helper_lock()
+    fence.finalization.provision_finalization_lock()
+    if fence.role == "controller":
+        # Run the official provisioner from the already authenticated rc.12
+        # reference, under the same account contract as its installed units.
+        user = fence.identity._systemd_status("dsm-dashboard.service")["User"]
+        group = fence.scope._systemd_read(
+            "show", "dsm-dashboard.service", "--property=Group", "--value").strip()
+        worker = fence.identity._systemd_status("dsm-dashboard-worker.service")
+        worker_group = fence.scope._systemd_read(
+            "show", "dsm-dashboard-worker.service", "--property=Group", "--value").strip()
+        if (not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user) or user == "root"
+                or worker["User"] != user or not group or worker_group != group):
+            raise Blocked("controller_worker_account_mismatch")
+        script = fence.reference / "dashboard/workers/prepare_maintenance_worker_locks.py"
+        argv = ("/usr/bin/python3", "-E", "-s", "-B", str(script),
+                "--user", user, "--group", group)
+        for extra in (("--controller-only",), ()):
+            subprocess.run((*argv, *extra), check=True, timeout=15, cwd="/")
+
+
+def _install_agent_bytecode_policy(fence):
+    manifest = fence.scope._mutator_bytes(legacy.AGENT / "manifest.json", owner=0)[0]
+    if hashlib.sha256(manifest).hexdigest() != legacy.AGENT_MANIFEST_SHA256:
+        raise Blocked("unsupported_standalone_rc9_package_manifest")
+    package = json.loads(manifest)["files"]
+    fence.coordinator._check_installed_systemd_work()
+    stage._trusted(legacy.UNITS, directory=True)
+    changes = []
+    for name in legacy.AGENT_BYTECODE_UNITS:
+        expected = (fence.reference / "agents/linux/services" / name).read_bytes()
+        if hashlib.sha256(expected).hexdigest() != package["services/" + name]["sha256"]:
+            raise Blocked("standalone_unit_contract_differs_from_rc9:" + name)
+        if fence.scope._mutator_bytes(legacy.UNITS / name, owner=0)[0] != expected:
+            raise Blocked("standalone_installed_unit_changed:" + name)
+        content = legacy.bytecode_dropin(expected)
+        folder = legacy.UNITS / (name + ".d")
+        path = folder / legacy.BYTECODE_DROPIN
+        if os.path.lexists(folder):
+            stage._trusted(folder, directory=True)
+            if any(item != path for item in folder.iterdir()):
+                raise Blocked("unreviewed_rc9_bytecode_dropin_directory:" + name)
+        unit = name.replace("@.", "@dsm928-probe.")
+        effective = fence.scope._systemd_read("show", unit, "--property=DropInPaths", "--value")
+        if effective.strip() not in ("", str(path)):
+            raise Blocked("unreviewed_rc9_bytecode_dropins:" + name)
+        if os.path.lexists(path):
+            if fence.scope._mutator_bytes(path, owner=0)[0] != content:
+                raise Blocked("unverified_rc9_bytecode_unit:" + name)
+        changes.append((path, content, expected))
+    for path, content, _ in changes:
+        path.parent.mkdir(mode=0o755, exist_ok=True)
+        stage._trusted(path.parent, directory=True)
+        if not os.path.lexists(path):
+            fd, temporary = _temporary(path)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(content)
+                    stream.flush()
+                    os.fchmod(stream.fileno(), 0o644)
+                    os.fsync(stream.fileno())
+                _rename(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
+            _sync_dir(path.parent.parent)
+    subprocess.run(("/usr/bin/systemctl", "daemon-reload"), check=True, timeout=30)
+    for path, _, expected in changes:
+        fence._bytecode_unit(path.parent.name.removesuffix(".d"), expected)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("prepare", "apply", "recover", "cancel", "admin-topology", "install-admin-gate", "witness"))
+    parser.add_argument("phase", choices=("prepare", "apply", "recover", "cancel", "admin-topology", "install-admin-gate", "witness",
+                                          "check-ready", "provision-locks", "install-bytecode-policy"))
     parser.add_argument("role", choices=legacy.LEGACY)
     args = parser.parse_args()
     if os.geteuid() != 0 or not (sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode):
@@ -633,7 +788,7 @@ def main():
     os.environ.clear()
     os.environ.update(PATH="/usr/bin:/bin", LANG="C.UTF-8")
     try:
-        for root in (HERE, legacy.STATE, legacy.LIBEXEC, legacy.RUNTIME):
+        for root in (HERE, legacy.STATE, legacy.LIBEXEC):
             for path in (*reversed(root.parents), root):
                 stage._trusted(path, directory=True)
         if args.phase == "install-admin-gate":
@@ -651,14 +806,14 @@ def main():
         review = _load("game-uptime-operational-release-review.py")
         reference = _verified_reference(review, args.role)
         with _installed_runtime() as modules:
-            proof = (None if args.phase in ("admin-topology", "install-admin-gate", "witness")
+            proof = (None if args.phase in ("admin-topology", "witness", "check-ready",
+                                              "provision-locks", "install-bytecode-policy")
                      else review.verify_reviewed_artifact(stage.REVIEWED / "payload"))
             fence = legacy.InstalledFence(args.role, modules, reference, proof)
             if args.phase == "admin-topology":
                 if args.role != "controller":
                     raise Blocked("topology_requires_legacy_controller")
                 import game_uptime_maintenance_hold as hold
-                import subprocess
 
                 relative = Path("systemd/controller-service-topology.sh")
                 with fence.privileged.shared_privileged_helper_lock(enabled=True):
@@ -671,6 +826,27 @@ def main():
                                           check=False, cwd="/").returncode
 
             fence.verify_policy_file()
+            if args.phase == "check-ready":
+                fence.check_ready()
+                print(json.dumps({"phase": "ready_for_attempt", "live_no_drain_authorized": False}))
+                return 0
+            if args.phase == "install-bytecode-policy" and args.role != "agent":
+                raise Blocked("bytecode_policy_requires_legacy_agent")
+            if args.phase in ("prepare", "provision-locks", "install-bytecode-policy"):
+                with fence.update_mutex():
+                    _provision_locks(fence)
+                    if args.phase == "install-bytecode-policy":
+                        modules[0]._require_absent(
+                            modules[2].HOLD_PATH, modules[2].PENDING_PATH,
+                            legacy.STATE / "no-drain-release-binding.json",
+                            legacy.STATE / "no-drain-agent-inventory.json")
+                        with (fence.finalization.exclusive_finalization_lock(wait_seconds=0),
+                              fence.privileged.exclusive_privileged_helper_lock()):
+                            _install_agent_bytecode_policy(fence)
+                if args.phase != "prepare":
+                    print(json.dumps({"phase": args.phase, "live_no_drain_authorized": False}))
+                    return 0
+            stage._trusted(legacy.RUNTIME, directory=True)
             work, destinations = _publication_layout(args.role, args.phase)
             if args.phase == "prepare":
                 work.mkdir(mode=0o700, exist_ok=True)
@@ -741,9 +917,15 @@ def main():
                     sources["supervisor-versions"] = versions
                 return sources, proof
 
+            def verify_archived_bundle(root, prepared):
+                baseline = root / "bundle/installed-baseline"
+                if review._verify_fixed_artifact(baseline / "payload", baseline) != prepared["proof"]:
+                    raise Blocked("bootstrap_recovered_signed_artifact_changed")
+
             coordinator = Bootstrap(
                 work, modules[2].HOLD_PATH, modules[2].PENDING_PATH,
                 fence, stage_inputs, destinations,
+                verify_archived_bundle=verify_archived_bundle,
                 boot_id=lambda: Path("/proc/sys/kernel/random/boot_id").read_text().strip())
             if args.phase == "witness":
                 if args.role != "agent":
@@ -754,7 +936,7 @@ def main():
                 raise Blocked("reviewed_bootstrap_artifact_changed")
             result = coordinator.run(args.role, args.phase, wait=45 if args.phase == "prepare" else (5 if args.role == "agent" else 0))
             print(json.dumps(result, sort_keys=True))
-    except (OSError, RuntimeError, ValueError, KeyError) as exc:
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         parser.exit(2, str(exc) + "\n")
     return 0
 

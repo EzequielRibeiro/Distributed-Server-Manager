@@ -306,3 +306,91 @@ restrict,command="/usr/bin/python3 -I -S -B /usr/local/libexec/capivara-dsm-928-
 
 O comando não reinicia serviços, altera units de jogos, aplica a release
 DSM, muda o estado de #1068 ou autoriza `update.sh --no-drain`.
+
+### Procedimento final da PR #1165 em homologação isolada
+
+Use as réplicas de Horizon (Controller e Agent híbrido rc.12) e VPS (Agent
+standalone rc.9). Registre boot ID, PID, ticks de início e hash das units dos
+jogos em ambos os hosts, incluindo o supervisor Minecraft e seu filho.
+Compare ao final com a captura do mesmo boot. Use a árvore auditada de
+bootstrap da PR para os comandos abaixo e preserve os pacotes e baselines
+assinados que já foram verificados. Compare os snapshots publicados com o
+bootstrap corretivo assinado antes de decidir se precisam ser republicados.
+
+```bash
+bootstrap=/usr/local/libexec/capivara-dsm-928-bootstrap/update-manager/game-uptime-bootstrap.py
+python3 -I -S -B "$bootstrap" provision-locks controller       # Horizon
+python3 -I -S -B "$bootstrap" install-bytecode-policy agent    # VPS
+python3 -I -S -B "$bootstrap" check-ready controller           # Horizon
+python3 -I -S -B "$bootstrap" check-ready agent                # VPS
+```
+
+`provision-locks` usa os provisionadores oficiais para recriar somente os
+inodes ausentes. O próprio `prepare` repete o provisionamento, inclusive
+após reboot. O modo explícito também serve antes de usar o executor já
+publicado. Na VPS, a política idempotente deriva os comandos systemd dos
+fragmentos autenticados da rc.9 e usa `-B` inclusive nas chamadas isoladas.
+Ela recarrega as definições do systemd sem reiniciar serviços. Os
+fragmentos originais, os módulos e as referências assinadas são preservados.
+A presença de bytecode ou de um override divergente continua bloqueando a
+verificação.
+
+Para homologar a nova aquisição de travas pelo executor, os snapshots do
+updater precisam conter o código da CI final. Gere o pacote privado do
+commit exato com `release/build_release.sh <commit-ci> <diretório-privado>`.
+Use o assinador autorizado `release/sign_official_release.py` com a chave
+já ancorada, o tar, o manifesto e o mesmo commit. Registre commit e SHA-256
+do tar, pois o bootstrap anterior também usa a versão rc.14. Preserve
+os recibos anteriores e os baselines legados. Prepare o mesmo pacote
+privado assinado em `reviewed-release` nos dois hosts com a árvore extraída,
+o manifesto, os sidecars e `reviewed-commit`. Execute na ordem:
+
+```bash
+python3 -I -S -B "$bootstrap" prepare agent       # VPS
+python3 -I -S -B "$bootstrap" prepare controller  # Horizon
+python3 -I -S -B "$bootstrap" apply controller    # Horizon
+python3 -I -S -B "$bootstrap" apply agent         # VPS
+```
+
+O primeiro `prepare` da VPS rearma a transação recuperada
+`51daf0377b7e32e1e944dadba6aa1ffb` se o journal, o recibo terminal, a
+árvore assinada arquivada e os fingerprints de destino e candidato
+concordarem. O journal vai para o diretório irmão com sufixo
+`-recovered-<id>`. O candidato anterior fica associado ao ID no mesmo
+filesystem. Qualquer marcador pendente ou divergência bloqueia a rotação.
+Em Horizon, o mesmo comando pode arquivar a transação cancelada
+`039c141b650f1b13901c55115b694215`.
+
+Se a verificação inicial encontrar trabalho, aguarde sua conclusão com
+a admissão aberta. Uma tentativa nova que falha ainda em `request.json`
+grava o cancelamento e libera os próprios marcadores. Se o Controller
+falhar antes de preparar e a VPS já estiver preparada, execute
+`recover agent` na VPS no boot original e volte a `check-ready` nos dois
+hosts. Se o Controller já tiver preparado ou iniciado a aplicação,
+recupere primeiro o Controller enquanto os Agents continuarem preparados.
+Preserve os recibos e use o mesmo insumo de bootstrap até o estado terminal.
+
+Depois de confirmar a publicação corretiva nos dois hosts, use os
+artefatos originais da **2.0.133-rc.21.homolog.928** em
+`reviewed-release` de Horizon. O commit revisado é
+`90f14bddd972289bda94ff05403e5c44616e3ba5` e o SHA-256 do tar é
+`129954c8aa97123a8057b037b9f034cfde8d0c15135619800f2a10ebe34d95e3`.
+Reaproveite a evidência anterior de aplicação e rollback do candidato e
+confirme novamente a proveniência ancorada no host. O plano executável
+esperado contém somente `dashboard/web/help.css`, `release-manifest.json`
+e `version`. A rc.20 integral permanece fora deste procedimento.
+
+```bash
+owner=/usr/local/libexec/capivara-dsm-928-updater/update-manager
+payload=/var/lib/capivara-dsm-928/reviewed-release/payload
+python3 -I -S -B "$owner/game-uptime-installed-transaction.py" --provision-operational-inputs
+python3 -I -S -B "$owner/game-uptime-preflight.py" /opt/dsm "$payload"
+python3 -I -S -B "$owner/game-uptime-installed-transaction.py" "$payload"
+```
+
+Somente o executor instalado pode admitir a transação. Em caso de
+interrupção, preserve o payload e use `--recover <id>` no mesmo executor.
+Registre o estado terminal, os recibos distribuídos, os hashes finais, a
+liberação dos marcadores e a comparação dos processos de jogo nos dois
+hosts. A CI valida o código em ambiente descartável. O aceite distribuído
+depende dessa evidência das réplicas.
