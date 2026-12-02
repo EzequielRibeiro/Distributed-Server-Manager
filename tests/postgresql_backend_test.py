@@ -457,7 +457,18 @@ class PostgreSQLBackendTest(
             command = runner.call_args.args[0]
             self.assertEqual(command[0], "pg_restore")
             self.assertIn("--single-transaction", command)
+            self.assertIn("--no-owner", command)
+            self.assertIn("--no-acl", command)
             self.assertEqual(result["kind"], "DatabaseRestore")
+
+            with patch("subprocess.run") as runner:
+                PostgreSQLBackend(self.config()).restore(
+                    str(source), preserve_ownership=True
+                )
+            command = runner.call_args.args[0]
+            self.assertIn("--single-transaction", command)
+            self.assertNotIn("--no-owner", command)
+            self.assertNotIn("--no-acl", command)
 
     def test_restore_surfaces_pg_restore_stderr(self):
         with tempfile.TemporaryDirectory() as temporary:

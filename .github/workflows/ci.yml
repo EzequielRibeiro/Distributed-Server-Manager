@@ -151,6 +151,9 @@ jobs:
       - name: Smoke test real Linux installation
         run: sudo --preserve-env=GITHUB_ACTIONS bash tests/linux_install_smoke_test.sh
 
+      - name: Test updater recovery
+        run: python3 -m unittest tests.postgresql_backend_test tests.database_restore_cli_test tests.update_game_uptime_rollback_failure_test
+
       - name: Test updater
         run: bash tests/update_manager_test.sh
 

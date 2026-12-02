@@ -70,12 +70,9 @@ for retired in backup mods tools packages import export; do
         fail "product/transient directory is preserved as durable data: ${retired}"
     fi
 done
-grep -Fq 'rsync -a "${INSTALL_DIR}/${ITEM}/" "${STAGING_DIR}/${ITEM}/"' "${UPDATE}" || fail "preservation can nest directories"
-grep -Fq 'if [[ -d "${INSTALL_DIR}/runtime/state" ]]' "${UPDATE}" || fail "runtime/state preservation contract is missing"
 if grep -Fq 'find "${INSTALL_DIR}" -mindepth 1 -maxdepth 1 -print0' "${UPDATE}"; then
     fail "unmanaged top-level directories are still auto-preserved"
 fi
-grep -Fq 'tar -xzf "${BACKUP_FILE}" -C "${RESTORE_DIR}"' "${UPDATE}" || fail "rollback restores outside /opt"
 grep -Fq 'REQUIRED_BYTES=$((INSTALL_BYTES * 2))' "${UPDATE}" || fail "disk check ignores installation size"
 grep -Fq 'gzip -t "${BACKUP_PART}"' "${UPDATE}" || fail "backup integrity is not validated"
 grep -Fq 'mv -- "${BACKUP_PART}" "${BACKUP_FILE}"' "${UPDATE}" || fail "backup is not activated atomically"
@@ -651,6 +648,8 @@ grep -Fq 'restart_game_instances' "${UPDATE}" || fail "update.sh does not restor
                             printf '%s\n' 'CAPIVARA_GAME_ID=minecraft CAPIVARA_INSTANCE_ID=minecraft-b'
                             ;;
                     esac
+                elif [[ " $* " == *" --property=ActiveState,SubState,MainPID "* ]]; then
+                    printf 'ActiveState=%s\nSubState=running\nMainPID=123\n' "${TEST_GAME_STATE[${2}]:-inactive}"
                 else
                     printf '%s\n' "${TEST_GAME_STATE[${2}]:-inactive}"
                 fi
@@ -703,7 +702,8 @@ grep -Fq 'restart_game_instances' "${UPDATE}" || fail "update.sh does not restor
     source "${UPDATE}"
     CASE_ROOT="$(mktemp -d)"; trap 'rm -rf -- "${CASE_ROOT}"' EXIT
     INSTALL_DIR="${CASE_ROOT}/installed"; STAGING_DIR="${CASE_ROOT}/staging"; NEW_SRC="${CASE_ROOT}/release"
-    mkdir -p "${INSTALL_DIR}/config" "${NEW_SRC}/config"
+    mkdir -p "${INSTALL_DIR}/config" "${INSTALL_DIR}/runtime/state" "${NEW_SRC}/config"
+    touch "${INSTALL_DIR}/runtime/state/persisted"
     cat >"${INSTALL_DIR}/config/dsm.conf" <<'EOF_INSTALLED'
 DSM_DATABASE_DRIVER="postgresql"
 DSM_DATABASE=""
@@ -725,6 +725,8 @@ DSM_DATABASE_PASSWORD_FILE=""
 DSM_DATABASE_TLS="preferred"
 EOF_RELEASE
     create_staging >/dev/null; preserve_data >/dev/null
+    [[ -f "${STAGING_DIR}/runtime/state/persisted" ]] || fail "runtime state was not preserved"
+    [[ ! -e "${STAGING_DIR}/config/config" ]] || fail "preservation nested config directories"
     grep -q '^DSM_DATABASE_DRIVER="postgresql"$' "${STAGING_DIR}/config/dsm.conf" || fail "installed PostgreSQL configuration was replaced by release defaults"
     grep -q '^DSM_DATABASE_HOST="localhost"$' "${STAGING_DIR}/config/dsm.conf" || fail "installed database host was not preserved"
     if grep -q '^DSM_DATABASE_DRIVER="sqlite"$' "${STAGING_DIR}/config/dsm.conf"; then fail "release SQLite configuration leaked into operational configuration"; fi

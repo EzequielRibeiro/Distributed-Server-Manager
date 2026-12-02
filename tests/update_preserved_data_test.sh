@@ -9,7 +9,8 @@ INSTALL_DIR="${CASE_ROOT}/dsm"
 STAGING_DIR="${CASE_ROOT}/stage"
 BACKUP_DIR="${CASE_ROOT}/backups"
 SYSTEMD_DIR="${CASE_ROOT}/systemd"
-mkdir -p "${INSTALL_DIR}/config" "${STAGING_DIR}" "${SYSTEMD_DIR}"
+mkdir -p "${INSTALL_DIR}/config" "${STAGING_DIR}/bin" "${SYSTEMD_DIR}"
+touch "${STAGING_DIR}/bin/cap"
 echo old >"${INSTALL_DIR}/version"
 echo config >"${INSTALL_DIR}/config/dsm.conf"
 echo new >"${STAGING_DIR}/version"
@@ -19,13 +20,28 @@ for TREE in "${PRESERVED_TREES[@]}"; do
     echo save >"${INSTALL_DIR}/${TREE}/save"
     INODES[${TREE}]="$(stat -c %i "${INSTALL_DIR}/${TREE}/save")"
 done
+chmod 2750 "${INSTALL_DIR}" "${INSTALL_DIR}/config"
+chmod 0710 "${INSTALL_DIR}/runtime" "${INSTALL_DIR}/instances"
+python3 -c 'import os,sys; os.setxattr(sys.argv[1], "user.dsm-test", b"retained")' "${INSTALL_DIR}/config"
+DSM_USER="$(id -un)"
+DSM_GROUP="$(id -gn)"
+check_directory_metadata() {
+    [[ "$(stat -c %a "${INSTALL_DIR}")" == 2750 ]]
+    [[ "$(stat -c %a "${INSTALL_DIR}/config")" == 2750 ]]
+    [[ "$(stat -c %a "${INSTALL_DIR}/runtime")" == 710 ]]
+    [[ "$(stat -c %a "${INSTALL_DIR}/instances")" == 710 ]]
+    python3 -c 'import os,sys; assert os.getxattr(sys.argv[1], "user.dsm-test") == b"retained"' "${INSTALL_DIR}/config"
+}
 validate_preserved_data
 create_backup
+preserve_data
 for TREE in "${PRESERVED_TREES[@]}"; do
     if tar -tzf "${BACKUP_FILE}" | grep -F "dsm/${TREE}/"; then exit 1; fi
 done
 tar -xOf "${BACKUP_FILE}" dsm/config/dsm.conf | grep -q config
 apply_update
+fix_permissions
+check_directory_metadata
 for TREE in "${PRESERVED_TREES[@]}"; do
     [[ "$(stat -c %i "${INSTALL_DIR}/${TREE}/save")" == "${INODES[${TREE}]}" ]]
 done
@@ -34,6 +50,7 @@ restart_services() { :; }
 restore_database_backup() { echo restored >"${CASE_ROOT}/db-restored"; }
 systemctl() { :; }
 rollback
+check_directory_metadata
 grep -q old "${INSTALL_DIR}/version"
 [[ -f "${CASE_ROOT}/db-restored" ]]
 for TREE in "${PRESERVED_TREES[@]}"; do

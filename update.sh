@@ -110,6 +110,16 @@ PRESERVED_TREES=(
     # In-flight artifact uploads must survive the atomic release swap.
     "runtime/artifact-transfers"
 )
+COPIED_DURABLE_TREES=(
+    "config"
+    "data"
+    "logs"
+    "backups"
+    "custom"
+    ".local"
+    ".steam"
+    "runtime/state"
+)
 ACTIVE_SERVICES=()
 STOP_SERVICES=()
 RESTORE_SERVICES=()
@@ -135,6 +145,10 @@ Options:
   --allow-same-version  Allow reinstalling the currently installed version.
   --allow-downgrade     Allow installing an older version.
   --no-backup           Skip the pre-update backup. Automatic rollback will not be available.
+
+PostgreSQL recovery across multiple object owners:
+  DSM_DATABASE_RECOVERY_USER           Privileged login for backup and rollback.
+  DSM_DATABASE_RECOVERY_PASSWORD_FILE  Password file for that login, when required.
   --no-drain            Read-only safety preflight; update remains blocked (exit 2).
   --no-drain-execute    Explicit audited transaction path; blocked until operational admission is proven.
   --no-drain-report     Read-only no-drain blockers; NEVER runs an update (exit 2).
@@ -543,13 +557,13 @@ create_backup() {
     if command -v pv >/dev/null 2>&1
     then
         echo "Progresso detalhado habilitado por pv | Detailed progress enabled by pv."
-        tar -cf - "${BACKUP_EXCLUDES[@]}" -C "${INSTALL_PARENT}" "${INSTALL_NAME}" \
+        tar --acls --xattrs --selinux -cf - "${BACKUP_EXCLUDES[@]}" -C "${INSTALL_PARENT}" "${INSTALL_NAME}" \
             | pv --force --size "${INSTALL_BYTES}" --progress --timer --eta --rate --bytes \
             | gzip -c >"${BACKUP_PART}"
     else
         echo "pv não encontrado; exibindo progresso por tempo e bytes gravados."
         echo "pv not found; showing elapsed time and bytes written."
-        tar -czf "${BACKUP_PART}" "${BACKUP_EXCLUDES[@]}" -C "${INSTALL_PARENT}" "${INSTALL_NAME}" &
+        tar --acls --xattrs --selinux -czf "${BACKUP_PART}" "${BACKUP_EXCLUDES[@]}" -C "${INSTALL_PARENT}" "${INSTALL_NAME}" &
         BACKUP_PROCESS_PID=$!
         wait_with_progress "${BACKUP_PROCESS_PID}" "Compactando backup | Compressing backup" "${BACKUP_PART}"
         BACKUP_PROCESS_PID=""
@@ -677,6 +691,25 @@ prune_update_backups() {
 }
 
 
+# An optional maintenance login can read and recreate objects belonging to
+# different PostgreSQL roles. Keep the application login for normal operation.
+run_update_database_recovery_command() (
+    local MANAGER="$1" ACTION="$2" SNAPSHOT="$3"
+    local -a OPTIONS=()
+    if [[ "${DSM_DATABASE_DRIVER}" == "postgresql" && -n "${DSM_DATABASE_RECOVERY_USER:-}" ]]; then
+        export DSM_DATABASE_USER="${DSM_DATABASE_RECOVERY_USER}"
+        export DSM_DATABASE_PASSWORD_FILE="${DSM_DATABASE_RECOVERY_PASSWORD_FILE:-}"
+        unset PGPASSWORD
+        if [[ "${ACTION}" == "restore" ]]; then
+            OPTIONS+=(--preserve-ownership)
+        fi
+    fi
+    if [[ "${ACTION}" == "restore" ]]; then
+        OPTIONS+=(--confirm-restore)
+    fi
+    python3 "${MANAGER}" --root "${INSTALL_DIR}" "${ACTION}" "${SNAPSHOT}" "${OPTIONS[@]}"
+)
+
 create_database_backup() {
     [[ "${DSM_DATABASE_DRIVER:-sqlite}" != "sqlite" ]] || return 0
     local MANAGER="${NEW_SRC}/database/manager.py"
@@ -686,20 +719,21 @@ create_database_backup() {
     [[ -f "${MANAGER}" ]] \
         || { echo "Gerenciador multi-database ausente: ${MANAGER}" >&2; return 1; }
     echo "Criando backup consistente do banco ${DSM_DATABASE_DRIVER}..."
-    python3 "${MANAGER}" --root "${INSTALL_DIR}" \
-        backup "${DATABASE_BACKUP_FILE}"
+    run_update_database_recovery_command "${MANAGER}" backup "${DATABASE_BACKUP_FILE}" || return 1
     chmod 0600 -- "${DATABASE_BACKUP_FILE}"
 }
 
 restore_database_backup() {
-    [[ -n "${DATABASE_BACKUP_FILE}" \
-        && -f "${DATABASE_BACKUP_FILE}" ]] || return 0
-    local MANAGER="${INSTALL_DIR}/database/manager.py"
+    [[ -n "${DATABASE_BACKUP_FILE}" ]] || return 0
+    [[ -f "${DATABASE_BACKUP_FILE}" ]] || {
+        echo "Backup do banco ausente: ${DATABASE_BACKUP_FILE}" >&2
+        return 1
+    }
+    local MANAGER="${NEW_SRC}/database/manager.py"
     [[ -f "${MANAGER}" ]] \
         || { echo "Gerenciador para restauração ausente: ${MANAGER}" >&2; return 1; }
     echo "Restaurando banco ${DSM_DATABASE_DRIVER} antes do rollback de arquivos..."
-    python3 "${MANAGER}" --root "${INSTALL_DIR}" \
-        restore "${DATABASE_BACKUP_FILE}" --confirm-restore
+    run_update_database_recovery_command "${MANAGER}" restore "${DATABASE_BACKUP_FILE}"
 }
 
 # =============================================================
@@ -953,8 +987,16 @@ wait_for_game_instance_active()
     local UNIT="${1:?unit required}"
     local DEADLINE=$((SECONDS + GAME_INSTANCE_TIMEOUT))
 
-    until systemctl is-active --quiet "${UNIT}" 2>/dev/null
+    local PROPERTIES
+    while true
     do
+        if PROPERTIES="$(systemctl show "${UNIT}" --property=ActiveState,SubState,MainPID 2>/dev/null)" \
+            && grep -qx 'ActiveState=active' <<<"${PROPERTIES}" \
+            && grep -qx 'SubState=running' <<<"${PROPERTIES}" \
+            && grep -Eq '^MainPID=[1-9][0-9]*$' <<<"${PROPERTIES}"
+        then
+            return 0
+        fi
         if (( SECONDS >= DEADLINE ))
         then
             echo "[ERROR] Timeout restaurando instância | restoring instance: ${UNIT}" >&2
@@ -1133,7 +1175,7 @@ stop_services() {
     for SERVICE_NAME in "${STOP_SERVICES[@]}"
     do
         echo "Parando | Stopping ${SERVICE_NAME}"
-        systemctl stop "${SERVICE_NAME}" 2>/dev/null || true
+        systemctl stop "${SERVICE_NAME}" || return 1
     done
     echo
     echo "Serviços parados."
@@ -1164,46 +1206,20 @@ preserve_data() {
 
     # Explicit allowlist. Product code, caches, temporary workspaces and
     # retired top-level directories must always come from the new package.
-    local -a PRESERVE_ITEMS=(
-        "config"
-        "data"
-        "logs"
-        "backups"
-        "custom"
-        # Persistent SteamCMD HOME is runtime state, not release product code.
-        # Keep both cache/config and the symlink aliases across DSM updates.
-        ".local"
-        ".steam"
-    )
     local ITEM
-
-    for ITEM in "${PRESERVE_ITEMS[@]}"
-    do
-        # A top-level symlink must be copied as a link, never followed by
-        # rsync's trailing slash (which could traverse outside the DSM tree).
-        if [[ -L "${INSTALL_DIR}/${ITEM}" ]]
-        then
-            echo "Preservando | Preserving: ${ITEM} (symlink)"
-            cp -a -- "${INSTALL_DIR}/${ITEM}" "${STAGING_DIR}/${ITEM}"
-        elif [[ -d "${INSTALL_DIR}/${ITEM}" ]]
-        then
-            echo "Preservando | Preserving: ${ITEM}"
-            mkdir -p "${STAGING_DIR}/${ITEM}"
-            rsync -a "${INSTALL_DIR}/${ITEM}/" "${STAGING_DIR}/${ITEM}/"
-        elif [[ -e "${INSTALL_DIR}/${ITEM}" || -L "${INSTALL_DIR}/${ITEM}" ]]
-        then
-            echo "Preservando | Preserving: ${ITEM}"
-            cp -a "${INSTALL_DIR}/${ITEM}" "${STAGING_DIR}/${ITEM}"
-        fi
+    for ITEM in "${COPIED_DURABLE_TREES[@]}"; do
+        local SOURCE="${INSTALL_DIR}/${ITEM}" TARGET="${STAGING_DIR}/${ITEM}"
+        [[ -e "${SOURCE}" || -L "${SOURCE}" ]] || continue
+        mkdir -p -- "$(dirname "${TARGET}")"
+        echo "Preservando | Preserving: ${ITEM}"
+        rsync -aAX -- "${SOURCE}" "$(dirname "${TARGET}")/"
     done
 
-    # Runtime source code is replaced by the release. Preserve only its
-    # explicitly scoped operational state while that state remains supported.
-    if [[ -d "${INSTALL_DIR}/runtime/state" ]]
-    then
-        echo "Preservando | Preserving: runtime/state"
-        mkdir -p "${STAGING_DIR}/runtime/state"
-        rsync -a "${INSTALL_DIR}/runtime/state/" "${STAGING_DIR}/runtime/state/"
+    # Copy the parent directory metadata without retaining its release files.
+    rsync -aAX --exclude='*' "${INSTALL_DIR}/" "${STAGING_DIR}/"
+    if [[ -d "${INSTALL_DIR}/runtime" ]]; then
+        mkdir -p "${STAGING_DIR}/runtime"
+        rsync -aAX --exclude='*' "${INSTALL_DIR}/runtime/" "${STAGING_DIR}/runtime/"
     fi
 
     echo
@@ -1290,6 +1306,11 @@ park_preserved_data() {
 
 attach_preserved_data() {
     local HOLD="${INSTALL_DIR}.update-preserved" TREE SOURCE TARGET
+    local ROOT_MTIME RUNTIME_MTIME=""
+    ROOT_MTIME="$(stat -c %y -- "${INSTALL_DIR}")" || return 1
+    if [[ -d "${INSTALL_DIR}/runtime" ]]; then
+        RUNTIME_MTIME="$(stat -c %y -- "${INSTALL_DIR}/runtime")" || return 1
+    fi
     for TREE in "${PRESERVED_TREES[@]}"; do
         SOURCE="${HOLD}/${TREE}"; TARGET="${INSTALL_DIR}/${TREE}"
         [[ -e "${SOURCE}" || -L "${SOURCE}" ]] || continue
@@ -1301,6 +1322,10 @@ attach_preserved_data() {
         mkdir -p "$(dirname "${TARGET}")" || return 1
         mv -T -- "${SOURCE}" "${TARGET}" || return 1
     done
+    touch -m -d "${ROOT_MTIME}" -- "${INSTALL_DIR}" || return 1
+    if [[ -n "${RUNTIME_MTIME}" ]]; then
+        touch -m -d "${RUNTIME_MTIME}" -- "${INSTALL_DIR}/runtime" || return 1
+    fi
     if [[ -d "${HOLD}" ]]; then
         rmdir "${HOLD}/runtime" 2>/dev/null || true
         rmdir "${HOLD}" || return 1
@@ -1383,11 +1408,12 @@ migrate_database() {
 product_paths() {
     local TREE
     local -a PRUNE=()
-    for TREE in "${PRESERVED_TREES[@]}"; do
+    for TREE in "${PRESERVED_TREES[@]}" "${COPIED_DURABLE_TREES[@]}"; do
         [[ ${#PRUNE[@]} -eq 0 ]] || PRUNE+=(-o)
         PRUNE+=(-path "${INSTALL_DIR}/${TREE}")
     done
-    find "${INSTALL_DIR}" \( "${PRUNE[@]}" \) -prune -o "$@"
+    find "${INSTALL_DIR}" \( "${PRUNE[@]}" \) -prune -o \
+        ! -path "${INSTALL_DIR}" ! -path "${INSTALL_DIR}/runtime" "$@"
 }
 
 fix_permissions() {
@@ -2268,7 +2294,7 @@ rollback() {
     # Validate/extract before removing anything; existing recovery state is sacred.
     [[ ! -e "${RESTORE_DIR}" && ! -L "${RESTORE_DIR}" ]] || return 1
     mkdir "${RESTORE_DIR}" || return 1
-    tar -xzf "${BACKUP_FILE}" -C "${RESTORE_DIR}" || return 1
+    tar --acls --xattrs --xattrs-include='*' --selinux --numeric-owner -xzpf "${BACKUP_FILE}" -C "${RESTORE_DIR}" || return 1
     [[ -d "${RESTORE_DIR}/$(basename "${INSTALL_DIR}")" ]] || return 1
     stop_services || return 1
     restore_database_backup || return 1
@@ -2279,14 +2305,6 @@ rollback() {
     rmdir "${RESTORE_DIR}" || return 1
     echo
     echo "Backup restaurado | restored."
-    # Restaurar permissões | Restore permissions
-    if [[ -n "${DSM_USER}" ]] && [[ -n "${DSM_GROUP}" ]]
-    then
-        echo
-        echo "Restaurando permissões..."
-        echo "Restoring permissions..."
-        product_paths -exec chown -h "${DSM_USER}:${DSM_GROUP}" {} + 2>/dev/null || true
-    fi
     # Restore the unit files shipped by the previous installation before
     # reloading systemd; otherwise rollback can run old code with new units.
     if [[ -d "${INSTALL_DIR}/systemd" ]]
@@ -2366,6 +2384,12 @@ rollback() {
         echo "Rollback recovery exit codes: services=${ROLLBACK_SERVICES_RC}, games=${ROLLBACK_GAMES_RC}" >&2
         echo "Backup retained: ${BACKUP_FILE}" >&2
         return 1
+    fi
+    if [[ "${SYSTEMD_ENABLED}" -eq 1 ]]; then
+        local SERVICE_NAME
+        for SERVICE_NAME in "${RESTORE_SERVICES[@]}"; do
+            wait_for_service_readiness "${SERVICE_NAME}" || return 1
+        done
     fi
     # Remover staging incompleto | Remove incomplete staging
     rm -rf "${STAGING_DIR}"

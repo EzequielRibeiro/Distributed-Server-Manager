@@ -103,6 +103,25 @@ update_failed 999
         self.assertEqual(result.returncode, 1)
         self.assertNotIn("SHOULD_NOT_START", result.stdout + result.stderr)
 
+    def test_game_readiness_requires_a_running_main_process(self):
+        script = """
+source "$1"
+trap - ERR
+GAME_INSTANCE_TIMEOUT=0
+# The fixture sets the reported properties through environment variables.
+systemctl() { printf 'ActiveState=active\\nSubState=%s\\nMainPID=%s\\n' "$SUBSTATE" "$PID"; }
+SUBSTATE="$2" PID="$3" wait_for_game_instance_active capivara-instance-test.service
+"""
+        for substate, pid, expected in (
+            ("exited", "0", 1), ("running", "0", 1), ("running", "125", 0)
+        ):
+            with self.subTest(substate=substate, pid=pid):
+                result = subprocess.run(
+                    ["bash", "-c", script, "test", str(ROOT / "update.sh"), substate, pid],
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+
     def test_real_restart_helpers_propagate_errors_inside_conditional_recovery(self):
         cases = {
             "service_reload": ["daemon-reload"],

@@ -196,7 +196,7 @@ class PostgreSQLBackend(DatabaseBackend):
             self.config.tls_mode
         )
         command = [
-            "pg_dump", "--format=custom", "--no-owner", "--no-acl",
+            "pg_dump", "--format=custom",
             "--host", str(self.config.host),
             "--port", str(self.config.port),
             "--username", str(self.config.user),
@@ -222,7 +222,9 @@ class PostgreSQLBackend(DatabaseBackend):
             "size": target.stat().st_size,
         }
 
-    def restore(self, source: str) -> Mapping[str, Any]:
+    def restore(
+        self, source: str, *, preserve_ownership: bool = False
+    ) -> Mapping[str, Any]:
         """Restore a pg_dump custom-format backup using pg_restore."""
         backup = Path(source).expanduser().resolve()
         if not backup.is_file():
@@ -237,11 +239,14 @@ class PostgreSQLBackend(DatabaseBackend):
             self.config.tls_mode
         )
         command = [
-            "pg_restore", "--clean", "--if-exists", "--no-owner", "--no-acl",
+            "pg_restore", "--clean", "--if-exists",
             "--single-transaction", "--host", str(self.config.host),
             "--port", str(self.config.port), "--username", str(self.config.user),
-            "--dbname", str(self.config.database), str(backup),
+            "--dbname", str(self.config.database),
         ]
+        if not preserve_ownership:
+            command.extend(("--no-owner", "--no-acl"))
+        command.append(str(backup))
         try:
             subprocess.run(
                 command, env=environment, check=True,
