@@ -48,7 +48,7 @@ done
 stop_services() { :; }
 restart_services() { :; }
 restore_database_backup() { echo restored >"${CASE_ROOT}/db-restored"; }
-systemctl() { :; }
+update_systemctl() { :; }
 rollback
 check_directory_metadata
 grep -q old "${INSTALL_DIR}/version"

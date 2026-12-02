@@ -268,7 +268,7 @@ fi
     : >"${SYSTEMD_DIR}/dsm-failed.service"
     : >"${SYSTEMD_DIR}/dsm-disabled.service"
     : >"${SYSTEMCTL_LOG}"
-    systemctl() {
+    update_systemctl() {
         local service="${2:-}"
         case "$1" in
             show)
@@ -280,7 +280,10 @@ fi
                     *:--property=SubState) echo running ;;
                     *:--property=Type) echo simple ;;
                     *:--property=Restart) echo always ;;
-                    *:--property=Result) echo success ;;
+                    *:--property=UnitFileState)
+                        if [[ "$service" == dsm-disabled.service ]]; then echo disabled; else echo enabled; fi ;;
+                    *:--property=LoadState,ActiveState,SubState,MainPID)
+                        printf 'LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\n' ;;
                 esac
                 return 0
                 ;;
@@ -317,15 +320,15 @@ fi
     source "${UPDATE}"
     READINESS_TIMEOUT=0
     READINESS_INTERVAL=0
-    systemctl() {
-        case "${2:-}:${3:-}" in
-            dsm-ready.service:--property=ActiveState) echo active ;;
-            dsm-oneshot.service:--property=ActiveState) echo inactive ;;
-            dsm-oneshot.service:--property=Type) echo oneshot ;;
-            dsm-oneshot.service:--property=Result) echo success ;;
-            dsm-broken.service:--property=ActiveState) echo failed ;;
-            dsm-broken.service:--property=Type) echo simple ;;
-            dsm-broken.service:--property=Result) echo exit-code ;;
+    update_systemctl() {
+        printf 'LoadState=loaded\n'
+        case "${2:-}" in
+            dsm-ready.service)
+                printf 'ActiveState=active\nSubState=running\nType=simple\nResult=success\nMainPID=123\n' ;;
+            dsm-oneshot.service)
+                printf 'ActiveState=inactive\nSubState=dead\nType=oneshot\nResult=success\nMainPID=0\n' ;;
+            dsm-broken.service)
+                printf 'ActiveState=failed\nSubState=failed\nType=simple\nResult=exit-code\nMainPID=0\n' ;;
         esac
     }
     wait_for_service_readiness dsm-ready.service >/dev/null \
@@ -341,7 +344,7 @@ if (
     source "${UPDATE}"
     SYSTEMD_ENABLED=1
     RESTORE_SERVICES=(dsm-broken.service)
-    systemctl() {
+    update_systemctl() {
         [[ "$1" != "start" ]]
     }
     restart_services >/dev/null 2>&1
@@ -630,7 +633,7 @@ grep -Fq 'restart_game_instances' "${UPDATE}" || fail "update.sh does not restor
     TEST_GAME_LOG="$(mktemp)"
     trap 'rm -f -- "${TEST_GAME_LOG}"' EXIT
 
-    systemctl()
+    update_systemctl()
     {
         local action="${1:-}"
         case "${action}" in
@@ -648,10 +651,14 @@ grep -Fq 'restart_game_instances' "${UPDATE}" || fail "update.sh does not restor
                             printf '%s\n' 'CAPIVARA_GAME_ID=minecraft CAPIVARA_INSTANCE_ID=minecraft-b'
                             ;;
                     esac
-                elif [[ " $* " == *" --property=ActiveState,SubState,MainPID "* ]]; then
-                    printf 'ActiveState=%s\nSubState=running\nMainPID=123\n' "${TEST_GAME_STATE[${2}]:-inactive}"
+                elif [[ " $* " == *" --property=LoadState,ActiveState,SubState,MainPID "* ]]; then
+                    if [[ "${TEST_GAME_STATE[${2}]:-inactive}" == active ]]; then
+                        printf 'LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=123\n'
+                    else
+                        printf 'LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\n'
+                    fi
                 else
-                    printf '%s\n' "${TEST_GAME_STATE[${2}]:-inactive}"
+                    printf 'LoadState=loaded\nActiveState=%s\n' "${TEST_GAME_STATE[${2}]:-inactive}"
                 fi
                 ;;
             is-active)

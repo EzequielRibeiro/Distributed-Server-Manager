@@ -117,7 +117,7 @@ migrate_database() {
     if [[ "$MODE" == fail_after_apply ]]; then return 92; fi
 }
 # Prevent any external process management even if a rollback changes route.
-systemctl() {
+update_systemctl() {
     if [[ "${1:-}" == daemon-reload && $# == 1 ]]; then
         printf 'stub-daemon-reload\n' >> "$ROOT/steps"
         return 0

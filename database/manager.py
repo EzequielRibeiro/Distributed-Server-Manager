@@ -504,6 +504,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="confirm replacement of the configured database",
     )
 
+    proof_parser = subparsers.add_parser(
+        "verify-recovery", help="rehearse PostgreSQL recovery in a private scratch database"
+    )
+    proof_parser.add_argument("--application-user", required=True)
+    proof_parser.add_argument("source", nargs="?")
+
     return parser
 
 
@@ -547,6 +553,13 @@ def execute_backend_command(
                     args.destination
                 )
             )
+
+        if args.command == "verify-recovery":
+            from backends.postgresql_backend import PostgreSQLBackend
+
+            if not isinstance(backend, PostgreSQLBackend):
+                raise DatabaseConfigurationError("verify-recovery requires PostgreSQL")
+            return backend.verify_recovery(args.application_user, args.source)
 
         if args.command == "restore":
             if not args.confirm_restore:
