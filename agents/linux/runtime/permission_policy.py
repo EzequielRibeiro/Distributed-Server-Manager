@@ -285,6 +285,8 @@ def reconcile_legacy_lock(state: Path, profile: str, instance_id: str, *, apply:
                 if mode != 0o600 and "system.posix_acl_access" in os.listxattr(fd):
                     raise PermissionError("backup lock ACL requires administrative review")
                 if apply:
+                    if selected_backup_namespace(profile) != "legacy":
+                        raise PermissionError("backup namespace changed before reconciliation")
                     if mode != 0o600:
                         os.fchmod(fd, 0o600)
                     try:
@@ -454,7 +456,7 @@ def backup_create_lock(state_root: Path, instance_id: str, *,
     """
     if not LOCK_NAME.fullmatch(instance_id + ".lock"):
         raise ValueError("unsafe backup lock identifier")
-    from permission_lock_migration import selected_backup_namespace, trusted_backup_lock
+    from permission_lock_migration import require_retained_legacy_barrier, selected_backup_namespace, trusted_backup_lock
     profile = backup_profile(state_root)
     if profile and selected_backup_namespace(profile) == "protected-v1":
         uid, gid = installed_permission_identity(state_root, profile)
@@ -467,11 +469,16 @@ def backup_create_lock(state_root: Path, instance_id: str, *,
         elif os.geteuid() != uid or os.getegid() != gid:
             raise PermissionError("backup_service_identity_mismatch")
         with trusted_backup_lock(profile, service_gid=gid):
+            if selected_backup_namespace(profile) != "protected-v1":
+                raise PermissionError("backup namespace changed while acquiring protected lock")
+            require_retained_legacy_barrier(profile, state_root)
             yield
         return
     with _legacy_backup_create_lock(state_root, instance_id,
                                     existing_identity=existing_identity,
                                     nonblocking=nonblocking):
+        if profile and selected_backup_namespace(profile) != "legacy":
+            raise PermissionError("backup namespace changed while acquiring legacy lock")
         yield
 
 

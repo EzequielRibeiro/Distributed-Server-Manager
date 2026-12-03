@@ -147,7 +147,7 @@ def trusted_backup_lock(profile: str, *, service_gid: int,
                 _validate_inode(named, owner, service_gid)
                 if (info.st_dev, info.st_ino) != (named.st_dev, named.st_ino):
                     raise PermissionError("permission_lock_inode_changed")
-                yield
+                yield [info.st_dev, info.st_ino]
             finally:
                 os.close(fd)
         finally:
@@ -227,6 +227,24 @@ def selected_backup_namespace(profile: str, *,
     if value == b"protected-v1\n":
         return "protected-v1"
     raise PermissionError("invalid_permission_namespace_selection")
+
+
+def require_retained_legacy_barrier(profile, state):
+    """A managed protected selection cannot outlive its ENOTDIR barrier."""
+    with _folder(SELECTION_ROOT, 0) as admin:
+        try:
+            journal = os.stat(profile + ".cutover.json", dir_fd=admin, follow_symlinks=False)
+        except FileNotFoundError:
+            # Externally administered protected selections predate cutover.
+            return
+        if (not stat.S_ISREG(journal.st_mode) or journal.st_uid != 0 or journal.st_nlink != 1
+                or stat.S_IMODE(journal.st_mode) != 0o600):
+            raise PermissionError("unsafe permission cutover journal")
+    with _open_directory(state) as parent:
+        marker = os.stat("backup-create-locks", dir_fd=parent, follow_symlinks=False)
+        if (not stat.S_ISREG(marker.st_mode) or marker.st_uid != 0 or marker.st_gid != 0
+                or marker.st_nlink != 1 or marker.st_size != 0 or stat.S_IMODE(marker.st_mode) != 0o400):
+            raise PermissionError("legacy backup namespace barrier missing or unsafe")
 
 
 def observe_protected_namespace(profile: str, *, service_gid: int,

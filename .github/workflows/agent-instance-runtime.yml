@@ -111,6 +111,9 @@ jobs:
             tests/agent_permission_metadata_transaction_test.py tests/universal_event_platform_test.py \
             tests/p8_admin_observability_test.py
 
+      - name: Exercise backup lock cutover with distinct Linux identities
+        run: sudo env DSM_TEST_PERMISSION_CUTOVER=1 DSM_TEST_PERMISSION_SYSTEMD=1 python3 tests/permission_lock_cutover_e2e.py
+
       - name: Exercise systemd instance-root repair on disposable CI service
         run: sudo --preserve-env=GITHUB_WORKSPACE bash tests/agent_instance_state_systemd_e2e.sh
 

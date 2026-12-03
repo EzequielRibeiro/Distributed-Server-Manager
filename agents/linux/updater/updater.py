@@ -827,7 +827,9 @@ def main() -> int:
     try:
         from game_uptime_privileged_flock import exclusive_update_admission
         from game_uptime_maintenance_hold import observe
+        from permission_lock_cutover import check_installation
         with exclusive_update_admission(provision=False):
+            check_installation("standalone-linux", STATE_DIR)
             if observe().get("active") is not False:
                 print("Agent update deferred: DSM maintenance or recovery hold active",
                       file=sys.stderr)

@@ -2228,6 +2228,9 @@ main() {
     # Recheck immediately before stopping any writer/game. This does not
     # replace the future common exclusive transaction admission lock.
     require_dsm928_recovery_clear
+    if [[ -f "${INSTALL_DIR}/runtime/hybrid-agent-state/agent.json" ]]; then
+        /usr/bin/python3 -I -B "${SCRIPT_DIR}/agents/linux/runtime/permission_lock_cutover.py" check hybrid-linux
+    fi
     UPDATE_TRANSACTION_STARTED=1
     # Quiesce the Controller/Workers first. Otherwise a live reconciler can
     # restart a managed game in the gap after its graceful stop (observed on
