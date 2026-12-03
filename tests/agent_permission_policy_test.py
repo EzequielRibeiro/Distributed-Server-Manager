@@ -209,3 +209,29 @@ def test_content_activation_preflight_does_not_call_lifecycle(tmp_path, monkeypa
     lifecycle.assert_not_called()
     assert target.is_dir()
     assert not target.with_name("mod.c4-old").exists()
+
+
+def test_hybrid_resolves_configured_service_identity(tmp_path, monkeypatch):
+    import permission_policy as policy
+    from types import SimpleNamespace
+    root = tmp_path / "dsm"
+    state = root / "runtime/hybrid-agent-state"
+    locks = state / "backup-create-locks"
+    locks.mkdir(parents=True)
+    config = root / "config"
+    config.mkdir()
+    (config / "dsm.conf").write_text('DSM_USER="service_test"\nDSM_GROUP="group_test"\n')
+    monkeypatch.setenv("CAPIVARA_AGENT_MODE", "hybrid")
+    monkeypatch.setenv("CAPIVARA_DSM_ROOT", str(root))
+    monkeypatch.setenv("CAPIVARA_AGENT_STATE_DIR", str(state))
+    monkeypatch.setattr(policy.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=os.getuid()))
+    monkeypatch.setattr(policy.grp, "getgrnam", lambda name: SimpleNamespace(gr_gid=os.getgid()))
+    if os.getuid() == 0 or os.getgid() == 0:
+        pytest.skip("requires non-root service fixture")
+    (locks / "dayz.lock").touch(mode=0o600)
+    result = policy.observe_permission_policy()
+    assert result["scope"] == "hybrid-linux:legacy-backup-create-locks"
+    assert result["status"] == "consistent"
+    with (config / "dsm.conf").open("a") as f:
+        f.write('DSM_USER="duplicate"\n')
+    assert policy.observe_permission_policy()["status"] == "unknown"

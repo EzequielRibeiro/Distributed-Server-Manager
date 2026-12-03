@@ -28,6 +28,7 @@ from instance_runtime import list_instances as local_instances
 from instance_runtime import status as instance_status
 from network_inventory import collect_network_inventory
 from permission_policy import observe_permission_policy
+from permission_lock_migration import migration_preview
 from update_state import history as update_history, status as update_status
 from security_yarax import install as yarax_install, status as yarax_status
 from security_yarax_rules import install as yarax_rules_install, status as yarax_rules_status
@@ -331,6 +332,10 @@ def _doctor(config: dict[str, Any]) -> dict[str, Any]:
         add("recent_update_failure", "warning", "The most recent Agent update failed.")
 
     permission_integrity = observe_permission_policy()
+    if permission_integrity.get("scope") in (
+            "standalone-linux:legacy-backup-create-locks",
+            "hybrid-linux:legacy-backup-create-locks"):
+        permission_integrity["migration_preview"] = migration_preview(permission_integrity)
     if permission_integrity["status"] == "divergent":
         add("permission_policy_divergence", "warning",
             "Agent backup lock metadata differs from the observed permission contract.")

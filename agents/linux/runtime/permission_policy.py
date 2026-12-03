@@ -44,21 +44,23 @@ def _open_directory(path: Path, *, readable: bool = True):
 def _metadata(info: os.stat_result) -> dict:
     return {"uid": info.st_uid, "gid": info.st_gid,
             "mode": format(stat.S_IMODE(info.st_mode), "04o"),
-            "links": info.st_nlink}
+            "links": info.st_nlink, "size": info.st_size}
 
 
 def observe_backup_locks(state_root: Path, *, agent_uid: int, agent_gid: int,
-                         limit: int = MAX_ENTRIES) -> dict:
+                         limit: int = MAX_ENTRIES, profile: str = "standalone-linux") -> dict:
     """Observe metadata, not effective access or a privileged admission lock.
 
     A root-owned 0600 inode conflicts with backup_client._create's current
     unprivileged O_RDWR contract. Never open, truncate, unlink or chown a lock.
     """
+    if profile not in ("standalone-linux", "hybrid-linux"):
+        raise ValueError("unknown_permission_profile")
     if type(limit) is not int or not 1 <= limit <= MAX_ENTRIES:
         raise ValueError("invalid_observation_limit")
     report = {
         "policy_version": POLICY_VERSION,
-        "scope": "standalone-linux:legacy-backup-create-locks",
+        "scope": profile + ":legacy-backup-create-locks",
         "observed_at": datetime.now(timezone.utc).isoformat(),
         "status": "unknown",
         "complete": False,
@@ -115,22 +117,54 @@ def observe_backup_locks(state_root: Path, *, agent_uid: int, agent_gid: int,
     return report
 
 
+def _hybrid_identity(root: Path) -> tuple[int, int]:
+    """Read only the two service identity declarations, never source config."""
+    fields = {"DSM_USER": [], "DSM_GROUP": []}
+    with _open_directory(root / "config") as parent:
+        fd = os.open("dsm.conf", os.O_RDONLY | os.O_NOFOLLOW |
+                     os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 262144:
+                raise ValueError("invalid_hybrid_config")
+            for line in stream:
+                for key in fields:
+                    if line.startswith(key + "="):
+                        match = re.fullmatch(key + r'="([A-Za-z_][A-Za-z0-9_.-]*)"\n?', line)
+                        if match is None:
+                            raise ValueError("invalid_hybrid_identity")
+                        fields[key].append(match.group(1))
+    if any(len(values) != 1 for values in fields.values()):
+        raise ValueError("ambiguous_hybrid_identity")
+    uid = pwd.getpwnam(fields["DSM_USER"][0]).pw_uid
+    gid = grp.getgrnam(fields["DSM_GROUP"][0]).gr_gid
+    if uid == 0 or gid == 0:
+        raise ValueError("unsafe_hybrid_identity")
+    return uid, gid
+
+
 def observe_permission_policy() -> dict:
-    """Resolve identities locally; never use a standalone contract for hybrid."""
+    """Scope the observation to the installed service identity for each profile."""
     state = Path(os.environ.get("CAPIVARA_AGENT_STATE_DIR", str(STANDALONE_STATE)))
-    if os.environ.get("CAPIVARA_AGENT_MODE") == "hybrid" or state != STANDALONE_STATE:
-        reason = "identity_policy_not_yet_supported"
-    else:
-        try:
-            agent = pwd.getpwnam("capivara-agent")
-            group = grp.getgrnam("capivara-agent")
-        except KeyError:
-            reason = "agent_identity_unavailable"
+    hybrid = os.environ.get("CAPIVARA_AGENT_MODE") == "hybrid"
+    profile = "hybrid-linux" if hybrid else "standalone-linux"
+    try:
+        if hybrid:
+            root = Path(os.environ.get("CAPIVARA_DSM_ROOT", "/opt/dsm"))
+            if not root.is_absolute() or state != root / "runtime/hybrid-agent-state":
+                raise ValueError("invalid_hybrid_state")
+            uid, gid = _hybrid_identity(root)
         else:
-            return observe_backup_locks(state, agent_uid=agent.pw_uid,
-                                        agent_gid=group.gr_gid)
+            if state != STANDALONE_STATE:
+                raise ValueError("identity_policy_not_yet_supported")
+            uid = pwd.getpwnam("capivara-agent").pw_uid
+            gid = grp.getgrnam("capivara-agent").gr_gid
+        return observe_backup_locks(state, agent_uid=uid, agent_gid=gid,
+                                    profile=profile)
+    except (KeyError, OSError, ValueError, UnicodeError):
+        reason = "identity_policy_unavailable"
     return {"policy_version": POLICY_VERSION,
-            "scope": "standalone-linux:legacy-backup-create-locks",
+            "scope": profile + ":legacy-backup-create-locks",
             "observed_at": datetime.now(timezone.utc).isoformat(),
             "status": "unknown", "complete": False, "checked": 0,
             "reason": reason, "findings": []}
