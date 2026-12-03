@@ -17,8 +17,29 @@ import sys
 import time
 from uuid import uuid4
 
-# Official entrypoints use python -I -B on the verified package.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+def trusted_runtime(script):
+    """Require the reviewed mutating command and its imports under root custody."""
+    modules = ("permission_lock_cutover.py", "permission_lock_migration.py", "permission_policy.py",
+               "game_uptime_privileged_flock.py", "game_uptime_maintenance_hold.py")
+    for path in script.parents:
+        meta = path.lstat()
+        if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != 0 or meta.st_mode & 0o022:
+            raise PermissionError(f"cutover must run from a root-controlled package: {path}")
+    for name in modules:
+        meta = (script.parent / name).lstat()
+        if not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_mode & 0o022:
+            raise PermissionError(f"untrusted cutover module: {name}")
+
+
+# The installer checks an already verified package. The independent root
+# migration must also reject execution from a mutable Hybrid install tree.
+SCRIPT = Path(__file__).resolve(strict=True)
+if __name__ == "__main__" and {"migrate", "rollback"}.intersection(sys.argv[1:]):
+    try:
+        trusted_runtime(SCRIPT)
+    except OSError as error:
+        raise SystemExit(str(error)) from error
+sys.path.insert(0, str(SCRIPT.parent))
 import permission_lock_migration as locks
 from permission_policy import LOCK_NAME, MAX_ENTRIES, _hybrid_identity, _open_directory
 
@@ -64,6 +85,21 @@ def inactive_units(profile):
     require(not run("list-jobs", "--no-legend", *patterns).strip(),
             "backup consumer jobs are queued")
     return units
+
+
+def confirm_service_identity(profile, identity):
+    unit = ("capivara-agent.service" if profile == "standalone-linux"
+            else "dsm-dashboard-worker.service")
+    output = subprocess.run(
+        ["systemctl", "--no-pager", "show", "--all", "-p", "User,Group", "--", unit],
+        check=True, capture_output=True, text=True, timeout=15,
+    ).stdout
+    fields = dict(line.split("=", 1) for line in output.splitlines())
+    user = pwd.getpwnam(fields["User"]) if not fields["User"].isdecimal() else pwd.getpwuid(int(fields["User"]))
+    group = fields["Group"]
+    gid = (user.pw_gid if not group else int(group) if group.isdecimal()
+           else grp.getgrnam(group).gr_gid)
+    require((user.pw_uid, gid) == identity, f"configured backup service identity differs from {unit}")
 
 
 def exchange(parent):
@@ -352,6 +388,7 @@ def main():
             identity = (pwd.getpwnam("capivara-agent").pw_uid, grp.getgrnam("capivara-agent").gr_gid)
         with exclusive_update_admission():
             require(observe().get("active") is False, "existing DSM maintenance or recovery must finish first")
+            confirm_service_identity(args.profile, identity)
             result = cutover(args.profile, state, identity,
                              "protected-v1" if args.action == "migrate" else "legacy")
         print(json.dumps(result, sort_keys=True))

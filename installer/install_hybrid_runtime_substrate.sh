@@ -14,7 +14,6 @@ DSM_GROUP="${DSM_GROUP:-capivara}"
 # Keep the privileged-control identity distinct from both the dashboard worker
 # and the game-runtime identity. The materializer owns .dsm control state as
 # capivara-agent, while capivara-instance owns mutable instance data.
-python3 -I -B "${DSM_ROOT}/agents/linux/runtime/permission_lock_cutover.py" check hybrid-linux
 getent group capivara-agent >/dev/null 2>&1 || groupadd --system capivara-agent
 id capivara-agent >/dev/null 2>&1 || useradd --system --gid capivara-agent --home /nonexistent --shell /usr/sbin/nologin capivara-agent
 id capivara-instance >/dev/null 2>&1 || useradd --system --gid capivara-agent --home /nonexistent --shell /usr/sbin/nologin capivara-instance

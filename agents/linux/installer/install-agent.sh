@@ -186,7 +186,7 @@ install_controller_ca(){
 }
 install_runtime_dependencies
 install_controller_ca
-for cmd in python3 install systemctl getent groupadd useradd id setfacl; do command -v "$cmd" >/dev/null || fail "comando necessário ausente: $cmd"; done
+for cmd in python3 install systemctl getent groupadd useradd id setfacl flock; do command -v "$cmd" >/dev/null || fail "comando necessário ausente: $cmd"; done
 [[ -n "${PACKAGE_DIR}" ]] || PACKAGE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; PACKAGE_DIR="$(cd "${PACKAGE_DIR}" && pwd)"
 
 mapfile -t COMMON_FILES < <(
@@ -230,6 +230,15 @@ for rel in manifest.get('required_files',[]):
  p=root/rel; expected=(manifest.get('files',{}).get(rel) or {}).get('sha256')
  if not p.is_file() or not expected or hashlib.sha256(p.read_bytes()).hexdigest()!=expected: raise SystemExit(f'arquivo/hash inválido: {rel}')
 PY
+# Share the official updater mutex through installation. In particular, a
+# package refresh cannot race the offline namespace exchange.
+python3 -I -B "${PACKAGE_DIR}/agent/runtime/game_uptime_privileged_flock.py" --provision-updater-admission \
+  || fail "admissão do instalador indisponível"
+ADMISSION_PATH=/var/lib/capivara-dsm-928/updater-admission.lock
+exec {INSTALL_ADMISSION_FD}<"${ADMISSION_PATH}" || fail "lock de admissão indisponível"
+flock -n -x "${INSTALL_ADMISSION_FD}" || fail "manutenção de backup ou atualização em andamento"
+[[ ! -L "${ADMISSION_PATH}" && "$(stat -Lc '%d:%i' "/proc/$$/fd/${INSTALL_ADMISSION_FD}")" == "$(stat -Lc '%d:%i' "${ADMISSION_PATH}")" ]] \
+  || fail "inode de admissão foi substituído"
 BACKUP_LOCK_NAMESPACE=$(python3 -I -B "${PACKAGE_DIR}/agent/runtime/permission_lock_cutover.py" check standalone-linux) \
   || fail "migração de locks pendente ou seleção de backup sem evidência"
 VERSION=$(tr -d '\r\n' <"${PACKAGE_DIR}/VERSION")

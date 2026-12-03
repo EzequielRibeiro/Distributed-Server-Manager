@@ -9,12 +9,10 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from unittest.mock import patch
 
-RUNTIME = Path(__file__).resolve().parents[1] / "agents/linux/runtime"
-sys.path.insert(0, str(RUNTIME))
-import permission_lock_cutover as cutover
-import permission_lock_migration as locks
+SOURCE_RUNTIME = Path(__file__).resolve().parents[1] / "agents/linux/runtime"
 
 PROFILE = "standalone-linux"
 STATE = Path("/var/lib/capivara-agent")
@@ -75,7 +73,7 @@ with patch.object(policy, 'installed_permission_identity', return_value=(int(sys
     if use_systemd:
         assert all(not file.exists() for file in unit_files)
         for file in unit_files:
-            file.write_text("[Service]\nExecStart=/usr/bin/sleep 90\n")
+            file.write_text(f"[Service]\nUser={identity[0]}\nGroup={identity[1]}\nExecStart=/usr/bin/sleep 90\n")
         subprocess.run(["systemctl", "daemon-reload"], check=True, timeout=15)
     units = cutover.inactive_units if use_systemd else lambda _: ["container-fixture-drained"]
 
@@ -89,6 +87,7 @@ with patch.object(policy, 'installed_permission_identity', return_value=(int(sys
             else:
                 raise AssertionError("active service failed to block cutover")
             subprocess.run(["systemctl", "stop", services[0]], check=True, timeout=15)
+            cutover.confirm_service_identity(PROFILE, identity)
 
         denied = agent()
         assert denied.returncode != 0 and "backup_lock_access_denied" in denied.stderr, denied
@@ -197,5 +196,15 @@ with patch.object(policy, 'installed_permission_identity', return_value=(int(sys
 
 
 if __name__ == "__main__":
-    for fixture_profile in ("standalone-linux", "hybrid-linux"):
-        run(fixture_profile)
+    with tempfile.TemporaryDirectory(prefix="ppm-cutover-fixture-") as tmp:
+        RUNTIME = Path(tmp)
+        RUNTIME.chmod(0o755)
+        for module in ("permission_lock_cutover.py", "permission_lock_migration.py", "permission_policy.py"):
+            target = RUNTIME / module
+            shutil.copyfile(SOURCE_RUNTIME / module, target)
+            target.chmod(0o644)
+        sys.path.insert(0, str(RUNTIME))
+        import permission_lock_cutover as cutover
+        import permission_lock_migration as locks
+        for fixture_profile in ("standalone-linux", "hybrid-linux"):
+            run(fixture_profile)
