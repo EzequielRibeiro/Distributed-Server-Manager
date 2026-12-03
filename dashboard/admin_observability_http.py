@@ -6,7 +6,7 @@ from __future__ import annotations
 from urllib.parse import parse_qs, urlparse
 
 from admin_observability_api import consolidated_observability
-from permission_reporting import permission_overview
+from permission_reporting import permission_overview, request_permission_audit
 
 ADMIN_OBSERVABILITY_PATH = "/api/admin/observability"
 ADMIN_OBSERVABILITY_PAGE = "/admin-observability.html"
@@ -31,6 +31,7 @@ def dispatch_admin_observability_get(path: str, query: str, *, user, backend):
 def install_admin_observability(legacy, authenticate) -> None:
     """Install the P8 route without adding responsibility to server.py."""
     previous_get = legacy.DashboardHandler.do_GET
+    previous_post = legacy.DashboardHandler.do_POST
     legacy.STATIC_FILES.update(
         {
             ADMIN_OBSERVABILITY_PAGE: legacy.WEB_DIR / "admin-observability.html",
@@ -82,6 +83,30 @@ def install_admin_observability(legacy, authenticate) -> None:
         )
         self.send_json(status, body)
 
+    def permission_post(self):
+        if urlparse(self.path).path != PERMISSIONS_PATH + "/audit":
+            return previous_post(self)
+        user = authenticate(self.headers)
+        if user is None:
+            return self.unauthorized()
+        if str(user.get("role", "")).lower() != "admin":
+            return self.forbidden()
+        try:
+            if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+                raise ValueError("application/json required")
+            body = self.read_json_body()
+            if not isinstance(body, dict) or body.keys() != {"agent_id", "request_id"}:
+                raise ValueError("audit requires agent_id and request_id")
+            result = request_permission_audit(_backend(), user, body["agent_id"], body["request_id"])
+        except PermissionError:
+            return self.forbidden()
+        except LookupError:
+            return self.send_json(404, {"error": "agent_not_found"})
+        except ValueError as exc:
+            return self.send_json(400, {"error": "invalid_request", "message": str(exc)})
+        return self.send_json(202, result)
+
+    legacy.DashboardHandler.do_POST = permission_post
     legacy.DashboardHandler.do_GET = p8_get
 
 

@@ -13,6 +13,10 @@ SCOPES = {
     for profile in ("hybrid-linux", "standalone-linux")
     for scope in ("legacy-backup-create-locks", "protected-backup-lock")
 }
+RESOURCE_CATEGORIES = {
+    "backup-archives", "restore-operations", "staging-workspaces", "operational-results",
+    "shared-game-data", "private-instances", "workshop-mods", "dlc", "rollback-trees",
+}
 PRIORITIES = {
     "unsafe_backup_lock_inode": "P0",
     "protected_backup_lock_unavailable": "P1",
@@ -82,11 +86,28 @@ def normalize_permission_report(raw, *, now=None):
                         and resource.startswith("backup-create-locks/") and resource not in outstanding})
     if not complete or not scope.endswith(":legacy-backup-create-locks"):
         validated = []
+    resources = {}
+    raw_resources = raw.get("resources", [])
+    if not isinstance(raw_resources, list) or len(raw_resources) > len(RESOURCE_CATEGORIES):
+        return None
+    for resource in raw_resources:
+        if not isinstance(resource, dict):
+            return None
+        name, state = resource.get("resource"), resource.get("status")
+        if not isinstance(name, str) or name not in RESOURCE_CATEGORIES or state not in (
+                "unknown", "metadata_observed", "divergent"):
+            return None
+        coverage = resource.get("coverage")
+        if coverage not in ("root_metadata", "unverified") or (coverage == "unverified" and state != "unknown"):
+            return None
+        resources[name] = {"resource": name, "status": state, "coverage": coverage,
+                           "observed": _metadata(resource.get("observed")),
+                           "expected": _metadata(resource.get("expected"))}
     interval = raw.get("audit_interval_minutes")
     return {"policy_version": 1, "scope": scope, "status": status,
             "complete": complete, "observed_at": observed.isoformat(),
             "audit_interval_minutes": interval if type(interval) is int and 5 <= interval <= 1440 else 60,
-            "findings": list(findings.values()), "validated_repairs": validated}
+            "findings": list(findings.values()), "validated_repairs": validated, "resources": list(resources.values())}
 
 
 def observed_too_soon(previous, candidate):
@@ -96,7 +117,85 @@ def observed_too_soon(previous, candidate):
         return False
 
 
-def record_permission_report(backend, agent_id, raw):
+def _command_live(command, now):
+    try:
+        return command.get("status") == "queued" and _timestamp(command["expires_at"]) > now
+    except (KeyError, ValueError):
+        return False
+
+
+def request_permission_audit(backend, user, agent_id, request_id):
+    if not user or str(user.get("role", "")).lower() != "admin":
+        raise PermissionError("administrator access required")
+    actor = str(user.get("id") or user.get("username") or "").strip()
+    if not actor or not isinstance(agent_id, str) or not 0 < len(agent_id) <= 191:
+        raise ValueError("actor and Agent identity required")
+    if not isinstance(request_id, str) or str(uuid.UUID(request_id)) != request_id:
+        raise ValueError("canonical audit request ID required")
+    now = datetime.now(timezone.utc)
+    ph = dialect_for_backend(backend).placeholder
+    with backend.transaction() as connection:
+        session = AlertSession(backend, connection)
+        try:
+            session.execute(f"UPDATE agents SET metadata_json=metadata_json WHERE id={ph}", (agent_id,))
+            row = session.execute(f"SELECT metadata_json FROM agents WHERE id={ph}", (agent_id,)).fetchone()
+            if row is None:
+                raise LookupError("Agent not found")
+            metadata = _object(row["metadata_json"])
+            history = metadata.get("permission_audits", [])
+            for command in history:
+                if command["id"] == request_id or _command_live(command, now):
+                    return command
+            if metadata.get("permission_reporting_supported") is not True:
+                raise ValueError("Agent has no compatible permission policy report")
+            command = {"id": request_id, "actor": actor[:191], "status": "queued",
+                       "requested_at": now.isoformat(),
+                       "expires_at": (now + timedelta(minutes=15)).isoformat()}
+            metadata["permission_audits"] = [command, *history[:19]]
+            session.execute(f"UPDATE agents SET metadata_json={ph} WHERE id={ph}",
+                            (json.dumps(metadata, separators=(",", ":")), agent_id))
+            return command
+        finally:
+            session.close()
+
+
+def pending_permission_audit(backend, agent_id):
+    ph = dialect_for_backend(backend).placeholder
+    with backend.connect() as connection:
+        session = AlertSession(backend, connection)
+        try:
+            row = session.execute(f"SELECT metadata_json FROM agents WHERE id={ph}", (agent_id,)).fetchone()
+        finally:
+            session.close()
+    if row is not None:
+        now = datetime.now(timezone.utc)
+        for command in _object(row["metadata_json"]).get("permission_audits", []):
+            if _command_live(command, now):
+                return {"action": "audit", "id": command["id"], "agent_id": agent_id}
+    return None
+
+
+def _permission_events(agent_id, report):
+    # Only the Controller constructs actionable events. Direct Agent event
+    # ingestion rewrites the source to agent.runtime.
+    entries = [("DIVERGENCE", finding) for finding in report["findings"]]
+    entries.extend(("RECOVERY", {"code": "backup_lock_identity_mismatch",
+                                 "resource": resource, "priority": "P3"})
+                   for resource in report["validated_repairs"])
+    events = []
+    for action, finding in entries:
+        identity = json.dumps([agent_id, report["scope"], report["observed_at"],
+                               action, finding["code"], finding["resource"]])
+        events.append({"event_id": str(uuid.uuid5(uuid.NAMESPACE_URL, "dsm:permissions:" + identity)),
+                      "event_type": "PERMISSION_POLICY_" + action, "source": "controller.permissions",
+                      "agent_id": agent_id,
+                      "severity": {"P0": "critical", "P3": "info"}.get(finding["priority"], "warning"),
+                      "occurred_at": report["observed_at"],
+                      "data": {"policy_version": 1, "scope": report["scope"], **finding}})
+    return events
+
+
+def record_permission_report(backend, agent_id, raw, *, command_id=None):
     report = normalize_permission_report(raw)
     if report is None:
         return False
@@ -112,38 +211,41 @@ def record_permission_report(backend, agent_id, raw):
             metadata = _object(row["metadata_json"])
             previous = _object(metadata.get("permission_integrity"))
             seen = previous.get("observed_at")
-            if isinstance(seen, str) and observed_too_soon(seen, report["observed_at"]):
+            now = datetime.now(timezone.utc)
+            matched = next((entry for entry in metadata.get("permission_audits", [])
+                            if entry["id"] == command_id and _command_live(entry, now)
+                            and _timestamp(report["observed_at"]) >=
+                            _timestamp(entry["requested_at"]) - timedelta(minutes=2)), None)
+            if isinstance(seen, str) and (seen >= report["observed_at"] or (
+                    matched is None and observed_too_soon(seen, report["observed_at"]))):
                 return False
+            if matched is not None:
+                matched.update(status="completed", completed_at=now.isoformat(),
+                               result=report["status"], observed_at=report["observed_at"])
+            scheduled = not isinstance(seen, str) or not observed_too_soon(
+                previous.get("alert_observed_at", seen), report["observed_at"])
+            report["alert_observed_at"] = report["observed_at"] if scheduled else previous.get("alert_observed_at", seen)
             history = {(f["code"], f["resource"]): f for f in previous.get("findings", [])
                        if isinstance(f, dict) and "code" in f and "resource" in f}
+            report["validated_repairs"] = [
+                resource for resource in report["validated_repairs"]
+                if previous.get("scope") == report["scope"]
+                and ("backup_lock_identity_mismatch", resource) in history
+            ]
             for finding in report["findings"]:
                 prior = history.get((finding["code"], finding["resource"]), {})
                 finding["first_observed_at"] = prior.get("first_observed_at") or report["observed_at"]
-                finding["occurrences"] = int(prior.get("occurrences") or 0) + 1
+                finding["occurrences"] = max(1, int(prior.get("occurrences") or 0) + int(scheduled))
             metadata["permission_integrity"] = report
             metadata["permission_reporting_supported"] = True
+            if scheduled or report["validated_repairs"]:
+                UniversalEventRepository(backend).publish_batch(
+                    _permission_events(agent_id, report), session=session
+                )
             session.execute(f"UPDATE agents SET metadata_json={ph} WHERE id={ph}",
                             (json.dumps(metadata, separators=(",", ":")), agent_id))
         finally:
             session.close()
-    # Only the Controller constructs actionable events. Direct Agent event
-    # ingestion rewrites the source to agent.runtime.
-    entries = [("DIVERGENCE", finding) for finding in report["findings"]]
-    entries.extend(("RECOVERY", {"code": "backup_lock_identity_mismatch",
-                                 "resource": resource, "priority": "P3"})
-                   for resource in report["validated_repairs"])
-    if entries:
-        repo = UniversalEventRepository(backend)
-        repo.initialize()
-        for action, finding in entries:
-            identity = json.dumps([agent_id, report["scope"], report["observed_at"],
-                                   action, finding["code"], finding["resource"]])
-            repo.publish({"event_id": str(uuid.uuid5(uuid.NAMESPACE_URL, "dsm:permissions:" + identity)),
-                          "event_type": "PERMISSION_POLICY_" + action, "source": "controller.permissions",
-                          "agent_id": agent_id,
-                          "severity": {"P0": "critical", "P3": "info"}.get(finding["priority"], "warning"),
-                          "occurred_at": report["observed_at"],
-                          "data": {"policy_version": 1, "scope": report["scope"], **finding}})
     return True
 
 
@@ -191,7 +293,12 @@ def permission_overview(backend, user, *, now=None):
                           now - since <= timedelta(minutes=5) else "stale")
             except (AttributeError, KeyError, TypeError, ValueError):
                 status = "unknown"
-        agents.append({"id": row["id"], "name": row["name"], "status": status, "report": report or None})
+        history = [dict(item) for item in metadata.get("permission_audits", [])]
+        for item in history:
+            if item["status"] == "queued" and not _command_live(item, now):
+                item["status"] = "expired"
+        agents.append({"id": row["id"], "name": row["name"], "status": status, "report": report or None,
+                       "audit_history": history})
     counts = Counter(row["status"] for row in agents)
     return {"agents": agents, "totals": {"agents": len(agents), **counts},
             "critical": sum(f["priority"] == "P0" for row in agents if row["status"] == "divergent"

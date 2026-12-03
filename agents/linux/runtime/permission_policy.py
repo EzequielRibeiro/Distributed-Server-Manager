@@ -157,6 +157,42 @@ def installed_permission_identity(state: Path, profile: str) -> tuple[int, int]:
     return uid, gid
 
 
+RESOURCE_DIRECTORIES = {
+    "backup-archives": ("backups", 0o700),
+    "restore-operations": ("privileged-backup-restore", 0o700),
+    "staging-workspaces": ("instance-workspaces", 0o700),
+    "operational-results": ("instance-results", 0o700),
+    "shared-game-data": ("game-data", None),
+}
+
+
+def observe_resource_roots(state, uid, gid):
+    """Inspect canonical roots without asserting recursive or sandbox access."""
+    resources = []
+    for resource, (directory, mode) in RESOURCE_DIRECTORIES.items():
+        result = {"resource": resource, "status": "unknown", "coverage": "root_metadata",
+                  "expected": {"uid": uid, "gid": gid}}
+        if mode is not None:
+            result["expected"]["mode"] = f"{mode:04o}"
+        try:
+            with _open_directory(state / directory) as fd:
+                info = os.fstat(fd)
+                result["observed"] = _metadata(info)
+                if ((info.st_uid, info.st_gid) != (uid, gid) or info.st_mode & 0o022
+                        or mode is not None and stat.S_IMODE(info.st_mode) != mode):
+                    result["status"] = "divergent"
+                else:
+                    result["status"] = "metadata_observed"
+        except (OSError, ValueError):
+            pass
+        resources.append(result)
+    # These trees depend on content/provider or instance-specific identities.
+    # The host-root scan does not substitute for their effective-access checks.
+    for resource in ("private-instances", "workshop-mods", "dlc", "rollback-trees"):
+        resources.append({"resource": resource, "status": "unknown", "coverage": "unverified"})
+    return resources
+
+
 def observe_permission_policy() -> dict:
     """Scope the observation to the installed service identity for each profile."""
     state = Path(os.environ.get("CAPIVARA_AGENT_STATE_DIR", str(STANDALONE_STATE)))
@@ -181,12 +217,23 @@ def observe_permission_policy() -> dict:
 _periodic_reports = {}
 
 
+def permission_audit_interval() -> int:
+    try:
+        return min(1440, max(5, int(os.environ.get("CAPIVARA_PERMISSION_AUDIT_MINUTES", "60"))))
+    except ValueError:
+        return 60
+
+
+def immediate_permission_report() -> dict:
+    """Read-only command path, independent of opt-in periodic repairs."""
+    report = observe_permission_policy()
+    report["audit_interval_minutes"] = permission_audit_interval()
+    return report
+
+
 def periodic_permission_report(agent_id: str, *, owned_instances=()) -> dict:
     """Cache a bounded audit independently of the heartbeat frequency."""
-    try:
-        interval = min(1440, max(5, int(os.environ.get("CAPIVARA_PERMISSION_AUDIT_MINUTES", "60"))))
-    except ValueError:
-        interval = 60
+    interval = permission_audit_interval()
     now = time.monotonic()
     cached = _periodic_reports.get(agent_id)
     if cached and now < cached[0]:

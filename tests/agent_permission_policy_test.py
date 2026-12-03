@@ -277,3 +277,18 @@ def test_content_permission_block_retains_installed_state_and_backs_off(monkeypa
     assert report["installed_version"] == "last-good"
     assert report["readiness"] == "permission_preflight_blocked"
     assert report["operational_retry_after_epoch"] == 1240
+
+
+
+def test_resource_roots_distinguish_metadata_from_unverified_access(tmp_path):
+    import permission_policy as policy
+
+    (tmp_path / "backups").mkdir(mode=0o700)
+    (tmp_path / "instance-workspaces").mkdir(mode=0o755)
+    (tmp_path / "instance-workspaces").chmod(0o755)
+    (tmp_path / "privileged-backup-restore").symlink_to(tmp_path / "backups", target_is_directory=True)
+    rows = {row["resource"]: row for row in policy.observe_resource_roots(tmp_path, os.getuid(), os.getgid())}
+    assert rows["backup-archives"]["status"] == "metadata_observed"
+    assert rows["staging-workspaces"]["status"] == "divergent"
+    assert rows["restore-operations"]["status"] == "unknown"
+    assert rows["private-instances"]["coverage"] == "unverified"

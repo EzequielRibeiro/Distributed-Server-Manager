@@ -50,7 +50,7 @@ from host_geolocation import observe_host_geolocation
 from provisioning_client import clear_provisioning_result, read_provisioning_result, stage_provisioning_command
 from resource_profile_client import apply as apply_resource_profile
 from resource_profile_client import clear_result as clear_resource_result, read_result as read_resource_result
-from permission_policy import periodic_permission_report
+from permission_policy import immediate_permission_report, periodic_permission_report
 from runtime_events import acknowledge_runtime_events, read_runtime_events
 from runtime_health import health_inventory
 from runtime_metrics import increment, snapshot as runtime_metrics_snapshot
@@ -310,11 +310,27 @@ def observe_remote_fence_readonly(config):
     return verify_fence_receipt(evidence, response.get("no_drain_fence_receipt"))
 
 
+# An acknowledged command can be replayed until the Controller commits its
+# report. Keep the same observation for each resend.
+_permission_audit_result = None
+
+
 def heartbeat(config):
-    global _SERVERPACK_OBSERVATION_PENDING, _SERVERPACK_LAST_SCANNED
+    global _SERVERPACK_OBSERVATION_PENDING, _SERVERPACK_LAST_SCANNED, _permission_audit_result
     base=str(config["controller_url"]).rstrip("/")
     payload=_inventory(config)
+    if _permission_audit_result and _permission_audit_result[0] == config["agent_id"]:
+        payload["permission_audit_id"] = _permission_audit_result[1]
+        payload["permission_integrity"] = _permission_audit_result[2]
     result=_post(base+"/api/agent/heartbeat",payload,headers={"X-Capivara-Agent-Credential":str(config["credential_id"]),"X-Capivara-Agent-Secret":str(config["credential_secret"]),"X-Capivara-Agent-Fingerprint":str(config["fingerprint"])})
+    audit = result.get("permission_audit")
+    if (isinstance(audit, dict) and audit.get("action") == "audit"
+            and audit.get("agent_id") == config["agent_id"]
+            and isinstance(audit.get("id"), str) and len(audit["id"]) == 36):
+        if not _permission_audit_result or _permission_audit_result[:2] != (config["agent_id"], audit["id"]):
+            _permission_audit_result = (config["agent_id"], audit["id"], immediate_permission_report())
+    else:
+        _permission_audit_result = None
     if "no_drain_compatibility_probe" in payload:
         # Never start, stop, restart, drain or update games based on this result.
         result["no_drain_wire_diagnostic"] = verify_no_drain_offer(

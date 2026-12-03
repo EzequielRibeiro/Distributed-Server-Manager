@@ -64,3 +64,11 @@ Para Workshop, uma árvore `.c4-old` pendente ou acesso insuficiente bloqueia a 
 4. Para migração de namespace, exigir implementação da prova de drenagem e rollback para consumidores antigos e novos antes de provisionar ou selecionar o contrato em um host. Manter e comparar os inodes legados em ambos os lados. A ausência de evidência mantém o cutover bloqueado.
 
 Ainda pendem a transação de migração e rollback, a extensão da política efetiva às demais classes de recursos e sandboxes, e as ações remotas de reconciliação no ADM com autorização, histórico e prévia de lote. A página expõe consulta e exportação. A homologação produtiva segue pendente de janela e autorização próprias.
+
+### Auditoria administrativa e persistência dos eventos
+
+A página ADM permite solicitar uma auditoria imediata para um Agent compatível. O pedido contém apenas o ID do Agent e o ID único da auditoria. A autorização é exclusiva de admin. O Controller mantém até 20 pedidos por Agent, registra o solicitante, reutiliza o pedido pendente e expira pedidos sem resposta em 15 minutos. O Agent só responde a um comando tipado `audit` vinculado à própria identidade. O Hybrid usa o mesmo protocolo pela integração local. A auditoria imediata é somente leitura, mesmo quando a autocorreção periódica está habilitada.
+
+A observação, a conclusão do comando e os eventos de alerta agora são gravados na mesma transação. Uma falha após a inserção do evento desfaz as três gravações. A recuperação exige evidência posterior para o mesmo recurso, código e escopo. Relatórios incluem metadados das raízes canônicas de backups, restauração, staging, resultados e game-data. A observação da raiz não comprova acesso recursivo ou efetivo no sandbox. Categorias cujo contrato específico ainda não foi inspecionado aparecem como não verificadas.
+
+Para homologar este incremento em réplica, solicitar auditoria ADM de um Agent Hybrid e um standalone, conferir autorização e resposta vinculada ao pedido, repetir o ID e simular expiração e indisponibilidade. Reproduzir falha de persistência em staging e conferir que observação e evento reaparecem juntos após reentrega. Manter o cutover de locks bloqueado até existir um mecanismo verificado de drenagem e rollback de todos os consumidores. A reconciliação remota e a correção de categorias além dos locks elegíveis continuam indisponíveis.

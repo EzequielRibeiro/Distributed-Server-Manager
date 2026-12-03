@@ -174,6 +174,61 @@ class UniversalEventRepositoryTest(unittest.TestCase):
                         if item["event_type"] == "PERMISSION_POLICY_RECOVERY")
         self.assertEqual(engine.evaluate(recovery)["state"], "RESOLVED")
 
+    def test_permission_projection_and_events_rollback_together(self):
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+        from permission_reporting import permission_overview, record_permission_report
+
+        report = {
+            "policy_version": 1, "scope": "hybrid-linux:protected-backup-lock",
+            "status": "divergent", "complete": False,
+            "observed_at": datetime.now(timezone.utc).isoformat(),
+            "findings": [{"code": "protected_backup_lock_unavailable", "resource": "hybrid-backup.lock"}],
+        }
+        original = UniversalEventRepository.publish_batch
+        def interrupted(repo, events, *, session):
+            original(repo, events, session=session)
+            raise RuntimeError("fault after event insert")
+
+        with patch.object(UniversalEventRepository, "publish_batch", interrupted):
+            with self.assertRaisesRegex(RuntimeError, "fault after event insert"):
+                record_permission_report(self.backend, "agent-c1", report)
+        agents = permission_overview(self.backend, {"role": "admin"})["agents"]
+        self.assertIsNone(next(row for row in agents if row["id"] == "agent-c1")["report"])
+        with self.backend.connect() as connection:
+            self.assertEqual(connection.execute("SELECT count(*) FROM universal_events").fetchone()[0], 0)
+        self.assertTrue(record_permission_report(self.backend, "agent-c1", report))
+
+    def test_permission_audit_authorization_correlation_and_idempotency(self):
+        from datetime import datetime, timedelta, timezone
+        from uuid import uuid4
+        from permission_reporting import (
+            pending_permission_audit, permission_overview, record_permission_report, request_permission_audit,
+        )
+
+        report = {
+            "policy_version": 1, "scope": "standalone-linux:legacy-backup-create-locks",
+            "status": "consistent", "complete": True, "findings": [],
+            "observed_at": (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(),
+        }
+        self.assertTrue(record_permission_report(self.backend, "agent-c1", report))
+        request_id = str(uuid4())
+        with self.assertRaises(PermissionError):
+            request_permission_audit(self.backend, {"role": "controller"}, "agent-c1", request_id)
+        actor = {"role": "admin", "username": "operator-fixture"}
+        request = request_permission_audit(self.backend, actor, "agent-c1", request_id)
+        self.assertEqual(request_permission_audit(self.backend, actor, "agent-c1", request_id), request)
+        self.assertIsNone(pending_permission_audit(self.backend, "agent-other"))
+        self.assertEqual(pending_permission_audit(self.backend, "agent-c1")["id"], request_id)
+        updated = dict(report, observed_at=datetime.now(timezone.utc).isoformat())
+        self.assertFalse(record_permission_report(self.backend, "agent-c1", updated, command_id=str(uuid4())))
+        self.assertTrue(record_permission_report(self.backend, "agent-c1", updated, command_id=request_id))
+        self.assertIsNone(pending_permission_audit(self.backend, "agent-c1"))
+        agents = permission_overview(self.backend, actor)["agents"]
+        history = next(row for row in agents if row["id"] == "agent-c1")["audit_history"]
+        self.assertEqual([(item["status"], item["actor"]) for item in history],
+                         [("completed", "operator-fixture")])
+
     def test_publish_is_idempotent_and_filterable(self):
         event = normalize_event({
             "event_id": "controller-event",
