@@ -93,7 +93,7 @@ def run(command_id: str) -> dict[str, Any]:
         "instance_id": instance_id,
         "action": "create",
         "policy": policy,
-    })
+    }, privileged_lock_identity=(pwd.getpwnam("capivara-agent").pw_uid, group.gr_gid))
     archive = Path(str(operation.get("artifact_path") or ""))
     expected_parent = EXPECTED_BACKUPS / instance_id
     if (archive.is_symlink() or not archive.is_file()

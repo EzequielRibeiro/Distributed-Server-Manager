@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import fnmatch
-import fcntl
 import hashlib
 import json
 import os
@@ -20,6 +19,7 @@ from typing import Any
 
 from instance_runtime import get_instance, lifecycle, status
 from backup_storage_accounting import quota_snapshot, source_size, workshop_alias_path
+from permission_policy import backup_create_lock, require_backup_lock_access
 
 STATE_ROOT = Path(
     os.environ.get("CAPIVARA_AGENT_STATE_DIR", "/var/lib/capivara-agent")
@@ -249,25 +249,19 @@ def _retained_backup_capacity(instance_dir, policy):
         raise OSError("backup age retention capacity preflight failed: preserve existing backups")
 
 
-def _create(config, command):
-    """Serialize creates per instance to keep quota snapshots authoritative."""
+def preflight_create_lock(instance_id):
+    """Detect inaccessible/busy locks before maintenance stops the game."""
+    require_backup_lock_access(STATE_ROOT, _safe(instance_id))
+
+
+def _create(config, command, *, privileged_lock_identity=None):
+    """Serialize creates in the shared legacy namespace without root creation."""
     instance_id = _safe(command["instance_id"])
-    # Non-mutating checks must run before creating even a lock file.
     record, root = _owned(config, instance_id)
     _selected(root, dict(command.get("policy") or {}))
-    locks = STATE_ROOT / "backup-create-locks"
-    locks.mkdir(parents=True, exist_ok=True)
-    if locks.is_symlink():
-        raise OSError("backup creation lock directory is unsafe")
-    lock_path = locks / f"{instance_id}.lock"
-    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
-    fd = os.open(lock_path, flags, 0o600)
-    with os.fdopen(fd, "a+b") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        try:
-            return _create_unlocked(config, command)
-        finally:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    with backup_create_lock(STATE_ROOT, instance_id,
+                            existing_identity=privileged_lock_identity):
+        return _create_unlocked(config, command)
 
 
 def _create_unlocked(config, command):
@@ -574,7 +568,6 @@ def _create_via_privileged_helper(config, command, unit_template):
 
     request_dir = STATE_ROOT / "privileged-backup-create"
     request_dir.mkdir(parents=True, exist_ok=True)
-    (STATE_ROOT / "backup-create-locks").mkdir(parents=True, exist_ok=True)
     instance_dir = BACKUP_ROOT / instance_id
     instance_dir.mkdir(parents=True, exist_ok=True)
     if request_dir.is_symlink() or instance_dir.is_symlink():
@@ -603,6 +596,7 @@ def _create_via_privileged_helper(config, command, unit_template):
 
     completed = None
     if not previous_result:
+        preflight_create_lock(instance_id)
         completed = subprocess.run(
             ["systemctl", "start", unit, "--no-pager"],
             capture_output=True, text=True, check=False, timeout=3600,

@@ -5,6 +5,7 @@ import errno,hashlib,json,os,shutil,stat,tarfile,tempfile,time,zipfile
 from pathlib import Path
 from typing import Any
 import instance_runtime
+from permission_policy import require_content_replace_access
 from content_provider import resolve_source
 import content_provider_steam_workshop
 from content_activation_projection import synchronize_activation_state
@@ -143,7 +144,8 @@ def _remove_path(path:Path):
 def _runtime_ready(config:dict[str,Any],iid:str)->bool:return bool(instance_runtime.doctor(config,iid).get("ready"))
 def _activate_target(config:dict[str,Any],iid:str,target:Path,payload:Path|None,*,restart_runtime:bool=True)->None:
  backup=target.with_name(target.name+".c4-old")
- if backup.exists():raise ContentActivationError("unfinished content transaction detected")
+ if backup.exists() or backup.is_symlink():raise ContentActivationError("unfinished content transaction detected")
+ require_content_replace_access(target)
  was_running=restart_runtime and instance_runtime.status(config,iid).get("observed_state")=="running";previous_exists=target.exists();activated=False
  try:
   if was_running:instance_runtime.lifecycle(config,iid,"stop")

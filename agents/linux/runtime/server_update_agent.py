@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import instance_runtime
-from backup_client import _create as create_backup
+from backup_client import _create as create_backup, preflight_create_lock
 from server_update_provider import _manifest_candidates, detect_update
 from server_update_transaction import activate, cleanup_staging, commit, prepare_staging, restore_files, rollback, snapshot_files
 from prepared_game_data_guard import reject_prepared_dayz_transaction
@@ -230,6 +230,10 @@ def _perform_update_locked(
             "rollback_performed": False,
         }
 
+    if backup_enabled:
+        for current in affected:
+            preflight_create_lock(current)
+
     try:
         _ensure_staging_space(target)
         provider_snapshot = _provider_metadata_snapshot(selection, target)
@@ -241,6 +245,10 @@ def _perform_update_locked(
         staged_status = detect_update(selection, staging, steamcmd, force_refresh=True)
         if not staged_status.get("detector_supported") or staged_status.get("state") != "up_to_date":
             raise VersionValidationError("staged server version validation failed")
+
+        if backup_enabled:
+            for current in affected:
+                preflight_create_lock(current)
 
         for current in affected:
             if instance_runtime.status(config, current).get("observed_state") == "running":

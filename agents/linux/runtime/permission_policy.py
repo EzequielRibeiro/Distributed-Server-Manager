@@ -1,13 +1,15 @@
-"""Versioned, read-only permission observations for Linux Agent Doctor.
+"""Versioned Linux permission observations and scoped preventive checks.
 
-The initial policy covers the standalone Agent's legacy backup lock contract.
-It does not authorize repair, access to protected content, or maintenance.
+Legacy lock coordination is not a privileged authorization boundary.
+This module does not repair existing metadata or authorize maintenance.
 """
 from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import grp
+import fcntl
+import errno
 import os
 from pathlib import Path
 import pwd
@@ -21,15 +23,17 @@ LOCK_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,190}\.lock\Z")
 
 
 @contextmanager
-def _open_directory(path: Path):
+def _open_directory(path: Path, *, readable: bool = True):
     """Pin each component; reject symlinks, relative paths and traversal."""
     if not path.is_absolute() or ".." in path.parts or path.anchor != "/":
         raise ValueError("unsafe_directory")
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     fd = os.open("/", flags)
     try:
-        for component in path.parts[1:]:
-            child = os.open(component, flags, dir_fd=fd)
+        for index, component in enumerate(path.parts[1:], 1):
+            mode = (os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+                    if readable and index == len(path.parts)-1 else flags)
+            child = os.open(component, mode, dir_fd=fd)
             os.close(fd)
             fd = child
         yield fd
@@ -92,7 +96,7 @@ def observe_backup_locks(state_root: Path, *, agent_uid: int, agent_gid: int,
                         findings.append({"code": "unsafe_backup_lock_inode",
                                          "resource": resource})
                     elif (info.st_uid != agent_uid or info.st_gid != agent_gid
-                          or stat.S_IMODE(info.st_mode) != 0o600):
+                          or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size != 0):
                         findings.append({
                             "code": "backup_lock_identity_mismatch",
                             "resource": resource,
@@ -130,3 +134,166 @@ def observe_permission_policy() -> dict:
             "observed_at": datetime.now(timezone.utc).isoformat(),
             "status": "unknown", "complete": False, "checked": 0,
             "reason": reason, "findings": []}
+
+
+def _lock_metadata_matches(info, uid, gid):
+    return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and info.st_uid == uid and info.st_gid == gid
+            and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size == 0)
+
+
+@contextmanager
+def backup_create_lock(state_root: Path, instance_id: str, *,
+                       existing_identity: tuple[int, int] | None = None,
+                       nonblocking: bool = False):
+    """Use the existing per-instance inode; the root helper must never create it.
+
+    All legacy callers remain in the same lock namespace. Agent-owned storage
+    can be changed by the Agent and is NOT a root trust or isolation boundary.
+    No ownership changes, unlink, truncation, or privileged writes to an inode.
+    """
+    name = instance_id + ".lock"
+    if not LOCK_NAME.fullmatch(name):
+        raise ValueError("unsafe backup lock identifier")
+    directory = Path(state_root) / "backup-create-locks"
+    if existing_identity is None:
+        if Path(state_root) == STANDALONE_STATE and os.geteuid() == 0:
+            raise PermissionError("standalone backup lock must be created by Agent")
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        uid, gid = os.geteuid(), os.getegid()
+    else:
+        uid, gid = existing_identity
+        if os.geteuid() != 0:
+            raise PermissionError("privileged backup lock opener requires root")
+    with _open_directory(directory) as parent:
+        info = os.fstat(parent)
+        if (info.st_uid != uid or info.st_gid != gid
+                or stat.S_IMODE(info.st_mode) & 0o022):
+            raise PermissionError("backup_lock_directory_metadata: " + instance_id)
+        common = os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+        fd = None
+        try:
+            if existing_identity is None:
+                try:
+                    fd = os.open(name, common | os.O_RDWR | os.O_CREAT | os.O_EXCL,
+                                 0o600, dir_fd=parent)
+                except FileExistsError:
+                    fd = os.open(name, common | os.O_RDWR, dir_fd=parent)
+            else:
+                # Inspect the pinned inode before opening it as root. Never
+                # open a device/FIFO or resolve an Agent-controlled link.
+                pin = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC,
+                              dir_fd=parent)
+                try:
+                    pinned = os.fstat(pin)
+                    if not _lock_metadata_matches(pinned, uid, gid):
+                        raise PermissionError("backup_lock_identity_mismatch: " + instance_id)
+                    fd = os.open(f"/proc/self/fd/{pin}",
+                                 os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+                    actual = os.fstat(fd)
+                    if (actual.st_dev, actual.st_ino) != (pinned.st_dev, pinned.st_ino):
+                        raise PermissionError("backup_lock_inode_changed: " + instance_id)
+                finally:
+                    os.close(pin)
+            opened = os.fstat(fd)
+            if not _lock_metadata_matches(opened, uid, gid):
+                raise PermissionError("backup_lock_identity_mismatch: " + instance_id)
+            fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
+            current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if ((opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino)
+                    or not _lock_metadata_matches(current, uid, gid)):
+                raise PermissionError("backup_lock_inode_changed: " + instance_id)
+        except BlockingIOError as exc:
+            if fd is not None:
+                os.close(fd)
+            raise PermissionError("backup_lock_busy: " + instance_id) from exc
+        except BaseException as exc:
+            if fd is not None:
+                os.close(fd)
+            if isinstance(exc, PermissionError) and exc.errno == errno.EACCES:
+                raise PermissionError("backup_lock_access_denied: " + instance_id) from exc
+            raise
+        try:
+            yield
+        finally:
+            os.close(fd)
+
+
+def require_backup_lock_access(state_root: Path, instance_id: str) -> None:
+    """Acquire/release before game stop; actual operation reacquires and checks."""
+    with backup_create_lock(state_root, instance_id, nonblocking=True):
+        pass
+
+
+def require_content_replace_access(target: Path, *, max_entries: int = 100000) -> None:
+    """Check current identity can remove the old tree before stopping a game.
+
+    No destructive probes, permission changes or traversal through symlinks.
+    This is a bounded access snapshot, not a promise against concurrent drift.
+    """
+    if type(max_entries) is not int or not 1 <= max_entries <= 100000:
+        raise ValueError("invalid content preflight bound")
+    target = Path(target)
+    uid = os.geteuid()
+    count = 0
+
+    def writable_directory(fd, resource):
+        if not os.access(".", os.R_OK | os.W_OK | os.X_OK,
+                         dir_fd=fd, effective_ids=True):
+            raise PermissionError("content_cleanup_access_denied: " + resource)
+
+    def sticky_check(parent, info, resource):
+        if parent.st_mode & stat.S_ISVTX and uid not in (0, parent.st_uid, info.st_uid):
+            raise PermissionError("content_cleanup_sticky_directory: " + resource)
+
+    with _open_directory(target.parent) as parent:
+        writable_directory(parent, "content_parent")
+        parent_info = os.fstat(parent)
+        try:
+            info = os.stat(target.name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        sticky_check(parent_info, info, "content_target")
+        if stat.S_ISLNK(info.st_mode):
+            raise PermissionError("content_target_symlink")
+        if not stat.S_ISDIR(info.st_mode):
+            if not stat.S_ISREG(info.st_mode):
+                raise PermissionError("content_target_unsupported_type")
+            return
+
+    def walk(fd, depth):
+        nonlocal count
+        if depth > 128:
+            raise PermissionError("content_cleanup_depth_limit")
+        info = os.fstat(fd)
+        writable_directory(fd, "content_directory")
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                count += 1
+                if count > max_entries:
+                    raise PermissionError("content_cleanup_observation_limit")
+                child = entry.stat(follow_symlinks=False)
+                sticky_check(info, child, "content_entry")
+                if child.st_dev != info.st_dev:
+                    raise PermissionError("content_cleanup_filesystem_boundary")
+                if stat.S_ISDIR(child.st_mode):
+                    sub = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY |
+                                  os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+                    try:
+                        pinned = os.fstat(sub)
+                        if (pinned.st_dev, pinned.st_ino) != (child.st_dev, child.st_ino):
+                            raise PermissionError("content_cleanup_inode_changed")
+                        walk(sub, depth + 1)
+                    finally:
+                        os.close(sub)
+                elif not (stat.S_ISREG(child.st_mode) or stat.S_ISLNK(child.st_mode)):
+                    raise PermissionError("content_cleanup_unsupported_type")
+                # Symlink leaves are unlinked by rmtree, never traversed.
+
+    with _open_directory(target) as fd:
+        pinned = os.fstat(fd)
+        if (pinned.st_dev, pinned.st_ino) != (info.st_dev, info.st_ino):
+            raise PermissionError("content_target_inode_changed")
+        if pinned.st_dev != parent_info.st_dev:
+            raise PermissionError("content_cleanup_filesystem_boundary")
+        walk(fd, 0)

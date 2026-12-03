@@ -143,6 +143,12 @@ assert archive.is_file() and archive.stat().st_size > 430
 assert archive.parent.name == "dsm-ci-backup-1102"
 assert hashlib.sha256(archive.read_bytes()).hexdigest() == report["sha256"]
 assert archive.stat().st_uid == os.geteuid()
+lock = backup_client.STATE_ROOT / "backup-create-locks" / (command["instance_id"] + ".lock")
+lock_info = lock.stat()
+assert lock_info.st_uid == os.geteuid() and lock_info.st_gid == os.getegid()
+assert lock_info.st_mode & 0o777 == 0o600 and lock_info.st_nlink == 1
+backup_client.preflight_create_lock(command["instance_id"])
+assert lock.stat().st_ino == lock_info.st_ino
 with tempfile.TemporaryDirectory() as directory:
     stage = Path(directory)
     backup_client._safe_extract(archive, stage)

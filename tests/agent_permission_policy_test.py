@@ -89,3 +89,123 @@ def test_bounded_observation_not_claimed_complete(locks):
 def test_hybrid_not_claimed_healthy(monkeypatch):
     monkeypatch.setenv("CAPIVARA_AGENT_MODE", "hybrid")
     assert observe_permission_policy()["status"] == "unknown"
+
+
+def test_lock_reuses_inode_and_detects_concurrent_holder(locks):
+    from permission_policy import backup_create_lock, require_backup_lock_access
+    root, directory = locks
+    name = "dayz-002"
+    with backup_create_lock(root, name):
+        p = directory / (name + ".lock")
+        before = p.stat()
+        with pytest.raises(PermissionError, match="backup_lock_busy"):
+            require_backup_lock_access(root, name)
+        assert p.stat().st_ino == before.st_ino
+    require_backup_lock_access(root, name)
+    assert p.stat().st_ino == before.st_ino
+
+
+def test_lock_does_not_modify_wrong_mode_or_link(locks, tmp_path):
+    from permission_policy import require_backup_lock_access
+    root, directory = locks
+    p = directory / "x.lock"
+    p.touch(mode=0o600)
+    p.chmod(0o644)
+    before = p.stat()
+    with pytest.raises(PermissionError, match="backup_lock_identity_mismatch"):
+        require_backup_lock_access(root, "x")
+    assert p.stat().st_mode == before.st_mode
+    assert p.stat().st_ino == before.st_ino
+    outside = tmp_path / "sensitive"
+    outside.write_bytes(b"unchanged")
+    (directory / "y.lock").symlink_to(outside)
+    with pytest.raises(OSError):
+        require_backup_lock_access(root, "y")
+    os.link(outside, directory / "z.lock")
+    with pytest.raises(PermissionError):
+        require_backup_lock_access(root, "z")
+    assert outside.read_bytes() == b"unchanged"
+
+
+def test_lock_does_not_relabel_backup_exception(locks):
+    from permission_policy import backup_create_lock
+    root, _ = locks
+    with pytest.raises(PermissionError, match="archive denied"):
+        with backup_create_lock(root, "x"):
+            raise PermissionError(13, "archive denied")
+
+
+def test_content_preflight_denies_cleanup_before_stop(tmp_path, monkeypatch):
+    from permission_policy import require_content_replace_access
+    target = tmp_path / "workshop" / "mod"
+    target.mkdir(parents=True)
+    nested = target / "Addons"
+    nested.mkdir()
+    original = os.access
+    def deny_nested(path, mode, **kwargs):
+        if kwargs.get("dir_fd") is not None:
+            info = os.fstat(kwargs["dir_fd"])
+            if info.st_ino == nested.stat().st_ino:
+                return False
+        return original(path, mode, **kwargs)
+    monkeypatch.setattr(os, "access", deny_nested)
+    with pytest.raises(PermissionError, match="content_cleanup_access_denied"):
+        require_content_replace_access(target)
+    assert nested.is_dir()
+
+
+def test_content_preflight_allows_symlink_leaf_without_following(tmp_path):
+    from permission_policy import require_content_replace_access
+    target = tmp_path / "mod"
+    target.mkdir()
+    (target / "Addons").symlink_to(tmp_path / "missing")
+    require_content_replace_access(target)
+    assert (target / "Addons").is_symlink()
+    with pytest.raises(PermissionError, match="content_target_symlink"):
+        require_content_replace_access(target / "Addons")
+
+
+def test_content_preflight_limit_is_fail_closed(tmp_path):
+    from permission_policy import require_content_replace_access
+    target = tmp_path / "mod"
+    target.mkdir()
+    for name in ("a", "b"):
+        (target / name).touch()
+    with pytest.raises(PermissionError, match="content_cleanup_observation_limit"):
+        require_content_replace_access(target, max_entries=1)
+
+
+def test_privileged_opener_never_creates_or_replaces_lock(locks, monkeypatch):
+    from permission_policy import backup_create_lock, require_backup_lock_access
+    root, directory = locks
+    identity = (os.geteuid(), os.getegid())
+    require_backup_lock_access(root, "existing")
+    p = directory / "existing.lock"
+    before = p.stat()
+    # Exercise the privileged branch in an isolated fixture. The real mixed
+    # UID boundary is covered by backup_privileged_create_systemd_e2e.sh.
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    with backup_create_lock(root, "existing", existing_identity=identity):
+        assert p.stat().st_ino == before.st_ino
+    with pytest.raises(FileNotFoundError):
+        with backup_create_lock(root, "missing", existing_identity=identity):
+            pytest.fail("missing lock must not be created by helper")
+    assert not (directory / "missing.lock").exists()
+    assert p.stat().st_ino == before.st_ino
+
+
+def test_content_activation_preflight_does_not_call_lifecycle(tmp_path, monkeypatch):
+    import content_client
+    from unittest.mock import Mock
+    target = tmp_path / "mod"
+    target.mkdir()
+    lifecycle = Mock()
+    monkeypatch.setattr(content_client.instance_runtime, "lifecycle", lifecycle)
+    def deny(_):
+        raise PermissionError("content_cleanup_access_denied")
+    monkeypatch.setattr(content_client, "require_content_replace_access", deny)
+    with pytest.raises(PermissionError, match="content_cleanup_access_denied"):
+        content_client._activate_target({}, "dayz-002", target, None)
+    lifecycle.assert_not_called()
+    assert target.is_dir()
+    assert not target.with_name("mod.c4-old").exists()
