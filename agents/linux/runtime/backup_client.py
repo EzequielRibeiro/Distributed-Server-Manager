@@ -255,7 +255,7 @@ def preflight_create_lock(instance_id):
 
 
 def _create(config, command, *, privileged_lock_identity=None):
-    """Serialize creates in the shared legacy namespace without root creation."""
+    """Serialize creates using the administratively selected permission contract."""
     instance_id = _safe(command["instance_id"])
     record, root = _owned(config, instance_id)
     _selected(root, dict(command.get("policy") or {}))
@@ -577,6 +577,8 @@ def _create_via_privileged_helper(config, command, unit_template):
     if request_path.is_symlink() or result_path.is_symlink():
         raise PermissionError("unsafe privileged backup request boundary")
     previous_result = result_path.is_file()
+    if not previous_result:
+        preflight_create_lock(instance_id)
     _write(request_path, {
         "schema_version": 1,
         "kind": "CapivaraPrivilegedBackupCreateRequest",
@@ -596,7 +598,6 @@ def _create_via_privileged_helper(config, command, unit_template):
 
     completed = None
     if not previous_result:
-        preflight_create_lock(instance_id)
         completed = subprocess.run(
             ["systemctl", "start", unit, "--no-pager"],
             capture_output=True, text=True, check=False, timeout=3600,

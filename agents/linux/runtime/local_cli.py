@@ -338,7 +338,7 @@ def _doctor(config: dict[str, Any]) -> dict[str, Any]:
         permission_integrity["migration_preview"] = migration_preview(permission_integrity)
     if permission_integrity["status"] == "divergent":
         add("permission_policy_divergence", "warning",
-            "Agent backup lock metadata differs from the observed permission contract.")
+            "Agent backup lock metadata differs from the selected permission contract.")
     elif permission_integrity["status"] == "unknown":
         add("permission_policy_unverified", "warning",
             "Agent permission observations are incomplete or unavailable.")

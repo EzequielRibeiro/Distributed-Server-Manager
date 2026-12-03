@@ -159,8 +159,13 @@ def observe_permission_policy() -> dict:
                 raise ValueError("identity_policy_not_yet_supported")
             uid = pwd.getpwnam("capivara-agent").pw_uid
             gid = grp.getgrnam("capivara-agent").gr_gid
-        return observe_backup_locks(state, agent_uid=uid, agent_gid=gid,
-                                    profile=profile)
+        from permission_lock_migration import selected_backup_namespace, observe_protected_namespace
+        if selected_backup_namespace(profile) == "protected-v1":
+            return observe_protected_namespace(profile, service_gid=gid)
+        report = observe_backup_locks(state, agent_uid=uid, agent_gid=gid,
+                                      profile=profile)
+        report["namespace"] = "legacy"
+        return report
     except (KeyError, OSError, ValueError, UnicodeError):
         reason = "identity_policy_unavailable"
     return {"policy_version": POLICY_VERSION,
@@ -177,7 +182,7 @@ def _lock_metadata_matches(info, uid, gid):
 
 
 @contextmanager
-def backup_create_lock(state_root: Path, instance_id: str, *,
+def _legacy_backup_create_lock(state_root: Path, instance_id: str, *,
                        existing_identity: tuple[int, int] | None = None,
                        nonblocking: bool = False):
     """Use the existing per-instance inode; the root helper must never create it.
@@ -251,6 +256,59 @@ def backup_create_lock(state_root: Path, instance_id: str, *,
             yield
         finally:
             os.close(fd)
+
+
+def backup_profile(state_root: Path) -> str | None:
+    """Recognize installed state roots, not arbitrary command-supplied paths."""
+    state = Path(state_root)
+    hybrid = os.environ.get("CAPIVARA_AGENT_MODE") == "hybrid"
+    if state == STANDALONE_STATE:
+        if hybrid:
+            raise PermissionError("backup_profile_state_mismatch")
+        return "standalone-linux"
+    root = Path(os.environ.get("CAPIVARA_DSM_ROOT", "/opt/dsm"))
+    if root.is_absolute() and state == root / "runtime/hybrid-agent-state":
+        if not hybrid:
+            raise PermissionError("backup_profile_state_mismatch")
+        return "hybrid-linux"
+    return None
+
+
+@contextmanager
+def backup_create_lock(state_root: Path, instance_id: str, *,
+                       existing_identity: tuple[int, int] | None = None,
+                       nonblocking: bool = False):
+    """One dispatch for normal backup, privileged helper and update preflight.
+
+    Root selects the installed contract outside Agent-writable state. No
+    fallback on protected acquisition error. Activation requires a separate
+    conventional maintenance cutover with every old consumer drained.
+    """
+    if not LOCK_NAME.fullmatch(instance_id + ".lock"):
+        raise ValueError("unsafe backup lock identifier")
+    from permission_lock_migration import selected_backup_namespace, trusted_backup_lock
+    profile = backup_profile(state_root)
+    if profile and selected_backup_namespace(profile) == "protected-v1":
+        if profile == "standalone-linux":
+            uid = pwd.getpwnam("capivara-agent").pw_uid
+            gid = grp.getgrnam("capivara-agent").gr_gid
+        else:
+            uid, gid = _hybrid_identity(Path(os.environ.get("CAPIVARA_DSM_ROOT", "/opt/dsm")))
+        if uid <= 0 or gid <= 0:
+            raise PermissionError("invalid_backup_service_identity")
+        if existing_identity is not None:
+            if (profile != "standalone-linux" or os.geteuid() != 0
+                    or existing_identity != (uid, gid)):
+                raise PermissionError("backup_privileged_identity_mismatch")
+        elif os.geteuid() != uid or os.getegid() != gid:
+            raise PermissionError("backup_service_identity_mismatch")
+        with trusted_backup_lock(profile, service_gid=gid):
+            yield
+        return
+    with _legacy_backup_create_lock(state_root, instance_id,
+                                    existing_identity=existing_identity,
+                                    nonblocking=nonblocking):
+        yield
 
 
 def require_backup_lock_access(state_root: Path, instance_id: str) -> None:

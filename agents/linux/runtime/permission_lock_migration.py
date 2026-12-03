@@ -2,7 +2,8 @@
 
 Provisioning does NOT activate the namespace. A conventional maintenance
 transaction must fence all old and new backup consumers before cutover.
-No live command or automatic fallback/activation is provided by this module.
+No live activation command is provided. A separate root-owned selection receipt
+controls runtime routing after a reviewed conventional cutover.
 """
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ import stat
 from permission_policy import _open_directory
 
 LOCK_ROOT = Path("/var/lib/capivara-dsm-permissions")
+SELECTION_ROOT = Path("/etc/capivara-dsm-permissions")
 PROFILES = {"standalone-linux": "standalone-backup.lock",
             "hybrid-linux": "hybrid-backup.lock"}
 
@@ -150,6 +152,101 @@ def trusted_backup_lock(profile: str, *, service_gid: int,
                 os.close(fd)
         finally:
             os.close(pin)
+
+
+def selected_backup_namespace(profile: str, *,
+                              directory: Path = SELECTION_ROOT,
+                              owner: int = 0) -> str:
+    """Read an explicit administrative selection, never an Agent input.
+
+    An absent selection on a legacy installation means legacy. A protected
+    selection is sticky while the receipt exists: unsafe/missing protected
+    lock evidence must never be converted to legacy by this reader.
+    Only an offline conventional transaction may change the receipt.
+    """
+    if profile not in PROFILES:
+        raise ValueError("unknown_permission_profile")
+    directory = Path(directory)
+    if directory == SELECTION_ROOT:
+        if owner != 0:
+            raise PermissionError("invalid_selection_owner")
+        for parent in (Path("/"), Path("/etc")):
+            _directory_info(parent.lstat(), 0)
+    else:
+        _check_location(directory, owner)
+    filename = profile + ".selection"
+    try:
+        folder = directory.lstat()
+    except FileNotFoundError:
+        return "legacy"
+    _directory_info(folder, owner, 0o755)
+    with _folder(directory, owner) as parent:
+        try:
+            pin = os.open(filename, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC,
+                          dir_fd=parent)
+        except FileNotFoundError:
+            return "legacy"
+        try:
+            meta = os.fstat(pin)
+            if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != owner
+                    or meta.st_nlink != 1 or stat.S_IMODE(meta.st_mode) != 0o644
+                    or meta.st_size not in (7, 13)):
+                raise PermissionError("unsafe_permission_namespace_selection")
+            fd = os.open(f"/proc/self/fd/{pin}", os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                value = os.read(fd, 32)
+                after = os.fstat(fd)
+                named = os.stat(filename, dir_fd=parent, follow_symlinks=False)
+                if ((meta.st_dev, meta.st_ino, meta.st_ctime_ns)
+                        != (after.st_dev, after.st_ino, after.st_ctime_ns)
+                        or (after.st_dev, after.st_ino, after.st_ctime_ns)
+                        != (named.st_dev, named.st_ino, named.st_ctime_ns)):
+                    raise PermissionError("permission_namespace_selection_changed")
+            finally:
+                os.close(fd)
+        finally:
+            os.close(pin)
+    if value == b"legacy\n":
+        return "legacy"
+    if value == b"protected-v1\n":
+        return "protected-v1"
+    raise PermissionError("invalid_permission_namespace_selection")
+
+
+def observe_protected_namespace(profile: str, *, service_gid: int,
+                                directory: Path = LOCK_ROOT,
+                                owner: int = 0) -> dict:
+    """Metadata-only observation; never contend for the operational lock."""
+    from datetime import datetime, timezone
+    name = PROFILES[profile]
+    directory = Path(directory)
+    result = {"policy_version": 1, "scope": profile + ":protected-backup-lock",
+              "observed_at": datetime.now(timezone.utc).isoformat(),
+              "status": "unknown", "complete": False, "checked": 0,
+              "namespace": "protected-v1", "findings": []}
+    try:
+        _check_location(directory, owner)
+        with _folder(directory, owner) as parent:
+            pin = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC,
+                          dir_fd=parent)
+            try:
+                meta = os.fstat(pin)
+                _validate_inode(meta, owner, service_gid)
+                named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                _validate_inode(named, owner, service_gid)
+                if (meta.st_dev, meta.st_ino, meta.st_ctime_ns) != (
+                        named.st_dev, named.st_ino, named.st_ctime_ns):
+                    raise PermissionError("permission_lock_inode_changed")
+                result.update(status="consistent", complete=True, checked=1)
+            finally:
+                os.close(pin)
+    except (PermissionError, FileNotFoundError):
+        result.update(status="divergent", reason="protected_namespace_missing_or_unsafe")
+        result["findings"].append({"code": "protected_backup_lock_unavailable",
+                                   "resource": name})
+    except OSError:
+        result["reason"] = "protected_namespace_observation_unavailable"
+    return result
 
 
 def migration_preview(report: dict) -> dict:
