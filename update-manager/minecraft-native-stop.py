@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from collections import deque
+from contextlib import ExitStack, contextmanager
 import ctypes
 import hashlib
 import os
@@ -108,6 +109,50 @@ def process_environment(pid):
     return dict(entry.split(b"=", 1) for entry in entries if b"=" in entry)
 
 
+def configured_java_identity(proc, executable):
+    """Resolve absolute and relative links within the supervisor's root."""
+    require(Path(executable).is_absolute(), "configured Java executable must be absolute")
+    pending = deque(executable.split("/"))
+    links = 0
+    with ExitStack() as files:
+        root_fd = os.open(proc / "root", os.O_PATH | os.O_DIRECTORY)
+        files.callback(os.close, root_fd)
+        directories = [root_fd]
+        while pending:
+            name = pending.popleft()
+            if name in {"", "."}:
+                continue
+            if name == "..":
+                if len(directories) > 1:
+                    directories.pop()
+                continue
+            fd = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=directories[-1])
+            files.callback(os.close, fd)
+            info = os.fstat(fd)
+            if stat.S_ISLNK(info.st_mode):
+                links += 1
+                require(links <= 40, "too many symbolic links in configured Java executable")
+                target = os.readlink("", dir_fd=fd)
+                if target.startswith("/"):
+                    directories = [root_fd]
+                pending.extendleft(reversed(target.split("/")))
+            elif pending:
+                require(stat.S_ISDIR(info.st_mode), "invalid configured Java executable path")
+                directories.append(fd)
+            else:
+                require(stat.S_ISREG(info.st_mode) and info.st_mode & 0o111,
+                        "configured Java executable is not an executable regular file")
+                return info.st_dev, info.st_ino
+    raise ValueError("configured Java executable does not resolve to a file")
+
+
+def verify_java_identity(java, uid, expected):
+    proc = Path(f"/proc/{java}")
+    actual = (proc / "exe").stat()
+    require((actual.st_dev, actual.st_ino) == expected and proc.stat().st_uid == uid,
+            "running Java executable or user differs from the configured instance identity")
+
+
 def cgroup_populated(group_path):
     try:
         events = dict(line.split() for line in (group_path / "cgroup.events").read_text().splitlines())
@@ -152,8 +197,8 @@ def stop_minecraft(unit, timeout):
         proc = Path(f"/proc/{pid}")
         argv = os.fsdecode((proc / "cmdline").read_bytes()).rstrip("\0").split("\0")
         require(len(argv) >= 6 and argv[0] == "/usr/bin/python3"
-                and argv[2:6] == ["--socket", str(console), "--", "/usr/bin/java"]
-                and Path(argv[1]).is_absolute(), "unexpected supervisor console command line")
+                and argv[2:5] == ["--socket", str(console), "--"]
+                and Path(argv[1]).is_absolute() and Path(argv[5]).is_absolute(), "unexpected supervisor console command line")
         installed = proc / "root" / argv[1].lstrip("/")
         require(installed.is_file() and installed.stat().st_size == SUPERVISOR.stat().st_size
                 and hashlib.sha256(installed.read_bytes()).digest()
@@ -172,6 +217,8 @@ def stop_minecraft(unit, timeout):
         java, java_start = children[0]
         require(process_in_group(java, group), "Java cgroup differs from systemd")
         uid = proc.stat().st_uid
+        executable = configured_java_identity(proc, argv[5])
+        verify_java_identity(java, uid, executable)
         console_stat = console.lstat()
         require(stat.S_ISSOCK(console_stat.st_mode) and console_stat.st_uid == uid,
                 "invalid native console socket")
@@ -187,6 +234,9 @@ def stop_minecraft(unit, timeout):
                     and process_matches(pid, supervisor_start) and process_matches(java, java_start)
                     and process_in_group(pid, group) and process_in_group(java, group),
                     "instance identity changed before writing to the native console")
+            require(configured_java_identity(proc, argv[5]) == executable,
+                    "configured Java executable changed before writing to the native console")
+            verify_java_identity(java, uid, executable)
             peer.settimeout(min(5, remaining(deadline)))
             peer.sendall(b"stop\n")
             reply = bytearray()

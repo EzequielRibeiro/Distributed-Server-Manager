@@ -38,7 +38,8 @@ class MinecraftNativeStopSystemdTest(unittest.TestCase):
 
     def test_installed_rc21_supervisor_drains_through_console(self):
         self.assertEqual(hashlib.sha256(SUPERVISOR.read_bytes()).hexdigest(), RC21_SUPERVISOR)
-        for case in ("clean", "exit143", "wrong-instance", "missing-socket", "wrong-peer", "ignores-stop"):
+        for case in ("clean", "absolute-jvm", "wrong-executable", "exit143",
+                     "wrong-instance", "missing-socket", "wrong-peer", "ignores-stop"):
             with self.subTest(case=case), tempfile.TemporaryDirectory(prefix="dsm-native-stop-") as tmp:
                 self.exercise(tmp, case)
 
@@ -47,6 +48,13 @@ class MinecraftNativeStopSystemdTest(unittest.TestCase):
         root.chmod(0o755)
         supervisor = root / "console_supervisor.py"
         shutil.copyfile(SUPERVISOR, supervisor)
+        launcher = Path("/usr/bin/java")
+        if case == "absolute-jvm":
+            launcher = launcher.resolve(strict=True)
+            self.assertTrue(launcher.is_relative_to("/usr/lib/jvm"), launcher)
+        if case == "wrong-executable":
+            launcher = root / "java"
+            launcher.symlink_to("/usr/bin/java")
         source = root / "TestServer.java"
         source.write_text("""
 import java.io.BufferedReader;
@@ -85,7 +93,7 @@ RuntimeDirectoryMode=0700
 Environment=CAPIVARA_INSTANCE_ID={identity}
 Environment=CAPIVARA_GAME_ID=minecraft
 Environment=CAPIVARA_ENVIRONMENT_ID=minecraft.java.paper
-ExecStart=/usr/bin/python3 {supervisor} --socket {console} -- /usr/bin/java {source} {case}
+ExecStart=/usr/bin/python3 {supervisor} --socket {console} -- {launcher} {source} {case}
 Restart=no
 KillSignal=SIGTERM
 KillMode=control-group
@@ -111,6 +119,15 @@ TimeoutStopSec=4
             original_pids = (cgroup / "cgroup.procs").read_text().split()
             self.assertGreaterEqual(len(original_pids), 2)
 
+            if case == "wrong-executable":
+                # Keep the Java child running while its configured launcher
+                # points to another inode with the same basename and bytes.
+                replacement = root / "replacement"
+                replacement.mkdir()
+                shutil.copy2(Path("/usr/bin/java").resolve(), replacement / "java")
+                launcher.unlink()
+                launcher.symlink_to(replacement / "java")
+
             if case in {"missing-socket", "wrong-peer"}:
                 console.unlink()
             if case == "wrong-peer":
@@ -124,7 +141,7 @@ TimeoutStopSec=4
                  "fixture", str(ROOT / "update.sh"), unit],
                 capture_output=True, text=True, timeout=12,
             )
-            if case == "clean":
+            if case in {"clean", "absolute-jvm"}:
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                 self.assertIn("Native Minecraft shutdown confirmed", run.stdout)
                 state = self.systemctl("show", "-p", "ActiveState,MainPID,Result", unit).stdout
@@ -136,6 +153,7 @@ TimeoutStopSec=4
             else:
                 self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
                 expected = {
+                    "wrong-executable": "running Java executable",
                     "exit143": "unclean Minecraft shutdown",
                     "wrong-instance": "different instance",
                     "missing-socket": "No such file",
