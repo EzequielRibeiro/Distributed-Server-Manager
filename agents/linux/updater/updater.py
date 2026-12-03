@@ -839,6 +839,8 @@ def main() -> int:
                 print("Agent update deferred: DSM maintenance or recovery hold active",
                       file=sys.stderr)
                 return 2
+            if namespace == "legacy":
+                return _execute_request()
             return _execute_request(backup_lock_namespace=namespace)
     except (ImportError, OSError, RuntimeError, ValueError, TypeError):
         # A busy, missing or untrusted mutex is not an update failure.
