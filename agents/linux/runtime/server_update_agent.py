@@ -14,7 +14,7 @@ from typing import Any, Callable
 import instance_runtime
 from backup_client import _create as create_backup, preflight_create_lock
 from server_update_provider import _manifest_candidates, detect_update
-from server_update_transaction import activate, cleanup_staging, commit, prepare_staging, restore_files, rollback, snapshot_files
+from server_update_transaction import ProviderSnapshot, activate, cleanup_staging, commit, prepare_staging, restore_files, rollback, snapshot_files
 from prepared_game_data_guard import reject_prepared_dayz_transaction
 
 
@@ -101,7 +101,7 @@ def _ensure_staging_space(target: Path) -> None:
         raise ServerUpdateError("insufficient free space for transactional game-data staging")
 
 
-def _provider_metadata_snapshot(selection: dict[str, Any], target: Path) -> dict[str, tuple[bool, bytes | None, int | None]]:
+def _provider_metadata_snapshot(selection: dict[str, Any], target: Path) -> dict[str, ProviderSnapshot]:
     if str(selection.get("provider") or "").strip().lower() != "steam":
         return {}
     install = selection.get("install") if isinstance(selection.get("install"), dict) else {}
@@ -211,7 +211,7 @@ def _perform_update_locked(
     staging: Path | None = None
     previous: Path | None = None
     activated = False
-    provider_snapshot: dict[str, tuple[bool, bytes | None, int | None]] = {}
+    provider_snapshot: dict[str, ProviderSnapshot] = {}
 
     if game == "dayz":
         reject_prepared_dayz_transaction(target)

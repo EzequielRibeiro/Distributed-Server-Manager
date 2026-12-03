@@ -18,7 +18,7 @@ import instance_runtime
 from backup_client import _create as create_backup
 from server_update_agent import ServerUpdateError, _affected, _ensure_staging_space, _provider_metadata_snapshot, _local_agent_config
 from server_update_provider import detect_update
-from server_update_transaction import activate, cleanup_staging, commit, prepare_staging, restore_files, rollback
+from server_update_transaction import ProviderSnapshot, validate_provider_snapshot, activate, cleanup_staging, commit, prepare_staging, restore_files, rollback
 from game_data_update_lock import game_data_update_lock
 from prepared_game_data_guard import reject_prepared_dayz_transaction
 
@@ -67,23 +67,45 @@ def _write(path: Path, payload: dict[str, Any]) -> None:
         except FileNotFoundError:pass
 
 
-def _encode_snapshot(snapshot: dict[str, tuple[bool, bytes | None, int | None]]) -> dict[str, dict[str, Any]]:
-    result: dict[str, dict[str, Any]] = {}
-    for name, (existed, data, mode) in snapshot.items():
-        result[str(name)] = {"existed":bool(existed),"data":base64.b64encode(data or b"").decode("ascii") if existed else None,"mode":int(mode) if mode is not None else None}
+def _encode_snapshot(snapshot: dict[str, ProviderSnapshot]) -> dict[str, dict[str, Any]]:
+    result = {}
+    for name, item in snapshot.items():
+        validate_provider_snapshot(item)
+        result[str(name)] = {
+            "existed": item.existed,
+            "data": base64.b64encode(item.data).decode("ascii") if item.existed else None,
+            "mode": item.mode, "uid": item.uid, "gid": item.gid,
+            "xattrs": {k: base64.b64encode(v).decode("ascii")
+                       for k, v in item.xattrs.items()} if item.existed else None,
+        }
     return result
 
 
-def _decode_snapshot(raw: Any) -> dict[str, tuple[bool, bytes | None, int | None]]:
-    if not isinstance(raw, dict):raise MaintenanceGameUpdateError("invalid provider metadata checkpoint")
-    result: dict[str, tuple[bool, bytes | None, int | None]] = {}
+def _decode_snapshot(raw: Any) -> dict[str, ProviderSnapshot]:
+    if not isinstance(raw, dict):
+        raise MaintenanceGameUpdateError("invalid provider metadata checkpoint")
+    result = {}
     for name, item in raw.items():
-        if not isinstance(item, dict):raise MaintenanceGameUpdateError("invalid provider metadata checkpoint entry")
-        existed=bool(item.get("existed"));data=None
-        if existed:
-            try:data=base64.b64decode(str(item.get("data") or ""),validate=True)
-            except Exception as exc:raise MaintenanceGameUpdateError("invalid provider metadata checkpoint payload") from exc
-        mode=item.get("mode");result[str(name)]=(existed,data,int(mode) if mode is not None else None)
+        if not isinstance(item, dict) or type(item.get("existed")) is not bool:
+            raise MaintenanceGameUpdateError("invalid provider metadata checkpoint entry")
+        existed = item["existed"]
+        try:
+            if existed:
+                # v1 checkpoints lack ownership/ACL receipts. Do not guess.
+                if not isinstance(item.get("data"), str) or not isinstance(item.get("xattrs"), dict):
+                    raise ValueError("missing permission receipt")
+                snapshot = ProviderSnapshot(True,
+                    base64.b64decode(item["data"], validate=True),
+                    item.get("mode"), item.get("uid"), item.get("gid"),
+                    {k: base64.b64decode(v, validate=True) for k, v in item["xattrs"].items()})
+            else:
+                if any(item.get(k) is not None for k in ("data", "mode", "uid", "gid", "xattrs")):
+                    raise ValueError("invalid absent receipt")
+                snapshot = ProviderSnapshot(False, None, None, None, None, None)
+            validate_provider_snapshot(snapshot)
+        except (ValueError, TypeError, PermissionError) as exc:
+            raise MaintenanceGameUpdateError("invalid or incomplete provider permission checkpoint; recovery required") from exc
+        result[str(name)] = snapshot
     return result
 
 
@@ -151,7 +173,7 @@ def _prepare_locked(selection:dict[str,Any],target:Path,installer:Callable[[Path
                 detail=create_backup(config,{"instance_id":current,"policy":{"mode":"full","compression":"gzip","retention_count":7,"consistency":"live"}});backups.append({"instance_id":current,"backup_id":detail.get("backup_id"),"sha256":detail.get("sha256"),"size_bytes":detail.get("size_bytes")})
         previous=activate(target,staging);staging=None;activated=True;after=detect_update(selection,target,steamcmd,force_refresh=True)
         if after.get("detector_supported") and after.get("state")!="up_to_date":raise MaintenanceGameUpdateError("activated server version validation failed")
-        transaction_id="game-update-"+uuid.uuid4().hex;checkpoint={"schema_version":1,"kind":"CapivaraMaintenanceGameUpdateTransaction","transaction_id":transaction_id,"state":"prepared","instance_id":instance_id,"agent_id":str(record.get("agent_id") or ""),"game_id":game,"target":str(target),"previous":str(previous) if previous is not None else None,"provider_snapshot":_encode_snapshot(provider_snapshot),"affected_instances":affected};_write(_path(transaction_id),checkpoint)
+        transaction_id="game-update-"+uuid.uuid4().hex;checkpoint={"schema_version":2,"kind":"CapivaraMaintenanceGameUpdateTransaction","transaction_id":transaction_id,"state":"prepared","instance_id":instance_id,"agent_id":str(record.get("agent_id") or ""),"game_id":game,"target":str(target),"previous":str(previous) if previous is not None else None,"provider_snapshot":_encode_snapshot(provider_snapshot),"affected_instances":affected};_write(_path(transaction_id),checkpoint)
         return {"changed":True,"transaction_id":transaction_id,"affected_instances":affected,"backups":backups,"update_status_before":before,"update_status_after":after,"rollback_supported":True}
     except Exception as original:
         # Fail closed: never report an original update error if rollback did
@@ -189,8 +211,9 @@ def _rollback_transaction_locked(selection:dict[str,Any],transaction_id:str)->di
     checkpoint,path=_load(selection,transaction_id)
     if str(checkpoint.get("state") or "")!="prepared":raise MaintenanceGameUpdateError("maintenance transaction is not prepared")
     instance_id,record,_=_context(selection);config=_local_agent_config(record);affected=[str(value) for value in checkpoint.get("affected_instances") or []];_all_stopped(config,affected);target=Path(str(checkpoint.get("target") or "")).resolve();previous=Path(str(checkpoint["previous"])).resolve() if checkpoint.get("previous") else None
+    provider_snapshot = _decode_snapshot(checkpoint.get("provider_snapshot"))
     if not rollback(target,previous):raise MaintenanceGameUpdateError("maintenance rollback tree is unavailable")
-    restore_files(_decode_snapshot(checkpoint.get("provider_snapshot")));checkpoint["state"]="rolled_back";_write(path,checkpoint);path.unlink(missing_ok=True);return {"transaction_id":transaction_id,"state":"rolled_back","changed":True,"instance_id":instance_id}
+    restore_files(provider_snapshot);checkpoint["state"]="rolled_back";_write(path,checkpoint);path.unlink(missing_ok=True);return {"transaction_id":transaction_id,"state":"rolled_back","changed":True,"instance_id":instance_id}
 
 
 def prepare(selection:dict[str,Any],target:Path,installer:Callable[[Path],None],steamcmd:str|None=None)->dict[str,Any]:
