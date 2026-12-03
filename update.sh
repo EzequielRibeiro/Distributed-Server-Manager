@@ -1155,7 +1155,9 @@ restart_game_instances()
 # =============================================================
 capture_service_state() {
     local SERVICE_FILE
-    local SERVICE_NAME
+    local SERVICE_NAME LOADED_UNITS
+    local -a CANDIDATES=()
+    local -A SEEN=()
     local ACTIVE_STATE
     local SUB_STATE
     local UNIT_STATE
@@ -1174,7 +1176,22 @@ capture_service_state() {
     for SERVICE_FILE in "${SYSTEMD_DIR}"/dsm-*.service
     do
         [[ -e "${SERVICE_FILE}" ]] || continue
-        SERVICE_NAME=$(basename "${SERVICE_FILE}")
+        CANDIDATES+=("${SERVICE_FILE##*/}")
+    done
+
+    # Running helper instances can exist only in systemd's loaded inventory.
+    LOADED_UNITS="$(update_systemctl list-units --type=service --all --full --plain --no-legend \
+        --state=active,activating,deactivating,reloading,failed 'dsm-*.service')" || return 1
+    while read -r SERVICE_NAME _; do
+        [[ "${SERVICE_NAME}" == dsm-*.service ]] || continue
+        CANDIDATES+=("${SERVICE_NAME}")
+    done <<<"${LOADED_UNITS}"
+
+    for SERVICE_NAME in "${CANDIDATES[@]}"; do
+        # An uninstantiated template has no runtime state to query.
+        [[ "${SERVICE_NAME}" != *@.service ]] || continue
+        [[ -z "${SEEN[${SERVICE_NAME}]:-}" ]] || continue
+        SEEN["${SERVICE_NAME}"]=1
         ACTIVE_STATE=$(update_systemctl show "${SERVICE_NAME}" --property=ActiveState --value) || return 1
         SUB_STATE=$(update_systemctl show "${SERVICE_NAME}" --property=SubState --value) || return 1
         SERVICE_TYPE=$(update_systemctl show "${SERVICE_NAME}" --property=Type --value) || return 1

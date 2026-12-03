@@ -267,13 +267,31 @@ fi
     : >"${SYSTEMD_DIR}/dsm-activating.service"
     : >"${SYSTEMD_DIR}/dsm-failed.service"
     : >"${SYSTEMD_DIR}/dsm-disabled.service"
+    for template in materialize files-access backup-restore firewall native-command; do
+        : >"${SYSTEMD_DIR}/dsm-hybrid-agent-${template}@.service"
+    done
+    : >"${SYSTEMD_DIR}/dsm-compat.@.service"
+    HELPER=dsm-hybrid-agent-files-access@instance-001.service
+    FAIL_INVENTORY=0
+    FAIL_HELPER_QUERY=0
     : >"${SYSTEMCTL_LOG}"
     update_systemctl() {
         local service="${2:-}"
         case "$1" in
+            list-units)
+                [[ "${FAIL_INVENTORY}" == 0 ]] || return 124
+                printf '%s loaded active running fixture\n' dsm-active.service "${HELPER}"
+                ;;
             show)
+                if [[ "${service}" == *@.service ]]; then
+                    printf 'unexpected-template-query\n' >>"${SYSTEMCTL_LOG}"
+                    return 1
+                fi
+                if [[ "${service}" == "${HELPER}" && "${FAIL_HELPER_QUERY}" == 1 ]]; then
+                    return 1
+                fi
                 case "$service:${3:-}" in
-                    dsm-active.service:--property=ActiveState) echo active ;;
+                    dsm-active.service:--property=ActiveState|"${HELPER}:--property=ActiveState") echo active ;;
                     dsm-activating.service:--property=ActiveState) echo activating ;;
                     dsm-failed.service:--property=ActiveState) echo failed ;;
                     dsm-disabled.service:--property=ActiveState) echo active ;;
@@ -281,7 +299,11 @@ fi
                     *:--property=Type) echo simple ;;
                     *:--property=Restart) echo always ;;
                     *:--property=UnitFileState)
-                        if [[ "$service" == dsm-disabled.service ]]; then echo disabled; else echo enabled; fi ;;
+                        case "$service" in
+                            dsm-disabled.service) echo disabled ;;
+                            "${HELPER}") echo static ;;
+                            *) echo enabled ;;
+                        esac ;;
                     *:--property=LoadState,ActiveState,SubState,MainPID)
                         printf 'LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\n' ;;
                 esac
@@ -297,7 +319,9 @@ fi
     }
 
     capture_service_state >/dev/null
-    [[ "${#STOP_SERVICES[@]}" -eq 3 ]] || fail "active/activating services were not captured for stop"
+    [[ "${#DISCOVERED_SERVICES[@]}" -eq 5 ]] || fail "concrete DSM inventory is incomplete or duplicated"
+    [[ "${#STOP_SERVICES[@]}" -eq 4 ]] || fail "active/activating services were not captured for stop"
+    [[ " ${STOP_SERVICES[*]} " == *" ${HELPER} "* ]] || fail "running Hybrid helper omitted from drain"
     [[ "${#RESTORE_SERVICES[@]}" -eq 3 ]] \
         || fail "enabled active/activating/failed restore count is incorrect"
     for expected in dsm-active.service dsm-activating.service dsm-failed.service; do
@@ -311,8 +335,18 @@ fi
     grep -q '^stop dsm-activating.service$' "${SYSTEMCTL_LOG}" || fail "activating service was not stopped"
     grep -q '^start dsm-failed.service$' "${SYSTEMCTL_LOG}" || fail "failed enabled service was not retried"
     grep -q '^stop dsm-disabled.service$' "${SYSTEMCTL_LOG}" || fail "running disabled service was not stopped"
-    if grep -q '^start dsm-disabled.service$' "${SYSTEMCTL_LOG}"; then
-        fail "disabled service was started automatically"
+    grep -Fxq "stop ${HELPER}" "${SYSTEMCTL_LOG}" || fail "running Hybrid helper was not stopped"
+    if grep -Fxq "start ${HELPER}" "${SYSTEMCTL_LOG}" || grep -q '^start dsm-disabled.service$' "${SYSTEMCTL_LOG}"; then
+        fail "a static helper or disabled service was started automatically"
+    fi
+    if grep -q '^unexpected-template-query$' "${SYSTEMCTL_LOG}"; then
+        fail "uninstantiated template was queried for runtime state"
+    fi
+    if FAIL_HELPER_QUERY=1 capture_service_state >/dev/null; then
+        fail "a failed concrete helper query was accepted"
+    fi
+    if FAIL_INVENTORY=1 capture_service_state >/dev/null; then
+        fail "a failed loaded-unit inventory was accepted"
     fi
 )
 
