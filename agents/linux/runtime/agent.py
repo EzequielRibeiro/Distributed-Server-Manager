@@ -38,6 +38,7 @@ from native_restart_client import clear_result as clear_native_restart_result, h
 from game_data_client import clear_game_data_result, read_game_data_result, stage_game_data_command
 from instance_files_client import clear_result as clear_file_result
 from instance_files_client import handle_command as handle_file_command, read_result as read_file_result
+from instance_runtime import _owned
 from instance_runtime import clear_result as clear_instance_result
 from instance_runtime import handle_command as handle_instance_command
 from instance_runtime import inventory as instance_inventory
@@ -50,7 +51,7 @@ from host_geolocation import observe_host_geolocation
 from provisioning_client import clear_provisioning_result, read_provisioning_result, stage_provisioning_command
 from resource_profile_client import apply as apply_resource_profile
 from resource_profile_client import clear_result as clear_resource_result, read_result as read_resource_result
-from permission_policy import immediate_permission_report, periodic_permission_report
+from permission_policy import execute_permission_command, periodic_permission_report
 from runtime_events import acknowledge_runtime_events, read_runtime_events
 from runtime_health import health_inventory
 from runtime_metrics import increment, snapshot as runtime_metrics_snapshot
@@ -324,11 +325,11 @@ def heartbeat(config):
         payload["permission_integrity"] = _permission_audit_result[2]
     result=_post(base+"/api/agent/heartbeat",payload,headers={"X-Capivara-Agent-Credential":str(config["credential_id"]),"X-Capivara-Agent-Secret":str(config["credential_secret"]),"X-Capivara-Agent-Fingerprint":str(config["fingerprint"])})
     audit = result.get("permission_audit")
-    if (isinstance(audit, dict) and audit.get("action") == "audit"
+    if (isinstance(audit, dict) and audit.get("action") in {"audit", "preview", "apply"}
             and audit.get("agent_id") == config["agent_id"]
             and isinstance(audit.get("id"), str) and len(audit["id"]) == 36):
         if not _permission_audit_result or _permission_audit_result[:2] != (config["agent_id"], audit["id"]):
-            _permission_audit_result = (config["agent_id"], audit["id"], immediate_permission_report())
+            _permission_audit_result = (config["agent_id"], audit["id"], execute_permission_command(audit, lambda instance: _owned(config, instance)))
     else:
         _permission_audit_result = None
     if "no_drain_compatibility_probe" in payload:

@@ -95,10 +95,12 @@ def normalize_permission_report(raw, *, now=None):
             return None
         name, state = resource.get("resource"), resource.get("status")
         if not isinstance(name, str) or name not in RESOURCE_CATEGORIES or state not in (
-                "unknown", "metadata_observed", "divergent"):
+                "unknown", "metadata_observed", "access_verified", "divergent"):
             return None
         coverage = resource.get("coverage")
-        if coverage not in ("root_metadata", "unverified") or (coverage == "unverified" and state != "unknown"):
+        if coverage not in ("root_metadata", "service_root_access", "unverified") or (coverage == "unverified" and state != "unknown"):
+            return None
+        if state == "access_verified" and coverage != "service_root_access":
             return None
         resources[name] = {"resource": name, "status": state, "coverage": coverage,
                            "observed": _metadata(resource.get("observed")),
@@ -106,6 +108,7 @@ def normalize_permission_report(raw, *, now=None):
     interval = raw.get("audit_interval_minutes")
     return {"policy_version": 1, "scope": scope, "status": status,
             "complete": complete, "observed_at": observed.isoformat(),
+            "command_version": 1 if type(raw.get("command_version")) is int and raw["command_version"] == 1 else 0,
             "audit_interval_minutes": interval if type(interval) is int and 5 <= interval <= 1440 else 60,
             "findings": list(findings.values()), "validated_repairs": validated, "resources": list(resources.values())}
 
@@ -124,7 +127,8 @@ def _command_live(command, now):
         return False
 
 
-def request_permission_audit(backend, user, agent_id, request_id):
+def request_permission_audit(backend, user, agent_id, request_id, *,
+                             action="audit", resources=None, preview_id=None):
     if not user or str(user.get("role", "")).lower() != "admin":
         raise PermissionError("administrator access required")
     actor = str(user.get("id") or user.get("username") or "").strip()
@@ -132,6 +136,14 @@ def request_permission_audit(backend, user, agent_id, request_id):
         raise ValueError("actor and Agent identity required")
     if not isinstance(request_id, str) or str(uuid.UUID(request_id)) != request_id:
         raise ValueError("canonical audit request ID required")
+    if action not in {"audit", "preview", "apply"}:
+        raise ValueError("invalid permission action")
+    if action != "audit" and (
+            not isinstance(resources, list) or not 1 <= len(resources) <= 16
+            or any(not isinstance(resource, str) or not RESOURCE.fullmatch(resource)
+                   or not resource.startswith("backup-create-locks/") for resource in resources)
+            or len(set(resources)) != len(resources)):
+        raise ValueError("select one to sixteen distinct backup locks")
     now = datetime.now(timezone.utc)
     ph = dialect_for_backend(backend).placeholder
     with backend.transaction() as connection:
@@ -144,17 +156,44 @@ def request_permission_audit(backend, user, agent_id, request_id):
             metadata = _object(row["metadata_json"])
             history = metadata.get("permission_audits", [])
             for command in history:
-                if command["id"] == request_id or _command_live(command, now):
-                    return command
+                if command["id"] == request_id:
+                    if (command.get("action", "audit") != action or command["actor"] != actor[:191]
+                            or resources != command.get("resources") or preview_id != command.get("preview_id")):
+                        raise ValueError("request ID already used for another permission command")
+                    return {key: value for key, value in command.items() if key not in {"tokens", "results"}}
+                if _command_live(command, now):
+                    if action == "audit" and command.get("action", "audit") == "audit":
+                        return command
+                    raise ValueError("Agent already has a pending permission command")
             if metadata.get("permission_reporting_supported") is not True:
                 raise ValueError("Agent has no compatible permission policy report")
+            current = _object(metadata.get("permission_integrity"))
+            if action != "audit" and (current.get("command_version") != 1
+                    or not current.get("scope", "").endswith(":legacy-backup-create-locks")
+                    or not current.get("complete")):
+                raise ValueError("complete legacy permission evidence from a compatible Agent is required")
             command = {"id": request_id, "actor": actor[:191], "status": "queued",
                        "requested_at": now.isoformat(),
                        "expires_at": (now + timedelta(minutes=15)).isoformat()}
+            if action != "audit":
+                command.update(action=action, resources=resources)
+            if action == "apply":
+                preview = next((item for item in history if item["id"] == preview_id
+                                and item.get("action") == "preview" and item["status"] == "completed"
+                                and item["actor"] == actor[:191]
+                                and _timestamp(item["expires_at"]) > now), None)
+                eligible = {item["resource"]: item["token"] for item in (preview or {}).get("results", [])
+                            if item["status"] == "eligible"}
+                if not set(resources) <= eligible.keys():
+                    raise ValueError("a current eligible preview from this administrator is required")
+                if any(item.get("preview_id") == preview_id
+                       and set(item.get("resources", [])) & set(resources) for item in history):
+                    raise ValueError("selected preview already used")
+                command.update(preview_id=preview_id, tokens={name: eligible[name] for name in resources})
             metadata["permission_audits"] = [command, *history[:19]]
             session.execute(f"UPDATE agents SET metadata_json={ph} WHERE id={ph}",
                             (json.dumps(metadata, separators=(",", ":")), agent_id))
-            return command
+            return {key: value for key, value in command.items() if key != "tokens"}
         finally:
             session.close()
 
@@ -171,7 +210,14 @@ def pending_permission_audit(backend, agent_id):
         now = datetime.now(timezone.utc)
         for command in _object(row["metadata_json"]).get("permission_audits", []):
             if _command_live(command, now):
-                return {"action": "audit", "id": command["id"], "agent_id": agent_id}
+                action = command.get("action", "audit")
+                delivery = {"action": action, "id": command["id"], "agent_id": agent_id}
+                if action != "audit":
+                    tokens = command.get("tokens", {})
+                    delivery["targets"] = [
+                        ({"resource": name, "token": tokens[name]} if action == "apply" else {"resource": name})
+                        for name in command["resources"]]
+                return delivery
     return None
 
 
@@ -216,9 +262,38 @@ def record_permission_report(backend, agent_id, raw, *, command_id=None):
                             if entry["id"] == command_id and _command_live(entry, now)
                             and _timestamp(report["observed_at"]) >=
                             _timestamp(entry["requested_at"]) - timedelta(minutes=2)), None)
+            if command_id is not None and matched is None:
+                return False
             if isinstance(seen, str) and (seen >= report["observed_at"] or (
                     matched is None and observed_too_soon(seen, report["observed_at"]))):
                 return False
+            if matched is not None and matched.get("action", "audit") != "audit":
+                action = matched["action"]
+                results = raw.get("command_results")
+                if not isinstance(results, list) or len(results) != len(matched["resources"]):
+                    return False
+                accepted = []
+                for name, item in zip(matched["resources"], results):
+                    if not isinstance(item, dict) or item.get("resource") != name:
+                        return False
+                    status = item.get("status")
+                    if status == "eligible" and action == "preview":
+                        token = item.get("token")
+                        if not isinstance(token, str) or not re.fullmatch(r"[0-9]{1,20}(?::[0-9]{1,20}){2}", token):
+                            return False
+                        accepted.append({"resource": name, "status": status, "token": token,
+                                         "previous": _metadata(item.get("previous")), "expected_mode": "0600"})
+                    elif status == "blocked":
+                        accepted.append({"resource": name, "status": status})
+                    elif action == "apply" and status == "validated":
+                        post_status = status if name in report["validated_repairs"] else "blocked"
+                        accepted.append({"resource": name, "status": post_status})
+                    else:
+                        return False
+                matched["results"] = accepted
+                if action == "apply":
+                    validated = {item["resource"] for item in accepted if item["status"] == "validated"}
+                    report["validated_repairs"] = sorted(validated & set(report["validated_repairs"]))
             if matched is not None:
                 matched.update(status="completed", completed_at=now.isoformat(),
                                result=report["status"], observed_at=report["observed_at"])
@@ -293,7 +368,13 @@ def permission_overview(backend, user, *, now=None):
                           now - since <= timedelta(minutes=5) else "stale")
             except (AttributeError, KeyError, TypeError, ValueError):
                 status = "unknown"
-        history = [dict(item) for item in metadata.get("permission_audits", [])]
+        history = []
+        for entry in metadata.get("permission_audits", []):
+            item = {key: value for key, value in entry.items() if key != "tokens"}
+            if "results" in item:
+                item["results"] = [{key: value for key, value in result.items() if key != "token"}
+                                   for result in item["results"]]
+            history.append(item)
         for item in history:
             if item["status"] == "queued" and not _command_live(item, now):
                 item["status"] = "expired"

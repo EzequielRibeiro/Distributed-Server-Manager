@@ -65,6 +65,10 @@ with patch.object(policy, 'installed_permission_identity', return_value=(int(sys
     def transition(target):
         return cutover.cutover(PROFILE, STATE, identity, target, systemd_check=units)
 
+    def installation():
+        with patch.object(cutover, "service_identity", return_value=identity):
+            return cutover.check_installation(PROFILE, STATE)
+
     # On a disposable VM the test uses an actual unit. The container variant
     # still exercises real Linux inodes, /proc, flock, and UID/GID changes.
     use_systemd = os.environ.get("DSM_TEST_PERMISSION_SYSTEMD") == "1"
@@ -120,10 +124,10 @@ with patch.object(policy, 'installed_permission_identity', return_value=(int(sys
             os.close(retained_fd)
 
         original = cutover.write_record
-        def interrupt(parent, name, data, mode):
+        def interrupt(parent, name, data, mode, **ownership):
             if name == PROFILE + ".selection" and data == b"protected-v1\n":
                 os._exit(73)
-            original(parent, name, data, mode)
+            original(parent, name, data, mode, **ownership)
 
         child = os.fork()
         if child == 0:
@@ -141,7 +145,7 @@ with patch.object(policy, 'installed_permission_identity', return_value=(int(sys
         journal = transition("protected-v1")
         assert journal["phase"] == "complete"
         assert journal["legacy_inodes"][old.name] == [snapshot.st_dev, snapshot.st_ino]
-        assert cutover.check_installation(PROFILE, STATE) == "protected-v1"
+        assert installation() == "protected-v1"
         try:
             os.open(old, os.O_RDONLY)
         except NotADirectoryError:
@@ -162,10 +166,47 @@ with patch.object(policy, 'installed_permission_identity', return_value=(int(sys
         receipt.write_bytes(original_receipt)
         receipt.chmod(0o644)
 
-        def interrupt_rollback(parent, name, data, mode):
+        def refused():
+            assert agent().returncode != 0
+            try:
+                installation()
+            except (OSError, ValueError):
+                return
+            raise AssertionError("unsafe evidence permitted installation/update")
+
+        journal_path = locks.SELECTION_ROOT / (PROFILE + ".cutover.json")
+        saved_journal = journal_path.with_suffix(".saved")
+        journal_path.rename(saved_journal)
+        refused()
+        saved_journal.rename(journal_path)
+
+        # The Agent can rename the root-owned marker via its writable parent.
+        # Same mode and ownership on a replacement must not satisfy the journal.
+        saved_barrier = STATE / "displaced-marker"
+        subprocess.run([sys.executable, "-c", "import os,sys; os.rename(*sys.argv[1:])",
+                        str(legacy), str(saved_barrier)], user=identity[0], group=identity[1],
+                       extra_groups=[], check=True, timeout=10)
+        refused()
+        legacy.touch(mode=0o400)
+        refused()
+        legacy.unlink()
+        saved_barrier.rename(legacy)
+        assert agent().returncode == 0
+
+        protected_path = locks.LOCK_ROOT / locks.PROFILES[PROFILE]
+        saved_lock = protected_path.with_suffix(".saved")
+        protected_path.rename(saved_lock)
+        protected_path.touch(mode=0o640)
+        os.chown(protected_path, 0, identity[1])
+        refused()
+        protected_path.unlink()
+        saved_lock.rename(protected_path)
+        assert agent().returncode == 0
+
+        def interrupt_rollback(parent, name, data, mode, **ownership):
             if name == PROFILE + ".selection" and data == b"legacy\n":
                 os._exit(74)
-            original(parent, name, data, mode)
+            original(parent, name, data, mode, **ownership)
 
         child = os.fork()
         if child == 0:
@@ -181,7 +222,7 @@ with patch.object(policy, 'installed_permission_identity', return_value=(int(sys
             snapshot.st_ino, 0, 0, 0o600,
         )
         assert stat.S_IMODE(private.stat().st_mode) == 0o710
-        assert cutover.check_installation(PROFILE, STATE) == "legacy"
+        assert installation() == "legacy"
         assert agent().returncode != 0
         print(json.dumps({"migration": journal, "rollback": restored, "systemd": use_systemd}))
     finally:

@@ -232,7 +232,7 @@ def record_agent_heartbeat(authenticated_agent_id,payload,*,backend,root=None):
  _store_agent_metadata(agent_id,body,backend=backend,
                        permissions_reported=None if body.get("result_flush") else permission_report is not None)
  if permission_report is not None:
-  record_permission_report(backend,agent_id,permission_report,command_id=body.get("permission_audit_id"))
+  record_permission_report(backend,agent_id,body["permission_integrity"],command_id=body.get("permission_audit_id"))
  network=body.get("network") if isinstance(body.get("network"),dict) else {}
  observation=network.get("public_ipv4_observation") if isinstance(network.get("public_ipv4_observation"),dict) else {}
  if str(observation.get("status") or "")=="observed" and observation.get("public_ipv4"):

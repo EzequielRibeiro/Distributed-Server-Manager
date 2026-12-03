@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import fcntl
+import json
 import os
 from pathlib import Path
 import stat
@@ -201,7 +202,13 @@ def selected_backup_namespace(profile: str, *,
             pin = os.open(filename, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC,
                           dir_fd=parent)
         except FileNotFoundError:
-            return _legacy_without_selection(profile) if directory == SELECTION_ROOT else "legacy"
+            if directory == SELECTION_ROOT:
+                try:
+                    os.stat(profile + ".cutover.json", dir_fd=parent, follow_symlinks=False)
+                except FileNotFoundError:
+                    return _legacy_without_selection(profile)
+                raise PermissionError("permission namespace selection missing for journal")
+            return "legacy"
         try:
             meta = os.fstat(pin)
             if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != owner
@@ -229,22 +236,98 @@ def selected_backup_namespace(profile: str, *,
     raise PermissionError("invalid_permission_namespace_selection")
 
 
-def require_retained_legacy_barrier(profile, state):
-    """A managed protected selection cannot outlive its ENOTDIR barrier."""
-    with _folder(SELECTION_ROOT, 0) as admin:
+def read_cutover_journal(parent, profile, *, allow_private=False):
+    name = profile + ".cutover.json"
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        modes = (0o640, 0o600) if allow_private else (0o640,)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) not in modes or info.st_size > 262144):
+            raise PermissionError("unsafe backup migration journal")
+        raw = stream.read(262145)
+        named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if (info.st_dev, info.st_ino, info.st_ctime_ns) != (
+                named.st_dev, named.st_ino, named.st_ctime_ns):
+            raise PermissionError("backup migration journal changed")
         try:
-            journal = os.stat(profile + ".cutover.json", dir_fd=admin, follow_symlinks=False)
+            journal = json.loads(raw)
+        except ValueError as exc:
+            raise PermissionError("invalid backup migration journal") from exc
+        if not isinstance(journal, dict) or journal.get("profile") != profile:
+            raise PermissionError("invalid backup migration profile")
+        identity = journal.get("identity")
+        if (not isinstance(identity, list) or len(identity) != 2
+                or any(type(value) is not int or value <= 0 for value in identity)
+                or (stat.S_IMODE(info.st_mode) == 0o640 and info.st_gid != identity[1])):
+            raise PermissionError("invalid backup migration identity")
+        return journal
+
+
+def cutover_layout(parent, journal):
+    live = os.stat("backup-create-locks", dir_fd=parent, follow_symlinks=False)
+    retained = os.stat("backup-create-locks.ppm-retained", dir_fd=parent, follow_symlinks=False)
+    protected = stat.S_ISREG(live.st_mode)
+    marker, old = (live, retained) if protected else (retained, live)
+    if (not stat.S_ISDIR(old.st_mode) or [old.st_dev, old.st_ino] != journal.get("directory")
+            or [old.st_uid, old.st_gid] != journal.get("identity") or old.st_mode & 0o022
+            or not stat.S_ISREG(marker.st_mode)
+            or [marker.st_dev, marker.st_ino] != journal.get("barrier")
+            or marker.st_uid != 0 or marker.st_gid != 0 or marker.st_nlink != 1
+            or marker.st_size != 0 or stat.S_IMODE(marker.st_mode) != 0o400):
+        raise PermissionError("legacy directory or namespace barrier identity changed")
+    return protected
+
+
+def require_cutover_evidence(profile, state, selected, *, identity=None, locked_inode=None,
+                             resolve_identity=None):
+    try:
+        with _folder(SELECTION_ROOT, 0) as admin:
+            journal = read_cutover_journal(admin, profile)
+            if journal is None:
+                try:
+                    os.stat(profile + ".selection", dir_fd=admin, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise PermissionError("explicit backup selection is missing its journal")
+    except FileNotFoundError:
+        journal = None
+    if journal is None:
+        if selected != "legacy" or _legacy_without_selection(profile) != "legacy":
+            raise PermissionError("backup migration journal is missing")
+        try:
+            state.lstat()
         except FileNotFoundError:
-            # Externally administered protected selections predate cutover.
             return
-        if (not stat.S_ISREG(journal.st_mode) or journal.st_uid != 0 or journal.st_nlink != 1
-                or stat.S_IMODE(journal.st_mode) != 0o600):
-            raise PermissionError("unsafe permission cutover journal")
+        with _open_directory(state) as parent:
+            try:
+                os.stat("backup-create-locks.ppm-retained", dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                return
+            raise PermissionError("retained legacy evidence without migration journal")
     with _open_directory(state) as parent:
-        marker = os.stat("backup-create-locks", dir_fd=parent, follow_symlinks=False)
-        if (not stat.S_ISREG(marker.st_mode) or marker.st_uid != 0 or marker.st_gid != 0
-                or marker.st_nlink != 1 or marker.st_size != 0 or stat.S_IMODE(marker.st_mode) != 0o400):
-            raise PermissionError("legacy backup namespace barrier missing or unsafe")
+        if resolve_identity is not None:
+            identity = resolve_identity()
+        recorded_identity = journal.get("identity")
+        if (journal.get("phase") != "complete" or journal.get("target") != selected
+                or journal.get("previous") != "legacy"
+                or (identity is not None and list(identity) != recorded_identity)
+                or cutover_layout(parent, journal) != (selected == "protected-v1")):
+            raise PermissionError("backup migration evidence disagrees with selection")
+        expected = journal.get("protected_inode")
+        if selected == "protected-v1" or expected is not None:
+            with _folder(LOCK_ROOT, 0) as folder:
+                info = os.stat(PROFILES[profile], dir_fd=folder, follow_symlinks=False)
+                _validate_inode(info, 0, recorded_identity[1])
+                if ([info.st_dev, info.st_ino] != expected
+                        or (locked_inode is not None and locked_inode != expected)):
+                    raise PermissionError("protected backup lock inode changed")
+    if selected_backup_namespace(profile) != selected:
+        raise PermissionError("backup namespace selection changed")
 
 
 def observe_protected_namespace(profile: str, *, service_gid: int,

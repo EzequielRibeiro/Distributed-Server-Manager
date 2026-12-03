@@ -165,7 +165,7 @@ def test_protected_route_does_not_touch_legacy_inode(tmp_path, monkeypatch):
         calls.append((profile, service_gid))
         yield
     monkeypatch.setattr(migration, "trusted_backup_lock", acquire)
-    monkeypatch.setattr(migration, "require_retained_legacy_barrier", lambda *_: None)
+    monkeypatch.setattr(migration, "require_cutover_evidence", lambda *_, **__: None)
     policy.require_backup_lock_access(root, "dayz-002")
     assert calls == [("standalone-linux", 1235)]
     legacy.assert_not_called()
@@ -194,7 +194,7 @@ def test_privileged_protected_route_identity_binding(tmp_path, monkeypatch):
         assert (profile, service_gid) == ("standalone-linux", 1235)
         yield
     monkeypatch.setattr(migration, "trusted_backup_lock", acquire)
-    monkeypatch.setattr(migration, "require_retained_legacy_barrier", lambda *_: None)
+    monkeypatch.setattr(migration, "require_cutover_evidence", lambda *_, **__: None)
     with policy.backup_create_lock(root, "dayz", existing_identity=(1234, 1235)):
         pass
     with pytest.raises(PermissionError, match="identity_mismatch"):
@@ -230,7 +230,7 @@ def test_hybrid_route_uses_configured_group(tmp_path, monkeypatch):
         assert (profile, service_gid) == ("hybrid-linux", 1235)
         yield
     monkeypatch.setattr(migration, "trusted_backup_lock", acquire)
-    monkeypatch.setattr(migration, "require_retained_legacy_barrier", lambda *_: None)
+    monkeypatch.setattr(migration, "require_cutover_evidence", lambda *_, **__: None)
     policy.require_backup_lock_access(state, "minecraft")
     monkeypatch.delenv("CAPIVARA_AGENT_MODE")
     with pytest.raises(PermissionError, match="profile_state_mismatch"):

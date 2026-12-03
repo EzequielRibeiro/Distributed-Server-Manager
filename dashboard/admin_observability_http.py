@@ -84,7 +84,9 @@ def install_admin_observability(legacy, authenticate) -> None:
         self.send_json(status, body)
 
     def permission_post(self):
-        if urlparse(self.path).path != PERMISSIONS_PATH + "/audit":
+        paths = {PERMISSIONS_PATH + "/" + action: action for action in ("audit", "preview", "apply")}
+        action = paths.get(urlparse(self.path).path)
+        if action is None:
             return previous_post(self)
         user = authenticate(self.headers)
         if user is None:
@@ -95,9 +97,17 @@ def install_admin_observability(legacy, authenticate) -> None:
             if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
                 raise ValueError("application/json required")
             body = self.read_json_body()
-            if not isinstance(body, dict) or body.keys() != {"agent_id", "request_id"}:
-                raise ValueError("audit requires agent_id and request_id")
-            result = request_permission_audit(_backend(), user, body["agent_id"], body["request_id"])
+            fields = {"agent_id", "request_id"}
+            if action != "audit":
+                fields.add("resources")
+            if action == "apply":
+                fields.add("preview_id")
+            if not isinstance(body, dict) or body.keys() != fields:
+                raise ValueError("invalid permission command fields")
+            result = request_permission_audit(
+                _backend(), user, body["agent_id"], body["request_id"], action=action,
+                resources=body.get("resources"), preview_id=body.get("preview_id"),
+            )
         except PermissionError:
             return self.forbidden()
         except LookupError:

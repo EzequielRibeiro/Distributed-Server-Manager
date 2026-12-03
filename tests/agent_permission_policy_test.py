@@ -249,13 +249,20 @@ def test_reconcile_service_owned_lock_in_place(locks, monkeypatch):
     before = file.stat()
     monkeypatch.setattr(policy, "installed_permission_identity", lambda *args: (os.geteuid(), os.getegid()))
     monkeypatch.setattr(migration, "selected_backup_namespace", lambda _: "legacy")
-    assert policy.reconcile_legacy_lock(state, "standalone-linux", "dayz", apply=False)["eligible"]
+    preview = policy.reconcile_legacy_lock(state, "standalone-linux", "dayz", apply=False)
+    assert preview["eligible"]
     assert file.stat().st_mode & 0o777 == 0o400
-    result = policy.reconcile_legacy_lock(state, "standalone-linux", "dayz", apply=True)
+    with pytest.raises(PermissionError, match="preview is stale"):
+        policy.reconcile_legacy_lock(state, "standalone-linux", "dayz", apply=True, preview_token="0:0:0")
+    assert file.stat().st_mode & 0o777 == 0o400
+    result = policy.reconcile_legacy_lock(state, "standalone-linux", "dayz", apply=True,
+                                          preview_token=preview["token"])
     assert result["changed"] and result["validated"]
     assert file.stat().st_mode & 0o777 == 0o600
     assert file.stat().st_ino == before.st_ino
-    assert not policy.reconcile_legacy_lock(state, "standalone-linux", "dayz", apply=True)["changed"]
+    replay = policy.reconcile_legacy_lock(state, "standalone-linux", "dayz", apply=True,
+                                          preview_token=preview["token"])
+    assert not replay["changed"] and replay["validated"]
     os.link(file, directory / "other.lock")
     with pytest.raises(PermissionError):
         policy.reconcile_legacy_lock(state, "standalone-linux", "dayz", apply=True)
@@ -280,7 +287,7 @@ def test_content_permission_block_retains_installed_state_and_backs_off(monkeypa
 
 
 
-def test_resource_roots_distinguish_metadata_from_unverified_access(tmp_path):
+def test_resource_roots_distinguish_metadata_from_unverified_access(tmp_path, monkeypatch):
     import permission_policy as policy
 
     (tmp_path / "backups").mkdir(mode=0o700)
@@ -288,7 +295,16 @@ def test_resource_roots_distinguish_metadata_from_unverified_access(tmp_path):
     (tmp_path / "instance-workspaces").chmod(0o755)
     (tmp_path / "privileged-backup-restore").symlink_to(tmp_path / "backups", target_is_directory=True)
     rows = {row["resource"]: row for row in policy.observe_resource_roots(tmp_path, os.getuid(), os.getgid())}
-    assert rows["backup-archives"]["status"] == "metadata_observed"
+    if os.geteuid() != 0:
+        assert rows["backup-archives"]["status"] == "access_verified"
+        assert rows["backup-archives"]["coverage"] == "service_root_access"
+        monkeypatch.setattr(policy.os, "access", lambda *args, **kwargs: False)
+        denied = {row["resource"]: row for row in policy.observe_resource_roots(
+            tmp_path, os.getuid(), os.getgid(),
+        )}
+        assert denied["backup-archives"]["status"] == "divergent"
+    else:
+        assert rows["backup-archives"]["status"] == "metadata_observed"
     assert rows["staging-workspaces"]["status"] == "divergent"
     assert rows["restore-operations"]["status"] == "unknown"
     assert rows["private-instances"]["coverage"] == "unverified"

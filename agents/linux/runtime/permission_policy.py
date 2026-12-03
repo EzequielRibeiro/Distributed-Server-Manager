@@ -183,6 +183,13 @@ def observe_resource_roots(state, uid, gid):
                     result["status"] = "divergent"
                 else:
                     result["status"] = "metadata_observed"
+                if (os.geteuid(), os.getegid()) == (uid, gid) and uid != 0:
+                    result["coverage"] = "service_root_access"
+                    if not os.access(".", os.R_OK | os.W_OK | os.X_OK,
+                                     dir_fd=fd, effective_ids=True):
+                        result["status"] = "divergent"
+                    elif result["status"] == "metadata_observed":
+                        result["status"] = "access_verified"
         except (OSError, ValueError):
             pass
         resources.append(result)
@@ -199,11 +206,24 @@ def observe_permission_policy() -> dict:
     profile = "hybrid-linux" if os.environ.get("CAPIVARA_AGENT_MODE") == "hybrid" else "standalone-linux"
     try:
         uid, gid = installed_permission_identity(state, profile)
-        from permission_lock_migration import selected_backup_namespace, observe_protected_namespace
-        if selected_backup_namespace(profile) == "protected-v1":
-            return observe_protected_namespace(profile, service_gid=gid)
-        report = observe_backup_locks(state, agent_uid=uid, agent_gid=gid, profile=profile)
-        report["namespace"] = "legacy"
+        from permission_lock_migration import (
+            observe_protected_namespace, require_cutover_evidence, selected_backup_namespace,
+        )
+        selected = selected_backup_namespace(profile)
+        if selected == "protected-v1":
+            report = observe_protected_namespace(profile, service_gid=gid)
+            try:
+                require_cutover_evidence(profile, state, selected, identity=(uid, gid))
+            except OSError:
+                report.update(status="divergent", complete=False, reason="cutover_evidence_unavailable")
+                report["findings"] = [{"code": "protected_backup_lock_unavailable",
+                                       "resource": profile.split("-", 1)[0] + "-backup.lock"}]
+        else:
+            require_cutover_evidence(profile, state, selected, identity=(uid, gid))
+            report = observe_backup_locks(state, agent_uid=uid, agent_gid=gid, profile=profile)
+            report["namespace"] = "legacy"
+        report["resources"] = observe_resource_roots(state, uid, gid)
+        report["command_version"] = 1
         return report
     except (KeyError, OSError, ValueError, UnicodeError):
         reason = "identity_policy_unavailable"
@@ -231,6 +251,39 @@ def immediate_permission_report() -> dict:
     return report
 
 
+def execute_permission_command(command, ownership_check):
+    action = command["action"]
+    if action == "audit":
+        return immediate_permission_report()
+    if action not in {"preview", "apply"}:
+        raise ValueError("invalid permission command")
+    state = Path(os.environ.get("CAPIVARA_AGENT_STATE_DIR", str(STANDALONE_STATE)))
+    profile = backup_profile(state)
+    results = []
+    for item in command["targets"][:16]:
+        resource = item["resource"]
+        instance = resource.removeprefix("backup-create-locks/").removesuffix(".lock")
+        result = {"resource": resource, "status": "blocked"}
+        if profile and resource == f"backup-create-locks/{instance}.lock":
+            try:
+                ownership_check(instance)
+                repair = reconcile_legacy_lock(
+                    state, profile, instance, apply=action == "apply", preview_token=item.get("token"),
+                )
+                if action == "preview" and repair["eligible"]:
+                    result.update(status="eligible", token=repair["token"],
+                                  previous=repair["previous"])
+                elif action == "apply" and repair["validated"]:
+                    result["status"] = "validated"
+            except (LookupError, OSError, ValueError):
+                pass
+        results.append(result)
+    report = immediate_permission_report()
+    report["command_results"] = results
+    report["validated_repairs"] = [item["resource"] for item in results if item["status"] == "validated"]
+    return report
+
+
 def periodic_permission_report(agent_id: str, *, owned_instances=()) -> dict:
     """Cache a bounded audit independently of the heartbeat frequency."""
     interval = permission_audit_interval()
@@ -252,9 +305,9 @@ def periodic_permission_report(agent_id: str, *, owned_instances=()) -> dict:
     return report
 
 
-def reconcile_legacy_lock(state: Path, profile: str, instance_id: str, *, apply: bool) -> dict:
+def reconcile_legacy_lock(state: Path, profile: str, instance_id: str, *, apply: bool, preview_token=None) -> dict:
     """Reconcile one deterministic service-owned mode drift under its own flock."""
-    from permission_lock_migration import selected_backup_namespace
+    from permission_lock_migration import require_cutover_evidence, selected_backup_namespace
     name = instance_id + ".lock"
     if not LOCK_NAME.fullmatch(name):
         raise ValueError("unsafe backup lock identifier")
@@ -263,6 +316,7 @@ def reconcile_legacy_lock(state: Path, profile: str, instance_id: str, *, apply:
         raise PermissionError("run reconciliation as the installed Agent service identity")
     if selected_backup_namespace(profile) != "legacy":
         raise PermissionError("legacy repair is unavailable on the selected namespace")
+    require_cutover_evidence(profile, state, "legacy", identity=(uid, gid))
     with _open_directory(state / "backup-create-locks") as parent:
         directory = os.fstat(parent)
         if (directory.st_uid, directory.st_gid) != (uid, gid) or directory.st_mode & 0o022:
@@ -284,7 +338,12 @@ def reconcile_legacy_lock(state: Path, profile: str, instance_id: str, *, apply:
                     raise PermissionError("backup lock changed during reconciliation")
                 if mode != 0o600 and "system.posix_acl_access" in os.listxattr(fd):
                     raise PermissionError("backup lock ACL requires administrative review")
+                evidence = ":".join(str(value) for value in token)
+                if (preview_token is not None and preview_token != evidence
+                        and not (mode == 0o600 and preview_token.split(":")[:2] == evidence.split(":")[:2])):
+                    raise PermissionError("backup lock preview is stale")
                 if apply:
+                    require_cutover_evidence(profile, state, "legacy", identity=(uid, gid))
                     if selected_backup_namespace(profile) != "legacy":
                         raise PermissionError("backup namespace changed before reconciliation")
                     if mode != 0o600:
@@ -308,7 +367,7 @@ def reconcile_legacy_lock(state: Path, profile: str, instance_id: str, *, apply:
                     _periodic_reports.clear()
                 return {"resource": "backup-create-locks/" + name, "previous": _metadata(before),
                         "expected_mode": "0600", "changed": apply and mode != 0o600,
-                        "validated": apply, "eligible": True}
+                        "validated": apply, "eligible": mode != 0o600, "token": evidence}
             finally:
                 os.close(fd)
         finally:
@@ -456,9 +515,12 @@ def backup_create_lock(state_root: Path, instance_id: str, *,
     """
     if not LOCK_NAME.fullmatch(instance_id + ".lock"):
         raise ValueError("unsafe backup lock identifier")
-    from permission_lock_migration import require_retained_legacy_barrier, selected_backup_namespace, trusted_backup_lock
+    from permission_lock_migration import require_cutover_evidence, selected_backup_namespace, trusted_backup_lock
     profile = backup_profile(state_root)
-    if profile and selected_backup_namespace(profile) == "protected-v1":
+    selected = selected_backup_namespace(profile) if profile else None
+    if profile:
+        require_cutover_evidence(profile, state_root, selected)
+    if selected == "protected-v1":
         uid, gid = installed_permission_identity(state_root, profile)
         if uid <= 0 or gid <= 0:
             raise PermissionError("invalid_backup_service_identity")
@@ -468,17 +530,18 @@ def backup_create_lock(state_root: Path, instance_id: str, *,
                 raise PermissionError("backup_privileged_identity_mismatch")
         elif os.geteuid() != uid or os.getegid() != gid:
             raise PermissionError("backup_service_identity_mismatch")
-        with trusted_backup_lock(profile, service_gid=gid):
-            if selected_backup_namespace(profile) != "protected-v1":
-                raise PermissionError("backup namespace changed while acquiring protected lock")
-            require_retained_legacy_barrier(profile, state_root)
+        with trusted_backup_lock(profile, service_gid=gid) as locked_inode:
+            require_cutover_evidence(profile, state_root, selected,
+                                     identity=(uid, gid), locked_inode=locked_inode)
             yield
         return
     with _legacy_backup_create_lock(state_root, instance_id,
                                     existing_identity=existing_identity,
                                     nonblocking=nonblocking):
-        if profile and selected_backup_namespace(profile) != "legacy":
-            raise PermissionError("backup namespace changed while acquiring legacy lock")
+        if profile:
+            if selected_backup_namespace(profile) != "legacy":
+                raise PermissionError("backup namespace changed while acquiring legacy lock")
+            require_cutover_evidence(profile, state_root, selected)
         yield
 
 

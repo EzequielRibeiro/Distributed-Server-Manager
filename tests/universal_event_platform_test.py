@@ -229,6 +229,56 @@ class UniversalEventRepositoryTest(unittest.TestCase):
         self.assertEqual([(item["status"], item["actor"]) for item in history],
                          [("completed", "operator-fixture")])
 
+    def test_permission_batch_requires_correlated_preview_and_records_outcomes(self):
+        from datetime import datetime, timedelta, timezone
+        from uuid import uuid4
+        from permission_reporting import (
+            pending_permission_audit, permission_overview, record_permission_report, request_permission_audit,
+        )
+
+        admin = {"role": "admin", "id": "operator-fixture"}
+        names = ["backup-create-locks/dayz.lock", "backup-create-locks/java.lock"]
+        now = datetime.now(timezone.utc)
+        report = {
+            "policy_version": 1, "scope": "standalone-linux:legacy-backup-create-locks",
+            "status": "divergent", "complete": True, "command_version": 1,
+            "findings": [{"code": "backup_lock_identity_mismatch", "resource": name} for name in names],
+            "observed_at": (now - timedelta(seconds=10)).isoformat(),
+        }
+        self.assertTrue(record_permission_report(self.backend, "agent-c1", report))
+        preview, repair = str(uuid4()), str(uuid4())
+        with self.assertRaises(ValueError):
+            request_permission_audit(self.backend, admin, "agent-c1", repair,
+                                     action="apply", resources=names, preview_id=preview)
+        request_permission_audit(self.backend, admin, "agent-c1", preview, action="preview", resources=names)
+        self.assertEqual(pending_permission_audit(self.backend, "agent-c1")["action"], "preview")
+        simulated = dict(report, observed_at=now.isoformat(), command_results=[
+            {"resource": names[0], "status": "eligible", "token": "1:2:3"},
+            {"resource": names[1], "status": "blocked"},
+        ])
+        self.assertTrue(record_permission_report(self.backend, "agent-c1", simulated, command_id=preview))
+        with self.assertRaises(ValueError):
+            request_permission_audit(self.backend, admin, "agent-c1", repair,
+                                     action="apply", resources=names, preview_id=preview)
+        with self.assertRaises(ValueError):
+            request_permission_audit(self.backend, {"role": "admin", "id": "other"}, "agent-c1", repair,
+                                     action="apply", resources=names[:1], preview_id=preview)
+        options = {"action": "apply", "resources": names[:1], "preview_id": preview}
+        queued = request_permission_audit(self.backend, admin, "agent-c1", repair, **options)
+        self.assertEqual(request_permission_audit(self.backend, admin, "agent-c1", repair, **options), queued)
+        self.assertEqual(pending_permission_audit(self.backend, "agent-c1")["targets"],
+                         [{"resource": names[0], "token": "1:2:3"}])
+        applied = dict(report, observed_at=(now + timedelta(seconds=1)).isoformat(),
+                       findings=report["findings"][1:], validated_repairs=names[:1],
+                       command_results=[{"resource": names[0], "status": "validated"}])
+        self.assertTrue(record_permission_report(self.backend, "agent-c1", applied, command_id=repair))
+        history = next(row for row in permission_overview(self.backend, admin)["agents"]
+                       if row["id"] == "agent-c1")["audit_history"]
+        self.assertEqual(history[0]["results"], applied["command_results"])
+        self.assertNotIn("token", history[1]["results"][0])
+        events = UniversalEventRepository(self.backend).list_events()
+        self.assertTrue(any(event["event_type"] == "PERMISSION_POLICY_RECOVERY" for event in events))
+
     def test_publish_is_idempotent_and_filterable(self):
         event = normalize_event({
             "event_id": "controller-event",

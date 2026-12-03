@@ -186,7 +186,7 @@ install_controller_ca(){
 }
 install_runtime_dependencies
 install_controller_ca
-for cmd in python3 install systemctl getent groupadd useradd id setfacl flock; do command -v "$cmd" >/dev/null || fail "comando necessário ausente: $cmd"; done
+for cmd in python3 install systemctl getent groupadd useradd id setfacl flock stat; do command -v "$cmd" >/dev/null || fail "comando necessário ausente: $cmd"; done
 [[ -n "${PACKAGE_DIR}" ]] || PACKAGE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; PACKAGE_DIR="$(cd "${PACKAGE_DIR}" && pwd)"
 
 mapfile -t COMMON_FILES < <(

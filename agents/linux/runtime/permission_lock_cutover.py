@@ -113,11 +113,13 @@ def exchange(parent):
     os.fsync(parent)
 
 
-def write_record(parent, name, data, mode):
+def write_record(parent, name, data, mode, *, gid=None):
     scratch = f".ppm-{uuid4().hex}.tmp"
     fd = os.open(scratch, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=parent)
     try:
         with os.fdopen(fd, "wb") as stream:
+            if gid is not None:
+                os.fchown(stream.fileno(), 0, gid)
             os.fchmod(stream.fileno(), mode)
             stream.write(data)
             stream.flush()
@@ -129,34 +131,6 @@ def write_record(parent, name, data, mode):
             os.unlink(scratch, dir_fd=parent)
         except FileNotFoundError:
             pass
-
-
-def read_journal(parent, name):
-    try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-    except FileNotFoundError:
-        return None
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
-                and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size <= 262144,
-                "unsafe backup migration journal")
-        return json.loads(stream.read(262145))
-
-
-def layout(parent, journal):
-    live = os.stat(LIVE, dir_fd=parent, follow_symlinks=False)
-    retained = os.stat(RETAINED, dir_fd=parent, follow_symlinks=False)
-    if stat.S_ISREG(live.st_mode) and stat.S_ISDIR(retained.st_mode):
-        marker, old, protected = live, retained, True
-    else:
-        marker, old, protected = retained, live, False
-    require(stat.S_ISDIR(old.st_mode) and inode(old) == journal["directory"]
-            and stat.S_ISREG(marker.st_mode) and inode(marker) == journal["barrier"]
-            and marker.st_uid == 0 and marker.st_gid == 0 and marker.st_nlink == 1
-            and marker.st_size == 0 and stat.S_IMODE(marker.st_mode) == 0o400,
-            "legacy directory or namespace barrier identity changed")
-    return protected
 
 
 @contextmanager
@@ -257,7 +231,7 @@ def cutover(profile, state, identity, target, *, systemd_check=inactive_units,
     receipt = profile + ".selection"
     with locks._folder(locks.SELECTION_ROOT, 0) as admin, _open_directory(state) as parent:
         units = systemd_check(profile)
-        journal = read_journal(admin, journal_name)
+        journal = locks.read_cutover_journal(admin, profile, allow_private=True)
         if journal is None:
             require(target == "protected-v1" and locks.selected_backup_namespace(profile) == "legacy",
                     "legacy cutover evidence is missing")
@@ -300,13 +274,18 @@ def cutover(profile, state, identity, target, *, systemd_check=inactive_units,
 
         def persist(phase):
             journal.update(phase=phase, target=target, drained_units=units)
-            write_record(admin, journal_name, (json.dumps(journal, sort_keys=True) + "\n").encode(), 0o600)
+            write_record(admin, journal_name, (json.dumps(journal, sort_keys=True) + "\n").encode(),
+                         0o640, gid=gid)
 
-        protected = layout(parent, journal)
+        protected = locks.cutover_layout(parent, journal)
         if (journal["phase"] == "complete" and journal.get("target") == target
                 and protected == (target == "protected-v1")
                 and locks.selected_backup_namespace(profile) == target):
-            return journal
+            if stat.S_IMODE(os.stat(journal_name, dir_fd=admin).st_mode) == 0o640:
+                locks.require_cutover_evidence(profile, state, target, identity=identity)
+                return journal
+            # Older journals need renewed verification before publishing
+            # evidence readable by the unprivileged runtime.
         if journal["phase"] == "complete" and journal.get("target") == "legacy":
             journal["legacy_inodes"] = None
         switching_back_before_publication = (
@@ -318,7 +297,7 @@ def cutover(profile, state, identity, target, *, systemd_check=inactive_units,
         write_record(admin, receipt, b"blocked-v1\n", 0o644)
         if not protected:
             exchange(parent)
-        require(layout(parent, journal), "legacy namespace barrier was not installed")
+        require(locks.cutover_layout(parent, journal), "legacy namespace barrier was not installed")
         with drain_legacy(parent, journal) as inventory:
             identities = {tuple(journal["directory"]), *(tuple(value) for value in inventory.values())}
             journal["checked_descriptors"] = fd_check(identities)
@@ -336,36 +315,31 @@ def cutover(profile, state, identity, target, *, systemd_check=inactive_units,
                      locks.trusted_backup_lock(profile, service_gid=gid, directory=locks.LOCK_ROOT))
             with guard as protected_inode:
                 require(journal.get("protected_inode") == protected_inode, "protected lock identity is unverified")
-                require(systemd_check(profile) == units and layout(parent, journal),
+                require(systemd_check(profile) == units and locks.cutover_layout(parent, journal),
                         "maintenance evidence changed")
                 journal["checked_descriptors"] += fd_check(identities)
                 persist("validated")
                 if target == "legacy":
                     exchange(parent)
-                    require(not layout(parent, journal), "legacy directory was not restored")
+                    require(not locks.cutover_layout(parent, journal), "legacy directory was not restored")
                 write_record(admin, receipt, (target + "\n").encode(), 0o644)
                 persist("complete")
         return journal
 
 
+def service_identity(profile):
+    if profile == "hybrid-linux":
+        return _hybrid_identity(Path("/opt/dsm"))
+    return pwd.getpwnam("capivara-agent").pw_uid, grp.getgrnam("capivara-agent").gr_gid
+
+
 def check_installation(profile, state):
     selected = locks.selected_backup_namespace(profile)
     try:
-        with locks._folder(locks.SELECTION_ROOT, 0) as admin:
-            journal = read_journal(admin, profile + ".cutover.json")
-    except FileNotFoundError:
-        journal = None
-    if journal is not None:
-        require(journal.get("phase") == "complete" and journal.get("target") == selected,
-                "backup namespace migration must be resumed or rolled back first")
-        with _open_directory(state) as parent:
-            require(layout(parent, journal) == (selected == "protected-v1"),
-                    "backup namespace barrier disagrees with administrative selection")
-        if selected == "protected-v1":
-            with locks._folder(locks.LOCK_ROOT, 0) as folder:
-                info = os.stat(locks.PROFILES[profile], dir_fd=folder, follow_symlinks=False)
-                locks._validate_inode(info, 0, journal["identity"][1])
-                require(inode(info) == journal.get("protected_inode"), "protected backup lock inode changed")
+        locks.require_cutover_evidence(profile, state, selected,
+                                       resolve_identity=lambda: service_identity(profile))
+    except KeyError as exc:
+        raise PermissionError("backup service identity is unavailable") from exc
     return selected
 
 
@@ -382,10 +356,7 @@ def main():
             return 0
         from game_uptime_privileged_flock import exclusive_update_admission
         from game_uptime_maintenance_hold import observe
-        if args.profile == "hybrid-linux":
-            identity = _hybrid_identity(Path("/opt/dsm"))
-        else:
-            identity = (pwd.getpwnam("capivara-agent").pw_uid, grp.getgrnam("capivara-agent").gr_gid)
+        identity = service_identity(args.profile)
         with exclusive_update_admission():
             require(observe().get("active") is False, "existing DSM maintenance or recovery must finish first")
             confirm_service_identity(args.profile, identity)
