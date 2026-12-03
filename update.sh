@@ -1055,27 +1055,29 @@ wait_for_game_instance_active() {
     wait_for_game_instance_state "$1" active
 }
 
-game_instance_game_id()
-{
-    local UNIT="${1:?unit required}"
-    local ENVIRONMENT
-
-    ENVIRONMENT="$(update_systemctl show "${UNIT}" --property=Environment --value)" || return 1
-    printf '%s\n' "${ENVIRONMENT}" |
-        tr ' ' '\n' |
-        awk -F= '$1 == "CAPIVARA_GAME_ID" { print tolower($2); exit }'
-}
-
-
 stop_game_instance()
 {
     local UNIT="${1:?unit required}"
-    local GAME_ID
+    local GAME_ID ENVIRONMENT
 
-    GAME_ID="$(game_instance_game_id "${UNIT}")" || return 1
+    ENVIRONMENT="$(update_systemctl show "${UNIT}" --property=Environment --value)" || return 1
+    GAME_ID="$(tr ' ' '\n' <<<"${ENVIRONMENT}" |
+        awk -F= '$1 == "CAPIVARA_GAME_ID" { print tolower($2); exit }')" || return 1
     if [[ -z "${GAME_ID}" ]]; then
         echo "[ERROR] Cannot determine game shutdown method for ${UNIT}." >&2
         return 1
+    fi
+
+    if [[ "${GAME_ID}" == "minecraft" ]]; then
+        case " ${ENVIRONMENT} " in
+            *" CAPIVARA_ENVIRONMENT_ID=minecraft.java."*)
+                timeout --kill-after=2s "$((GAME_INSTANCE_TIMEOUT + 2))s" \
+                    python3 "${SCRIPT_DIR}/update-manager/minecraft-native-stop.py" "${UNIT}" "${GAME_INSTANCE_TIMEOUT}"
+                return $?
+                ;;
+            *" CAPIVARA_ENVIRONMENT_ID=minecraft.bedrock."*) ;;
+            *) echo "[ERROR] Cannot confirm Minecraft runtime for ${UNIT}." >&2; return 1 ;;
+        esac
     fi
 
     if [[ "${GAME_ID}" == "dayz" ]]

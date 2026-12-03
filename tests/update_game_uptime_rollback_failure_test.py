@@ -156,41 +156,32 @@ wait_for_game_instance_inactive capivara-instance-test.service
                 self.assertEqual(result.returncode, status, result.stderr)
                 self.assertIn(message, result.stderr)
 
-    def test_minecraft_drain_uses_unit_state_when_supervisor_exits_143(self):
+    def test_minecraft_java_dispatches_native_stop_without_signal_fallback(self):
         script = r"""
 source "$1"
 trap - ERR
-GAME_INSTANCE_TIMEOUT=0
 update_systemctl() {
-    case "$1:${3:-}" in
-        show:--property=Environment)
-            echo CAPIVARA_GAME_ID=minecraft ;;
-        stop:)
-            [[ "$SCENARIO" != stop-error ]] || return 143 ;;
-        show:--property=LoadState,ActiveState,SubState,MainPID)
-            case "$SCENARIO" in
-                stopped) printf 'LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\n' ;;
-                failed) printf 'LoadState=loaded\nActiveState=failed\nSubState=failed\nMainPID=0\n' ;;
-                still-running) printf 'LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=321\n' ;;
-                inconclusive) return 1 ;;
-            esac
-            printf 'ExecMainStatus=143\n' ;;
-        *) return 90 ;;
-    esac
+    [[ "$1" == show && "$3" == --property=Environment ]] || {
+        echo unexpected-systemctl-action >&2
+        return 90
+    }
+    printf 'CAPIVARA_GAME_ID=minecraft CAPIVARA_ENVIRONMENT_ID=minecraft.java.paper\n'
 }
-SCENARIO="$2"
+timeout() {
+    [[ "$3" == python3 && "$4" == */minecraft-native-stop.py ]] || return 91
+    [[ "$5" == capivara-instance-minecraft-test.service ]] || return 92
+    echo native-stop
+    return 23
+}
 stop_game_instance capivara-instance-minecraft-test.service
 """
-        for scenario, status in (
-            ("stopped", 0), ("failed", 1), ("inconclusive", 2),
-            ("still-running", 124), ("stop-error", 1),
-        ):
-            with self.subTest(scenario=scenario):
-                result = subprocess.run(
-                    ["bash", "-c", script, "test", str(ROOT / "update.sh"), scenario],
-                    capture_output=True, text=True, timeout=10,
-                )
-                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+        result = subprocess.run(
+            ["bash", "-c", script, "test", str(ROOT / "update.sh")],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 23, result.stderr)
+        self.assertEqual(result.stdout.strip(), "native-stop")
+        self.assertEqual(result.stderr, "")
 
     def test_postgresql_recovery_proof_precedes_maintenance(self):
         script = r"""

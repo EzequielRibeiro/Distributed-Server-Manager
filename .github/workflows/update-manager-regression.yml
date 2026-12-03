@@ -73,6 +73,9 @@ jobs:
       - name: Test Update Manager
         run: bash tests/update_manager_test.sh
 
+      - name: Rehearse native Minecraft shutdown with the rc.21 supervisor
+        run: sudo env DSM_TEST_NATIVE_STOP_SYSTEMD=1 python3 -m unittest discover -s tests -p update_minecraft_native_stop_systemd_test.py -v
+
       - name: Test updater CLI
         run: bash tests/update_cli_test.sh
 

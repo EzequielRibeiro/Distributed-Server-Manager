@@ -682,7 +682,7 @@ grep -Fq 'restart_game_instances' "${UPDATE}" || fail "update.sh does not restor
                             printf '%s\n' 'CAPIVARA_GAME_ID=dayz CAPIVARA_INSTANCE_ID=dayz-a'
                             ;;
                         *)
-                            printf '%s\n' 'CAPIVARA_GAME_ID=minecraft CAPIVARA_INSTANCE_ID=minecraft-b'
+                            printf '%s\n' 'CAPIVARA_GAME_ID=minecraft CAPIVARA_INSTANCE_ID=minecraft-b CAPIVARA_ENVIRONMENT_ID=minecraft.bedrock.official'
                             ;;
                     esac
                 elif [[ " $* " == *" --property=LoadState,ActiveState,SubState,MainPID "* ]]; then
