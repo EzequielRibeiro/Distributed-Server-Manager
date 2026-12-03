@@ -53,7 +53,8 @@ class AgentLocalCliTest(unittest.TestCase):
         self.assertNotIn("credential_id", identity)
 
     def test_local_doctor_is_healthy_without_game_or_port_cache(self):
-        with patch.object(local_cli, "_service_state", return_value={
+        with patch.object(local_cli, "observe_permission_policy",
+                          return_value={"status": "consistent", "complete": True}), patch.object(local_cli, "_service_state", return_value={
             "service": "capivara-agent.service",
             "available": True,
             "load_state": "loaded",
