@@ -241,6 +241,15 @@ flock -n -x "${INSTALL_ADMISSION_FD}" || fail "manutenção de backup ou atualiz
   || fail "inode de admissão foi substituído"
 BACKUP_LOCK_NAMESPACE=$(python3 -I -B "${PACKAGE_DIR}/agent/runtime/permission_lock_cutover.py" check standalone-linux) \
   || fail "migração de locks pendente ou seleção de backup sem evidência"
+if [[ "${BACKUP_LOCK_NAMESPACE}" == protected-v1 ]]; then
+  python3 -I -B - "${PACKAGE_DIR}" <<'PYCONTRACT' || fail "pacote incompatível com protected-v1"
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+sys.path.insert(0, str(root / "agent/runtime"))
+from permission_lock_migration import require_package_contract
+require_package_contract(json.loads((root / "manifest.json").read_text()), "protected-v1")
+PYCONTRACT
+fi
 VERSION=$(tr -d '\r\n' <"${PACKAGE_DIR}/VERSION")
 if [[ -e "${CLI_PATH}" || -L "${CLI_PATH}" ]]; then EXISTING="$(readlink -f "${CLI_PATH}" 2>/dev/null || true)"; OLD="${INSTALL_ROOT}/runtime/local_cli.py"; NEW="${INSTALL_ROOT}/runtime/cap_dispatch.py"; [[ "${EXISTING}" == "${OLD}" || "${EXISTING}" == "${NEW}" ]] || fail "${CLI_PATH} já existe e não pertence ao Capivara Agent"; fi
 ensure_agent_account

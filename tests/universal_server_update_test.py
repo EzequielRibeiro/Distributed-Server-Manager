@@ -26,6 +26,9 @@ class UniversalServerUpdateTest(unittest.TestCase):
   lock_patcher=patch('server_update_agent.preflight_create_lock')
   lock_patcher.start()
   self.addCleanup(lock_patcher.stop)
+  storage_patcher=patch('server_update_agent.preflight_create_storage')
+  storage_patcher.start()
+  self.addCleanup(storage_patcher.stop)
  def test_permission_denial_blocks_before_staging_or_stop(self):
   from server_update_agent import perform_update
   with tempfile.TemporaryDirectory() as td:
@@ -93,7 +96,7 @@ class UniversalServerUpdateTest(unittest.TestCase):
   from server_update_provider import upstream_steam_build
   with tempfile.TemporaryDirectory() as td:
    state=Path(td)/'state';state.mkdir()
-   private=state/'steam-anonymous-metadata-home';private.mkdir(mode=0o755)
+   private=state/'steam-anonymous-metadata-home';private.mkdir(mode=0o755);private.chmod(0o755)
    with patch.dict(os.environ,{'CAPIVARA_AGENT_STATE_DIR':str(state)}):
     with self.assertRaises(RuntimeError):
      upstream_steam_build('223350','public','steamcmd',runner=lambda *a,**kw:None,force_refresh=True)

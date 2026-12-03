@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import sys
+from unittest.mock import Mock
 
 import pytest
 
@@ -308,3 +309,35 @@ def test_resource_roots_distinguish_metadata_from_unverified_access(tmp_path, mo
     assert rows["staging-workspaces"]["status"] == "divergent"
     assert rows["restore-operations"]["status"] == "unknown"
     assert rows["private-instances"]["coverage"] == "unverified"
+
+
+def test_vpp_staging_permission_and_recovery_marker_block_before_stop(tmp_path, monkeypatch):
+    import content_client
+
+    target = tmp_path / "@VPPAdminTools"
+    target.mkdir()
+    (target / "last-good.pbo").write_bytes(b"last known good")
+    incoming = tmp_path / "payload"
+    incoming.mkdir()
+    blocked = incoming / "Addons"
+    blocked.mkdir()
+    original = os.access
+
+    def access(path, mode, **kwargs):
+        fd = kwargs.get("dir_fd")
+        if fd is not None and os.fstat(fd).st_ino == blocked.stat().st_ino:
+            return False
+        return original(path, mode, **kwargs)
+
+    lifecycle = Mock()
+    monkeypatch.setattr(content_client.instance_runtime, "lifecycle", lifecycle)
+    monkeypatch.setattr(os, "access", access)
+    with pytest.raises(content_client.ContentPermissionPreflightError, match="content_cleanup_access_denied"):
+        content_client._activate_target({}, "dayz", target, incoming)
+    recovery = target.with_name(target.name + ".c4-old")
+    recovery.symlink_to(tmp_path / "missing")
+    with pytest.raises(content_client.ContentPermissionPreflightError, match="unfinished content transaction"):
+        content_client._activate_target({}, "dayz", target, incoming)
+    lifecycle.assert_not_called()
+    assert (target / "last-good.pbo").read_bytes() == b"last known good"
+    assert recovery.is_symlink()

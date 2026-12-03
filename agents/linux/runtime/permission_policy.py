@@ -551,7 +551,25 @@ def require_backup_lock_access(state_root: Path, instance_id: str) -> None:
         pass
 
 
-def require_content_replace_access(target: Path, *, max_entries: int = 100000) -> None:
+def require_directory_access(path: Path, mode: int) -> int:
+    """Check effective access to the pinned directory in this mount namespace."""
+    with _open_directory(path) as fd:
+        if not os.access(".", mode, dir_fd=fd, effective_ids=True):
+            raise PermissionError(f"effective directory access denied: {path}")
+        return os.fstat(fd).st_dev
+
+
+def require_replacement_access(target: Path, incoming: Path) -> None:
+    """Check both sides of an atomic swap, including future rollback cleanup."""
+    require_content_replace_access(target)
+    require_content_replace_access(incoming)
+    target_device = require_directory_access(target.parent, os.W_OK | os.X_OK)
+    if require_directory_access(incoming, os.R_OK | os.W_OK | os.X_OK) != target_device:
+        raise PermissionError("replacement tree is on a different filesystem")
+
+
+def require_content_replace_access(target: Path, *, max_entries: int = 100000,
+                                   reject_pending_content: bool = False) -> None:
     """Check current identity can remove the old tree before stopping a game.
 
     No destructive probes, permission changes or traversal through symlinks.
@@ -598,6 +616,8 @@ def require_content_replace_access(target: Path, *, max_entries: int = 100000) -
                 count += 1
                 if count > max_entries:
                     raise PermissionError("content_cleanup_observation_limit")
+                if reject_pending_content and entry.name.endswith(".c4-old"):
+                    raise PermissionError("unfinished content transaction detected (.c4-old)")
                 child = entry.stat(follow_symlinks=False)
                 sticky_check(info, child, "content_entry")
                 if child.st_dev != info.st_dev:

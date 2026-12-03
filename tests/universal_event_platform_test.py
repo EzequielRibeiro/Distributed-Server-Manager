@@ -174,6 +174,45 @@ class UniversalEventRepositoryTest(unittest.TestCase):
                         if item["event_type"] == "PERMISSION_POLICY_RECOVERY")
         self.assertEqual(engine.evaluate(recovery)["state"], "RESOLVED")
 
+    def test_permission_alert_payload_with_disposable_notification_channels(self):
+        import os
+        from pathlib import Path
+        import subprocess
+        import tempfile
+        from datetime import datetime, timezone
+        from permission_reporting import _permission_events, normalize_permission_report
+
+        report = normalize_permission_report({
+            "policy_version": 1, "scope": "standalone-linux:protected-backup-lock",
+            "observed_at": datetime.now(timezone.utc).isoformat(), "status": "divergent",
+            "findings": [{"code": "protected_backup_lock_unavailable", "resource": "standalone-backup.lock"}],
+        })
+        event, = _permission_events("agent-c1", report)
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Path(tmp)
+            curl = fixture / "curl"
+            curl.write_text(
+                '#!/bin/bash\nprintf "%s\\n" "$@" >> "$CAP_TEST_TRANSPORT"\nprintf 204\n',
+                encoding="utf-8",
+            )
+            curl.chmod(0o700)
+            log = fixture / "transport.log"
+            root = Path(__file__).resolve().parents[1]
+            import json
+            payload = json.dumps(event["data"])
+            environment = dict(os.environ, DSM_ROOT=str(root), PATH=f"{fixture}:{os.environ['PATH']}",
+                               CAP_TEST_TRANSPORT=str(log), DISCORD_WEBHOOK="https://example.invalid/discord",
+                               TELEGRAM_BOT_TOKEN="test-fixture", TELEGRAM_CHAT_ID="123")
+            subprocess.run(
+                ["bash", "-c", 'source "$DSM_ROOT/notification/notify.sh"; notify_dispatch "$1" "$2"',
+                 "fixture", event["event_type"], payload],
+                env=environment, check=True, timeout=10,
+            )
+            delivery = log.read_text(encoding="utf-8")
+            self.assertIn("https://example.invalid/discord", delivery)
+            self.assertIn("https://api.telegram.org/bottest-fixture/sendMessage", delivery)
+            self.assertEqual(delivery.count("standalone-backup.lock"), 2)
+
     def test_permission_projection_and_events_rollback_together(self):
         from datetime import datetime, timezone
         from unittest.mock import patch

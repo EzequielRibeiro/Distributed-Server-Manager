@@ -251,3 +251,14 @@ def test_prepared_profile_blocks_fallback_when_receipt_is_missing(tmp_path, monk
     with pytest.raises(PermissionError, match="selection_missing_for_prepared_profile"):
         migration.selected_backup_namespace("standalone-linux", directory=migration.SELECTION_ROOT)
     assert migration.selected_backup_namespace("hybrid-linux", directory=migration.SELECTION_ROOT) == "legacy"
+
+
+def test_protected_installation_rejects_older_package_manifest():
+    from permission_lock_migration import require_package_contract
+
+    require_package_contract({}, "legacy")
+    with pytest.raises(PermissionError, match="verified protected-v1"):
+        require_package_contract({}, "protected-v1")
+    candidate = {"backup_lock_contract": "protected-v1", "required_files": []}
+    with pytest.raises(PermissionError, match="verified protected-v1"):
+        require_package_contract(candidate, "protected-v1")

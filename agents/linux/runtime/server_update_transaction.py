@@ -10,7 +10,7 @@ import uuid
 from pathlib import Path
 from typing import Iterable, NamedTuple
 
-from permission_policy import _open_directory
+from permission_policy import _open_directory, require_content_replace_access, require_replacement_access
 
 
 def _sibling(target: Path, label: str) -> Path:
@@ -65,11 +65,15 @@ def rollback(target: Path, previous: Path | None) -> bool:
     target = Path(target).resolve()
     if previous is None:
         if target.exists():
+            require_content_replace_access(target)
             shutil.rmtree(target)
         return True
     previous = Path(previous).resolve()
     if not previous.exists():
         return False
+    if previous.parent != target.parent:
+        raise ValueError("rollback tree must be a sibling directory of target")
+    require_replacement_access(target, previous)
     failed = _sibling(target, "update-failed")
     if target.exists():
         os.replace(target, failed)

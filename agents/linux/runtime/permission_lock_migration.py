@@ -18,8 +18,26 @@ from permission_policy import _open_directory
 
 LOCK_ROOT = Path("/var/lib/capivara-dsm-permissions")
 SELECTION_ROOT = Path("/etc/capivara-dsm-permissions")
+PACKAGE_BACKUP_LOCK_CONTRACT = "protected-v1"
 PROFILES = {"standalone-linux": "standalone-backup.lock",
             "hybrid-linux": "hybrid-backup.lock"}
+
+
+def require_package_contract(manifest, selected):
+    """Reject unrecognized backup consumers before replacing installed code."""
+    if selected != "protected-v1":
+        return
+    required = {
+        "agent/runtime/permission_policy.py",
+        "agent/runtime/permission_lock_migration.py",
+        "agent/runtime/permission_lock_cutover.py",
+        "agent/runtime/backup_client.py",
+        "agent/privileged/create_instance_backup.py",
+        "agent/updater/updater.py",
+    }
+    if (manifest.get("backup_lock_contract") != PACKAGE_BACKUP_LOCK_CONTRACT
+            or not required.issubset(manifest.get("required_files", []))):
+        raise PermissionError("package does not declare verified protected-v1 backup consumers")
 
 
 def _directory_info(info, owner, mode=None):

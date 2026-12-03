@@ -12,9 +12,11 @@ from pathlib import Path
 from typing import Any, Callable
 
 import instance_runtime
-from backup_client import _create as create_backup, preflight_create_lock
+from backup_client import _create as create_backup, preflight_create_lock, preflight_create_storage
+from backup_storage_accounting import source_size
 from server_update_provider import _manifest_candidates, detect_update
 from server_update_transaction import ProviderSnapshot, activate, cleanup_staging, commit, prepare_staging, restore_files, rollback, snapshot_files
+from permission_policy import require_content_replace_access, require_replacement_access
 from prepared_game_data_guard import reject_prepared_dayz_transaction
 
 
@@ -184,7 +186,8 @@ def _validate_dayz_staged_dlc(staging: Path, game: str) -> None:
         return
     from dayz_dlc_ownership import discover_dayz_dlc_paths
     try:
-        discover_dayz_dlc_paths(staging)
+        candidates = discover_dayz_dlc_paths(staging)
+        source_size([path for path in candidates if path.parent == staging], staging, verify_read=True)
     except (OSError, ValueError) as exc:
         raise ServerUpdateError("unsafe DayZ DLC staging structure") from exc
 
@@ -234,6 +237,7 @@ def _perform_update_locked(
         for current in affected:
             preflight_create_lock(current)
 
+    require_content_replace_access(target, reject_pending_content=True)
     try:
         _ensure_staging_space(target)
         provider_snapshot = _provider_metadata_snapshot(selection, target)
@@ -249,6 +253,8 @@ def _perform_update_locked(
         if backup_enabled:
             for current in affected:
                 preflight_create_lock(current)
+                preflight_create_storage(config, current)
+        require_replacement_access(target, staging)
 
         for current in affected:
             if instance_runtime.status(config, current).get("observed_state") == "running":

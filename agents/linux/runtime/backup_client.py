@@ -19,7 +19,8 @@ from typing import Any
 
 from instance_runtime import get_instance, lifecycle, status
 from backup_storage_accounting import quota_snapshot, source_size, workshop_alias_path
-from permission_policy import backup_create_lock, require_backup_lock_access
+from permission_policy import (backup_create_lock, require_backup_lock_access,
+                               require_directory_access, require_replacement_access)
 
 STATE_ROOT = Path(
     os.environ.get("CAPIVARA_AGENT_STATE_DIR", "/var/lib/capivara-agent")
@@ -254,6 +255,24 @@ def preflight_create_lock(instance_id):
     require_backup_lock_access(STATE_ROOT, _safe(instance_id))
 
 
+def _require_archive_destination(instance_id):
+    destination = BACKUP_ROOT / _safe(instance_id)
+    while destination != destination.parent:
+        try:
+            destination.lstat()
+            break
+        except FileNotFoundError:
+            destination = destination.parent
+    require_directory_access(destination, os.W_OK | os.X_OK)
+
+
+def preflight_create_storage(config, instance_id):
+    """Verify source and prospective destination under the archive writer's identity."""
+    _, root = _owned(config, instance_id)
+    source_size(_selected(root, {"mode": "full"}), root, verify_read=True)
+    _require_archive_destination(instance_id)
+
+
 def _create(config, command, *, privileged_lock_identity=None):
     """Serialize creates using the administratively selected permission contract."""
     instance_id = _safe(command["instance_id"])
@@ -289,7 +308,8 @@ def _create_unlocked(config, command):
     snapshot = quota_snapshot(record, BACKUP_ROOT, aliases=aliases)
     if (BACKUP_ROOT / _safe(instance_id)).resolve().is_relative_to(root):
         raise OSError("backup storage must not be inside the archived source directory")
-    estimate = source_size(selected_paths, root)
+    estimate = source_size(selected_paths, root, verify_read=True)
+    _require_archive_destination(instance_id)
     # TAR/gzip may expand slightly. Reserve an overhead and never assume
     # compression savings when checking capacity.
     reserve = estimate + max(2 * 1024 * 1024, estimate // 100)
@@ -449,7 +469,7 @@ def _restore_direct(config, command):
     record, root = _owned(config, instance_id)
     artifact = _artifact(instance_id, str(command.get("backup_id") or ""))
     previous = root.with_name(root.name + ".c5-previous")
-    if previous.exists():
+    if previous.exists() or previous.is_symlink():
         raise RuntimeError(
             f"refusing restore: pre-existing recovery directory {previous}"
         )
@@ -493,6 +513,7 @@ def _restore_direct(config, command):
             manifest_path.unlink()
         aliases = _restore_workshop_aliases(stage, manifest, record)
         _preserve_restored_owner(stage, root, aliases)
+        require_replacement_access(root, stage)
         if was_running:
             stop_attempted = True
             lifecycle(config, instance_id, "stop")

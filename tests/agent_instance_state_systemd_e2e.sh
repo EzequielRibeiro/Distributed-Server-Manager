@@ -17,6 +17,7 @@ ROOT="/var/lib/capivara-instances/${INSTANCE}"
 WORKSHOP="${ROOT}/content/workshop"
 UNIT_FILE="/run/systemd/system/${UNIT}"
 INITIAL_PID=""
+PROBE_DIR=""
 
 cleanup() {
   systemctl stop "${UNIT}" >/dev/null 2>&1 || true
@@ -26,6 +27,7 @@ cleanup() {
   if [[ "${ROOT}" == "/var/lib/capivara-instances/dsm-ci-permissions-1094" ]]; then
     rm -rf -- "${ROOT}"
   fi
+  if [[ -n "${PROBE_DIR}" ]]; then rm -rf -- "${PROBE_DIR}"; fi
   userdel "${OUTSIDER}" >/dev/null 2>&1 || true
   userdel "${GAME}" >/dev/null 2>&1 || true
   userdel "${AGENT}" >/dev/null 2>&1 || true
@@ -95,6 +97,47 @@ fi
 if runuser -u "${OUTSIDER}" -- test -x "${ROOT}"; then
   echo "Unrelated user unexpectedly gained root traversal"; exit 1
 fi
+
+# Invoke the shipped guard as the Agent inside a read-only systemd mount
+# namespace. Both trees have the same DAC permissions; only one is writable.
+PROBE_DIR="$(mktemp -d /run/dsm-permissions-ci.XXXXXXXX)"
+chmod 0755 "${PROBE_DIR}"
+install -m 0644 "${GITHUB_WORKSPACE:-$PWD}/agents/linux/runtime/permission_policy.py" "${PROBE_DIR}/"
+install -d -o "${AGENT}" -g "${GROUP}" -m 0770 "${ROOT}/content/staging" "${ROOT}/content/read-only"
+systemd-run --quiet --wait --pipe --collect \
+  -p "User=${AGENT}" -p "Group=${GROUP}" \
+  -p ProtectSystem=strict -p ProtectHome=true -p PrivateTmp=true -p NoNewPrivileges=true \
+  -p "ReadWritePaths=${ROOT}/content" -p "ReadOnlyPaths=${ROOT}/content/read-only" \
+  /usr/bin/python3 -I -B -c '
+import os
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from permission_policy import require_directory_access, require_replacement_access
+root = Path(sys.argv[2])
+require_replacement_access(root / "workshop", root / "staging")
+path = root / "read-only"
+assert path.stat().st_uid == os.geteuid()
+try:
+    require_directory_access(path, os.W_OK | os.X_OK)
+except PermissionError:
+    pass
+else:
+    raise AssertionError("systemd read-only mount incorrectly admitted write access")
+try:
+    require_directory_access(root.parent, os.R_OK)
+except PermissionError:
+    pass
+else:
+    raise AssertionError("Agent incorrectly gained private root listing")
+' "${PROBE_DIR}" "${ROOT}/content"
+
+install -o "${AGENT}" -g "${GROUP}" -m 0640 /dev/null "${WORKSHOP}/fixture.pbo"
+systemd-run --quiet --wait --pipe --collect \
+  -p "User=${GAME}" -p "Group=${GROUP}" \
+  -p ProtectSystem=strict -p ProtectHome=true -p PrivateTmp=true -p NoNewPrivileges=true \
+  -p "ReadWritePaths=${ROOT}" \
+  /usr/bin/test -r "${WORKSHOP}/fixture.pbo"
 
 # Simulate post-upgrade unit refresh WITHOUT stop/start of the running game.
 sed -i 's/StateDirectoryMode=0700/StateDirectoryMode=0710/' "${UNIT_FILE}"

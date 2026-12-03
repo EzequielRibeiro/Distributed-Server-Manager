@@ -20,6 +20,7 @@ from server_update_agent import ServerUpdateError, _affected, _ensure_staging_sp
 from server_update_provider import detect_update
 from server_update_transaction import ProviderSnapshot, validate_provider_snapshot, activate, cleanup_staging, commit, prepare_staging, restore_files, rollback
 from game_data_update_lock import game_data_update_lock
+from permission_policy import require_content_replace_access, require_replacement_access
 from prepared_game_data_guard import reject_prepared_dayz_transaction
 
 STATE_ROOT = Path(os.environ.get("CAPIVARA_AGENT_STATE_DIR", "/var/lib/capivara-agent"))
@@ -164,6 +165,7 @@ def _load(selection: dict[str, Any], transaction_id: str) -> tuple[dict[str, Any
 def _prepare_locked(selection:dict[str,Any],target:Path,installer:Callable[[Path],None],steamcmd:str|None=None)->dict[str,Any]:
     instance_id,record,meta=_context(selection);config=_local_agent_config(record);game=str(record.get("game_id") or "");target=Path(target).resolve();affected=_affected(config,game,target,instance_id);_all_stopped(config,affected);reject_prepared_dayz_transaction(target,transaction_root=TRANSACTION_ROOT) if game=="dayz" else None;before=detect_update(selection,target,steamcmd)
     if before.get("state")=="up_to_date":return {"changed":False,"transaction_id":None,"affected_instances":affected,"update_status_before":before,"update_status_after":before}
+    require_content_replace_access(target, reject_pending_content=True)
     staging=None;previous=None;activated=False;provider_snapshot={};backups=[]
     try:
         _ensure_staging_space(target);provider_snapshot=_provider_metadata_snapshot(selection,target);staging=prepare_staging(target);installer(staging);staged=detect_update(selection,staging,steamcmd,force_refresh=True)
@@ -171,6 +173,7 @@ def _prepare_locked(selection:dict[str,Any],target:Path,installer:Callable[[Path
         if game=="dayz" or bool(meta.get("backup_before_update",True)):
             for current in affected:
                 detail=create_backup(config,{"instance_id":current,"policy":{"mode":"full","compression":"gzip","retention_count":7,"consistency":"live"}});backups.append({"instance_id":current,"backup_id":detail.get("backup_id"),"sha256":detail.get("sha256"),"size_bytes":detail.get("size_bytes")})
+        require_replacement_access(target, staging)
         previous=activate(target,staging);staging=None;activated=True;after=detect_update(selection,target,steamcmd,force_refresh=True)
         if after.get("detector_supported") and after.get("state")!="up_to_date":raise MaintenanceGameUpdateError("activated server version validation failed")
         transaction_id="game-update-"+uuid.uuid4().hex;checkpoint={"schema_version":2,"kind":"CapivaraMaintenanceGameUpdateTransaction","transaction_id":transaction_id,"state":"prepared","instance_id":instance_id,"agent_id":str(record.get("agent_id") or ""),"game_id":game,"target":str(target),"previous":str(previous) if previous is not None else None,"provider_snapshot":_encode_snapshot(provider_snapshot),"affected_instances":affected};_write(_path(transaction_id),checkpoint)

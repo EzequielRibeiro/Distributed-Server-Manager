@@ -258,7 +258,7 @@ def quota_snapshot(record: dict[str, Any], backup_root: Path, *,
     }
 
 
-def source_size(paths: list[Path], source_root: Path) -> int:
+def source_size(paths: list[Path], source_root: Path, *, verify_read=False) -> int:
     """Conservative bound for creating a new TAR (no double counting)."""
     root = Path(source_root).resolve()
     seen: set[tuple[int, int]] = set()
@@ -273,7 +273,9 @@ def source_size(paths: list[Path], source_root: Path) -> int:
             files = _physical_files(
                 item, allow_shared_hardlinks=True,
                 alias_root=root)
-        for _, info in files:
+        for path, info in files:
+            if verify_read and not os.access(path, os.R_OK, effective_ids=True, follow_symlinks=False):
+                raise PermissionError(f"effective backup source read denied: {path}")
             identity = (info.st_dev, info.st_ino)
             if identity in seen:
                 continue

@@ -684,7 +684,7 @@ def _restart_agent(expected_agent_id: str) -> None:
     )
 
 
-def apply_request() -> int:
+def apply_request(*, backup_lock_namespace="legacy") -> int:
     if os.geteuid() != 0:
         raise RuntimeError("Linux Agent updater must run as root")
     request = json.loads(REQUEST_PATH.read_text(encoding="utf-8"))
@@ -737,6 +737,9 @@ def apply_request() -> int:
             _safe_extract(package, extract)
         root = extract / package_name
         manifest = _verify_package(root, plain, channel, external)
+        if backup_lock_namespace == "protected-v1":
+            from permission_lock_migration import require_package_contract
+            require_package_contract(manifest, backup_lock_namespace)
         _validate_python(root)
 
         mapping = _mapping(root)
@@ -803,10 +806,12 @@ def apply_request() -> int:
     return 0
 
 
-def _execute_request() -> int:
+def _execute_request(*, backup_lock_namespace="legacy") -> int:
     summary = _read_request_summary()
     try:
-        return apply_request()
+        if backup_lock_namespace == "legacy":
+            return apply_request()
+        return apply_request(backup_lock_namespace=backup_lock_namespace)
     except Exception as exc:
         REQUEST_PATH.unlink(missing_ok=True)
         _write_result("failed", **summary, error=str(exc)[:2000])
@@ -829,12 +834,12 @@ def main() -> int:
         from game_uptime_maintenance_hold import observe
         from permission_lock_cutover import check_installation
         with exclusive_update_admission(provision=False):
-            check_installation("standalone-linux", STATE_DIR)
+            namespace = check_installation("standalone-linux", STATE_DIR)
             if observe().get("active") is not False:
                 print("Agent update deferred: DSM maintenance or recovery hold active",
                       file=sys.stderr)
                 return 2
-            return _execute_request()
+            return _execute_request(backup_lock_namespace=namespace)
     except (ImportError, OSError, RuntimeError, ValueError, TypeError):
         # A busy, missing or untrusted mutex is not an update failure.
         # Leave the original request and result untouched for operator retry.

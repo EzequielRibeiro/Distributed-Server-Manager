@@ -5,7 +5,8 @@ import errno,hashlib,json,os,shutil,stat,tarfile,tempfile,time,zipfile
 from pathlib import Path
 from typing import Any
 import instance_runtime
-from permission_policy import require_content_replace_access
+from backup_storage_accounting import source_size
+from permission_policy import require_content_replace_access, require_replacement_access
 from content_provider import resolve_source
 import content_provider_steam_workshop
 from content_activation_projection import synchronize_activation_state
@@ -148,8 +149,11 @@ def _activate_target(config:dict[str,Any],iid:str,target:Path,payload:Path|None,
  if backup.exists() or backup.is_symlink():
   raise ContentPermissionPreflightError("unfinished content transaction detected (.c4-old)")
  try:
-  require_content_replace_access(target)
- except PermissionError as exc:
+  if payload is None:
+   require_content_replace_access(target)
+  else:
+   require_replacement_access(target,payload)
+ except OSError as exc:
   raise ContentPermissionPreflightError(str(exc)) from exc
  was_running=restart_runtime and instance_runtime.status(config,iid).get("observed_state")=="running";previous_exists=target.exists();activated=False
  try:
@@ -209,6 +213,7 @@ def _materialize_workshop_tree(source:Path,payload:Path)->None:
   if not source.is_dir():raise ValueError("Steam Workshop source must be a real directory")
   for item in source.rglob("*"):
    if item.is_symlink():raise ValueError("Steam Workshop source contains a symlink")
+  source_size([source],source,verify_read=True)
   try:same_device=_same_filesystem(source,payload)
   except OSError as exc:raise ValueError(f"Cannot inspect Steam Workshop storage: {exc}") from exc
   if same_device:
