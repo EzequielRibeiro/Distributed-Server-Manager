@@ -463,6 +463,16 @@ def _parser() -> argparse.ArgumentParser:
         item = sub.add_parser(name)
         item.add_argument("--json", action="store_true", dest="as_json")
 
+    permissions = sub.add_parser("permissions")
+    permissions_sub = permissions.add_subparsers(dest="permissions_action", required=True)
+    for name in ("audit", "preview", "reconcile-resource", "reconcile-agent", "validate"):
+        item = permissions_sub.add_parser(name)
+        if name in {"preview", "reconcile-resource"}:
+            item.add_argument("instance_id")
+        if name == "reconcile-agent":
+            item.add_argument("--apply", action="store_true")
+        item.add_argument("--json", action="store_true", dest="as_json")
+
     ports = sub.add_parser("ports")
     ports_sub = ports.add_subparsers(dest="ports_action", required=True)
     for name in ("show", "check"):
@@ -592,6 +602,21 @@ def main(argv: list[str] | None = None) -> int:
             payload = _logs(args.lines)
         elif args.command == "doctor":
             payload = _doctor(config)
+        elif args.command == "permissions":
+            from permission_policy import backup_profile, reconcile_agent_locks, reconcile_legacy_lock
+            state = Path(os.environ.get("CAPIVARA_AGENT_STATE_DIR", "/var/lib/capivara-agent"))
+            action = args.permissions_action
+            if action in {"audit", "validate"}:
+                payload = observe_permission_policy()
+            elif action == "reconcile-agent":
+                owned = {row["instance_id"] for row in local_instances(config) if row.get("instance_id")}
+                payload = {"results": reconcile_agent_locks(observe_permission_policy(), owned,
+                                                            apply=args.apply)}
+            else:
+                from instance_runtime import _owned
+                _owned(config, args.instance_id)
+                payload = reconcile_legacy_lock(state, backup_profile(state), args.instance_id,
+                                                apply=action == "reconcile-resource")
         elif args.command == "instance":
             if args.instance_action == "list":
                 payload = {"instances": local_instances(config)}
@@ -620,6 +645,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             raise RuntimeError("unsupported command")
         _emit(payload, as_json=bool(getattr(args, "as_json", False)))
+        if args.command == "permissions" and args.permissions_action == "validate" and (
+                payload.get("status") != "consistent" or not payload.get("complete")):
+            return 1
         if args.command == "doctor" and payload.get("status") == "critical":
             return 1
         if args.command == "instance" and args.instance_action == "doctor" and payload.get("status") == "critical":

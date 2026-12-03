@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Permissões | Capivara DSM</title>
+  <link rel="stylesheet" href="/dashboard-home-v3.css">
+  <link rel="stylesheet" href="/observability.css">
+</head>
+<body class="cap-home cap-observability-shell">
+  <div id="sidebar-component"></div>
+  <main class="cap-home-main cap-observability-page">
+    <header class="cap-home-topbar"><h1>Permissões</h1></header>
+    <div class="cap-home-content cap-observability-content">
+      <section class="cap-observability-card">
+        <button type="button" id="permission-refresh">Atualizar relatórios</button>
+        <button type="button" id="permission-export" disabled>Exportar JSON</button>
+        <a href="/alerts.html">Histórico de alertas</a>
+        <p id="permission-status" role="status">Carregando relatórios...</p>
+        <p>A cobertura atual é a auditoria de metadados dos locks de backup.</p>
+        <div id="permission-agents"></div>
+      </section>
+    </div>
+  </main>
+  <script src="/admin-permissions.js"></script>
+</body>
+</html>

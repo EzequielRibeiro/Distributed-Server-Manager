@@ -369,6 +369,23 @@ class DatabaseAlertEngine:
         event_type = str(event.get("event_type") or "UNKNOWN_EVENT").strip().upper()
         topology = self._topology(event)
 
+        if event_type in {"PERMISSION_POLICY_DIVERGENCE", "PERMISSION_POLICY_RECOVERY"}:
+            if event.get("source") != "controller.permissions" or not topology or topology["scope"] != "agent":
+                return None
+            data = self._data(event)
+            resource_key = hashlib.sha256(json.dumps([
+                data.get("policy_version"), data.get("scope"), data.get("code"), data.get("resource"),
+            ]).encode()).hexdigest()[:24]
+            rule_id = "PERMISSION_POLICY_" + resource_key
+            if event_type == "PERMISSION_POLICY_RECOVERY":
+                return self._resolve_rule(rule_id, topology)
+            return self._open_rule(
+                rule_id,
+                "CRITICAL" if data["priority"] == "P0" else "WARNING",
+                f"{data['priority']} {data['code']} — {data['resource']}",
+                topology,
+            )
+
         if event_type in {"YARAX_SCAN_COMPLETED", "YARAX_SCAN_FAILED"}:
             return self._evaluate_yarax_event(event, topology)
 

@@ -154,6 +154,22 @@ def trusted_backup_lock(profile: str, *, service_gid: int,
             os.close(pin)
 
 
+def _legacy_without_selection(profile):
+    # Protected profile inodes are durable evidence outside /etc. Treat a
+    # missing receipt alongside one as ambiguous, even after a reinstall.
+    try:
+        with _folder(LOCK_ROOT, 0) as fd:
+            try:
+                os.stat(PROFILES[profile], dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return "legacy"
+    except FileNotFoundError:
+        if not LOCK_ROOT.is_symlink():
+            return "legacy"
+        raise
+    raise PermissionError("permission_namespace_selection_missing_for_prepared_profile")
+
+
 def selected_backup_namespace(profile: str, *,
                               directory: Path = SELECTION_ROOT,
                               owner: int = 0) -> str:
@@ -178,14 +194,14 @@ def selected_backup_namespace(profile: str, *,
     try:
         folder = directory.lstat()
     except FileNotFoundError:
-        return "legacy"
+        return _legacy_without_selection(profile) if directory == SELECTION_ROOT else "legacy"
     _directory_info(folder, owner, 0o755)
     with _folder(directory, owner) as parent:
         try:
             pin = os.open(filename, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC,
                           dir_fd=parent)
         except FileNotFoundError:
-            return "legacy"
+            return _legacy_without_selection(profile) if directory == SELECTION_ROOT else "legacy"
         try:
             meta = os.fstat(pin)
             if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != owner

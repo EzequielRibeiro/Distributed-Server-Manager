@@ -50,6 +50,7 @@ from host_geolocation import observe_host_geolocation
 from provisioning_client import clear_provisioning_result, read_provisioning_result, stage_provisioning_command
 from resource_profile_client import apply as apply_resource_profile
 from resource_profile_client import clear_result as clear_resource_result, read_result as read_resource_result
+from permission_policy import periodic_permission_report
 from runtime_events import acknowledge_runtime_events, read_runtime_events
 from runtime_health import health_inventory
 from runtime_metrics import increment, snapshot as runtime_metrics_snapshot
@@ -162,6 +163,11 @@ def _inventory(config):
     network["public_ipv4_observation"]=public_ipv4_observation
     network["geo_location_observation"]=observe_host_geolocation(public_ipv4_observation)
     payload={"agent_id":config["agent_id"],"hostname":socket.gethostname(),"os":platform.system().lower(),"architecture":platform.machine(),"capivara_version":installed_version,"address":config.get("advertise_address"),"fingerprint":config["fingerprint"],"host_identity":_host_identity(),"capabilities":detect_capabilities(),"cpu":{"logical_cores":os.cpu_count(),"machine":platform.machine()},"ram_total_bytes":_memory_total_bytes(),"storage":{"root_total_bytes":disk.total,"root_free_bytes":disk.free},"network":network,"instances":instance_inventory(config),"instance_reconciliation":reconciliation_inventory(config),"instance_runtime_health":health_inventory(config),"instance_telemetry":collect_instance_telemetry(config),"instance_console_state":console_state(config),"instance_runtime_metrics":runtime_metrics_snapshot(queue_depth=_queue_depth()),"runtime_events":read_runtime_events(STATE_DIR,limit=int(config.get("event_batch_size",200))),"configuration_state":configuration_state(),"content_state":content_state(),"content_cache_inventory":content_cache_inventory(),"content_update_inventory":content_update_inventory(),"backup_state":backup_state(),"broadcast_state":broadcast_state(),"heartbeat_interval_seconds":int(config.get("heartbeat_interval_seconds",DEFAULT_HEARTBEAT_SECONDS)),"degraded_after_seconds":int(config.get("degraded_after_seconds",60)),"offline_after_seconds":int(config.get("offline_after_seconds",120))}
+    payload["permission_integrity"] = periodic_permission_report(
+        str(config["agent_id"]), owned_instances=(
+            item["instance_id"] for item in payload["instances"] if item.get("instance_id")
+        ),
+    )
     if os.environ.get("DSM928_COMPAT_DIAGNOSTIC") == "1":
         # Bounded optional, authenticated heartbeat metadata only.
         # The Controller might be older and safely ignore this field.

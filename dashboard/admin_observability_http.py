@@ -6,9 +6,12 @@ from __future__ import annotations
 from urllib.parse import parse_qs, urlparse
 
 from admin_observability_api import consolidated_observability
+from permission_reporting import permission_overview
 
 ADMIN_OBSERVABILITY_PATH = "/api/admin/observability"
 ADMIN_OBSERVABILITY_PAGE = "/admin-observability.html"
+PERMISSIONS_PAGE = "/admin-permissions.html"
+PERMISSIONS_PATH = "/api/admin/permissions"
 ADMIN_OBSERVABILITY_ASSETS = {"/admin-observability.js", "/admin-observability.css"}
 
 
@@ -31,6 +34,8 @@ def install_admin_observability(legacy, authenticate) -> None:
     legacy.STATIC_FILES.update(
         {
             ADMIN_OBSERVABILITY_PAGE: legacy.WEB_DIR / "admin-observability.html",
+            PERMISSIONS_PAGE: legacy.WEB_DIR / "admin-permissions.html",
+            "/admin-permissions.js": legacy.WEB_DIR / "admin-permissions.js",
             "/admin-observability.js": legacy.WEB_DIR / "admin-observability.js",
             "/admin-observability.css": legacy.WEB_DIR / "admin-observability.css",
         }
@@ -44,7 +49,10 @@ def install_admin_observability(legacy, authenticate) -> None:
         if parsed.path in ADMIN_OBSERVABILITY_ASSETS:
             self.send_file(legacy.STATIC_FILES[parsed.path])
             return
-        if parsed.path == ADMIN_OBSERVABILITY_PAGE:
+        if parsed.path == "/admin-permissions.js":
+            self.send_file(legacy.STATIC_FILES[parsed.path])
+            return
+        if parsed.path in {ADMIN_OBSERVABILITY_PAGE, PERMISSIONS_PAGE}:
             user = authenticate(self.headers)
             if user is None:
                 self.unauthorized()
@@ -52,13 +60,19 @@ def install_admin_observability(legacy, authenticate) -> None:
             if str(user.get("role") or "").lower() not in {"admin", "controller"}:
                 self.forbidden()
                 return
-            self.send_file(legacy.STATIC_FILES[ADMIN_OBSERVABILITY_PAGE])
+            self.send_file(legacy.STATIC_FILES[parsed.path])
             return
-        if parsed.path != ADMIN_OBSERVABILITY_PATH:
+        if parsed.path not in {ADMIN_OBSERVABILITY_PATH, PERMISSIONS_PATH}:
             return previous_get(self)
         user = authenticate(self.headers)
         if user is None:
             self.unauthorized()
+            return
+        if parsed.path == PERMISSIONS_PATH:
+            try:
+                self.send_json(200, permission_overview(_backend(), user))
+            except PermissionError:
+                self.forbidden()
             return
         status, body = dispatch_admin_observability_get(
             parsed.path,

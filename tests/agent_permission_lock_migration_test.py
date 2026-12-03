@@ -232,3 +232,19 @@ def test_hybrid_route_uses_configured_group(tmp_path, monkeypatch):
     monkeypatch.delenv("CAPIVARA_AGENT_MODE")
     with pytest.raises(PermissionError, match="profile_state_mismatch"):
         policy.require_backup_lock_access(state, "minecraft")
+
+
+def test_prepared_profile_blocks_fallback_when_receipt_is_missing(tmp_path, monkeypatch):
+    import permission_lock_migration as migration
+    root = tmp_path / "prepared"
+    root.mkdir(mode=0o755)
+    root.chmod(0o755)
+    monkeypatch.setattr(migration, "LOCK_ROOT", root)
+    monkeypatch.setattr(migration, "SELECTION_ROOT", tmp_path / "selection")
+    monkeypatch.setattr(migration, "_directory_info",
+                        lambda info, owner, mode=None: None)
+    assert migration.selected_backup_namespace("standalone-linux", directory=migration.SELECTION_ROOT) == "legacy"
+    (root / "standalone-backup.lock").touch()
+    with pytest.raises(PermissionError, match="selection_missing_for_prepared_profile"):
+        migration.selected_backup_namespace("standalone-linux", directory=migration.SELECTION_ROOT)
+    assert migration.selected_backup_namespace("hybrid-linux", directory=migration.SELECTION_ROOT) == "legacy"

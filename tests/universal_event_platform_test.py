@@ -130,6 +130,50 @@ class UniversalEventRepositoryTest(unittest.TestCase):
         value.update(extra)
         return value
 
+    def test_permission_reports_are_deduplicated_and_admin_scoped(self):
+        from datetime import datetime, timedelta, timezone
+        from permission_reporting import permission_overview, record_permission_report
+        from monitor.alert_engine import DatabaseAlertEngine
+
+        report = {
+            "policy_version": 1,
+            "scope": "standalone-linux:legacy-backup-create-locks",
+            "status": "divergent",
+            "complete": True,
+            "observed_at": (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat(),
+            "findings": [{
+                "code": "backup_lock_identity_mismatch",
+                "resource": "backup-create-locks/instance-c1.lock",
+                "observed": {"uid": 0, "mode": "0600", "secret": "must-not-leave"},
+                "expected": {"uid": 995, "mode": "0600"},
+            }],
+        }
+        engine = DatabaseAlertEngine(self.backend)
+        engine._initialize_cursor()
+        self.assertTrue(record_permission_report(self.backend, "agent-c1", report))
+        self.assertFalse(record_permission_report(self.backend, "agent-c1", report))
+        events = engine._events(10)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(engine.evaluate(events[0])["action"], "OPEN")
+        self.assertEqual(engine.evaluate(events[0])["action"], "UNCHANGED")
+        untrusted = dict(events[0], source="agent.runtime")
+        self.assertIsNone(engine.evaluate(untrusted))
+        with self.assertRaises(PermissionError):
+            permission_overview(self.backend, {"role": "customer"})
+        overview = permission_overview(self.backend, {"role": "admin"})
+        agent = next(item for item in overview["agents"] if item["id"] == "agent-c1")
+        self.assertEqual(agent["status"], "unknown")
+        self.assertNotIn("secret", agent["report"]["findings"][0]["observed"])
+        self.assertEqual(agent["report"]["findings"][0]["occurrences"], 1)
+
+        recovered = dict(report, status="consistent", findings=[],
+                         observed_at=datetime.now(timezone.utc).isoformat(),
+                         validated_repairs=["backup-create-locks/instance-c1.lock"])
+        self.assertTrue(record_permission_report(self.backend, "agent-c1", recovered))
+        recovery = next(item for item in engine._events(10)
+                        if item["event_type"] == "PERMISSION_POLICY_RECOVERY")
+        self.assertEqual(engine.evaluate(recovery)["state"], "RESOLVED")
+
     def test_publish_is_idempotent_and_filterable(self):
         event = normalize_event({
             "event_id": "controller-event",

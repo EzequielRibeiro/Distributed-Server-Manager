@@ -25,6 +25,7 @@ from instance_workspace_repository import InstanceWorkspaceRepository
 from observability_repository import ObservabilityRepository
 from server_update_repository import ServerUpdateRepository
 from universal_event_repository import UniversalEventRepository
+from permission_reporting import normalize_permission_report, record_permission_report
 from alert_repository import AlertSession,dialect_for_backend
 
 HOST_IDENTITY_METADATA_KEY = "capivara_host_identity_v1"
@@ -83,9 +84,9 @@ def _telemetry_from_heartbeat(body):
  runtime=body.get("instance_runtime_metrics")
  if isinstance(runtime,dict) and isinstance(runtime.get("telemetry"),dict):return dict(runtime["telemetry"])
  return None
-def _store_agent_metadata(agent_id,body,*,backend):
+def _store_agent_metadata(agent_id,body,*,backend,permissions_reported=None):
  logs=body.get("agent_logs");safe_logs=[str(x).replace("\x00","")[:2000] for x in logs[-200:] if isinstance(x,str)] if isinstance(logs,list) else None;telemetry=_telemetry_from_heartbeat(body);instance_telemetry=body.get("instance_telemetry") if isinstance(body.get("instance_telemetry"),list) else None;console_state=body.get("instance_console_state") if isinstance(body.get("instance_console_state"),list) else None
- if safe_logs is None and telemetry is None and instance_telemetry is None and console_state is None:return
+ if safe_logs is None and telemetry is None and instance_telemetry is None and console_state is None and permissions_reported is None:return
  dialect=dialect_for_backend(backend);ph=dialect.placeholder
  with backend.transaction() as c:
   s=AlertSession(backend,c)
@@ -100,6 +101,8 @@ def _store_agent_metadata(agent_id,body,*,backend):
     try:metadata=json.loads(str(raw))
     except Exception:metadata={}
    if not isinstance(metadata,dict):metadata={}
+   if permissions_reported is not None:
+    metadata["permission_reporting_supported"]=permissions_reported
    if safe_logs is not None:metadata["recent_logs"]=safe_logs
    if telemetry is not None:metadata["telemetry"]=telemetry
    if instance_telemetry is not None:metadata["instance_telemetry"]=[dict(x) for x in instance_telemetry[-500:] if isinstance(x,dict)]
@@ -225,7 +228,10 @@ def record_agent_heartbeat(authenticated_agent_id,payload,*,backend,root=None):
  body=payload if isinstance(payload,dict) else {};claimed=str(body.get("agent_id") or agent_id).strip()
  if claimed!=agent_id:raise PermissionError("Agent identity mismatch")
  _validate_host_identity(agent_id,body,backend=backend)
- _store_agent_metadata(agent_id,body,backend=backend)
+ permission_report=normalize_permission_report(body.get("permission_integrity"))
+ _store_agent_metadata(agent_id,body,backend=backend,
+                       permissions_reported=None if body.get("result_flush") else permission_report is not None)
+ if permission_report is not None:record_permission_report(backend,agent_id,permission_report)
  network=body.get("network") if isinstance(body.get("network"),dict) else {}
  observation=network.get("public_ipv4_observation") if isinstance(network.get("public_ipv4_observation"),dict) else {}
  if str(observation.get("status") or "")=="observed" and observation.get("public_ipv4"):

@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import grp
+import logging
 import fcntl
 import errno
 import os
@@ -15,6 +16,7 @@ from pathlib import Path
 import pwd
 import re
 import stat
+import time
 
 POLICY_VERSION = 1
 STANDALONE_STATE = Path("/var/lib/capivara-agent")
@@ -143,27 +145,28 @@ def _hybrid_identity(root: Path) -> tuple[int, int]:
     return uid, gid
 
 
+def installed_permission_identity(state: Path, profile: str) -> tuple[int, int]:
+    if backup_profile(state) != profile:
+        raise ValueError("identity_policy_not_yet_supported")
+    if profile == "hybrid-linux":
+        return _hybrid_identity(Path(os.environ.get("CAPIVARA_DSM_ROOT", "/opt/dsm")))
+    uid = pwd.getpwnam("capivara-agent").pw_uid
+    gid = grp.getgrnam("capivara-agent").gr_gid
+    if uid <= 0 or gid <= 0:
+        raise ValueError("unsafe_standalone_identity")
+    return uid, gid
+
+
 def observe_permission_policy() -> dict:
     """Scope the observation to the installed service identity for each profile."""
     state = Path(os.environ.get("CAPIVARA_AGENT_STATE_DIR", str(STANDALONE_STATE)))
-    hybrid = os.environ.get("CAPIVARA_AGENT_MODE") == "hybrid"
-    profile = "hybrid-linux" if hybrid else "standalone-linux"
+    profile = "hybrid-linux" if os.environ.get("CAPIVARA_AGENT_MODE") == "hybrid" else "standalone-linux"
     try:
-        if hybrid:
-            root = Path(os.environ.get("CAPIVARA_DSM_ROOT", "/opt/dsm"))
-            if not root.is_absolute() or state != root / "runtime/hybrid-agent-state":
-                raise ValueError("invalid_hybrid_state")
-            uid, gid = _hybrid_identity(root)
-        else:
-            if state != STANDALONE_STATE:
-                raise ValueError("identity_policy_not_yet_supported")
-            uid = pwd.getpwnam("capivara-agent").pw_uid
-            gid = grp.getgrnam("capivara-agent").gr_gid
+        uid, gid = installed_permission_identity(state, profile)
         from permission_lock_migration import selected_backup_namespace, observe_protected_namespace
         if selected_backup_namespace(profile) == "protected-v1":
             return observe_protected_namespace(profile, service_gid=gid)
-        report = observe_backup_locks(state, agent_uid=uid, agent_gid=gid,
-                                      profile=profile)
+        report = observe_backup_locks(state, agent_uid=uid, agent_gid=gid, profile=profile)
         report["namespace"] = "legacy"
         return report
     except (KeyError, OSError, ValueError, UnicodeError):
@@ -173,6 +176,124 @@ def observe_permission_policy() -> dict:
             "observed_at": datetime.now(timezone.utc).isoformat(),
             "status": "unknown", "complete": False, "checked": 0,
             "reason": reason, "findings": []}
+
+
+_periodic_reports = {}
+
+
+def periodic_permission_report(agent_id: str, *, owned_instances=()) -> dict:
+    """Cache a bounded audit independently of the heartbeat frequency."""
+    try:
+        interval = min(1440, max(5, int(os.environ.get("CAPIVARA_PERMISSION_AUDIT_MINUTES", "60"))))
+    except ValueError:
+        interval = 60
+    now = time.monotonic()
+    cached = _periodic_reports.get(agent_id)
+    if cached and now < cached[0]:
+        return cached[1]
+    report = observe_permission_policy()
+    if owned_instances and os.environ.get("CAPIVARA_PERMISSION_AUTO_REPAIR") == "1":
+        repairs = reconcile_agent_locks(report, owned_instances, apply=True)
+        validated = [item["resource"] for item in repairs if item.get("changed") and item.get("validated")]
+        if validated:
+            report = observe_permission_policy()
+            report["validated_repairs"] = validated
+        for item in repairs:
+            logging.getLogger(__name__).info("permission reconciliation agent=%s receipt=%s", agent_id, item)
+    report["audit_interval_minutes"] = interval
+    _periodic_reports[agent_id] = (now + interval * 60, report)
+    return report
+
+
+def reconcile_legacy_lock(state: Path, profile: str, instance_id: str, *, apply: bool) -> dict:
+    """Reconcile one deterministic service-owned mode drift under its own flock."""
+    from permission_lock_migration import selected_backup_namespace
+    name = instance_id + ".lock"
+    if not LOCK_NAME.fullmatch(name):
+        raise ValueError("unsafe backup lock identifier")
+    uid, gid = installed_permission_identity(state, profile)
+    if uid <= 0 or (os.geteuid(), os.getegid()) != (uid, gid):
+        raise PermissionError("run reconciliation as the installed Agent service identity")
+    if selected_backup_namespace(profile) != "legacy":
+        raise PermissionError("legacy repair is unavailable on the selected namespace")
+    with _open_directory(state / "backup-create-locks") as parent:
+        directory = os.fstat(parent)
+        if (directory.st_uid, directory.st_gid) != (uid, gid) or directory.st_mode & 0o022:
+            raise PermissionError("unsafe backup lock directory")
+        pin = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+        try:
+            before = os.fstat(pin)
+            mode = stat.S_IMODE(before.st_mode)
+            if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size != 0
+                    or (before.st_uid, before.st_gid) != (uid, gid) or mode not in (0o400, 0o640, 0o600)):
+                raise PermissionError("lock metadata requires administrative review")
+            fd = os.open(f"/proc/self/fd/{pin}", os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                token = (before.st_dev, before.st_ino, before.st_ctime_ns)
+                named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                current = os.fstat(fd)
+                if any((item.st_dev, item.st_ino, item.st_ctime_ns) != token for item in (named, current)):
+                    raise PermissionError("backup lock changed during reconciliation")
+                if mode != 0o600 and "system.posix_acl_access" in os.listxattr(fd):
+                    raise PermissionError("backup lock ACL requires administrative review")
+                if apply:
+                    if mode != 0o600:
+                        os.fchmod(fd, 0o600)
+                    try:
+                        os.fsync(fd)
+                        opened = os.open(f"/proc/self/fd/{pin}", os.O_RDWR | os.O_CLOEXEC)
+                        try:
+                            after = os.fstat(opened)
+                            named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                            if (not _lock_metadata_matches(after, uid, gid)
+                                    or (after.st_dev, after.st_ino) != (named.st_dev, named.st_ino)):
+                                raise PermissionError("backup lock verification failed")
+                        finally:
+                            os.close(opened)
+                    except OSError:
+                        if mode != 0o600:
+                            os.fchmod(fd, mode)
+                            os.fsync(fd)
+                        raise
+                    _periodic_reports.clear()
+                return {"resource": "backup-create-locks/" + name, "previous": _metadata(before),
+                        "expected_mode": "0600", "changed": apply and mode != 0o600,
+                        "validated": apply, "eligible": True}
+            finally:
+                os.close(fd)
+        finally:
+            os.close(pin)
+
+
+def reconcile_agent_locks(report, owned_instances, *, apply):
+    """Run a bounded reconciliation of known, owned legacy lock discrepancies."""
+    if report.get("namespace") != "legacy" or not report.get("complete"):
+        return []
+    state = Path(os.environ.get("CAPIVARA_AGENT_STATE_DIR", str(STANDALONE_STATE)))
+    profile = backup_profile(state)
+    if report.get("scope") != f"{profile}:legacy-backup-create-locks":
+        return []
+    owned = set(owned_instances)
+    results = []
+    for entry in report["findings"]:
+        expected = entry.get("expected") or {}
+        observed = entry.get("observed") or {}
+        resource = entry["resource"]
+        instance = resource.removeprefix("backup-create-locks/").removesuffix(".lock")
+        if (entry["code"] != "backup_lock_identity_mismatch" or instance not in owned
+                or observed.get("mode") not in {"0400", "0640"}
+                or observed.get("uid") != expected.get("uid")
+                or observed.get("gid") != expected.get("gid")):
+            continue
+        if len(results) == 16:
+            break
+        try:
+            results.append(reconcile_legacy_lock(state, profile, instance, apply=apply))
+        except (OSError, ValueError):
+            results.append({"resource": resource, "changed": False, "validated": False,
+                            "reason": "reconciliation_blocked"})
+    return results
 
 
 def _lock_metadata_matches(info, uid, gid):
@@ -289,11 +410,7 @@ def backup_create_lock(state_root: Path, instance_id: str, *,
     from permission_lock_migration import selected_backup_namespace, trusted_backup_lock
     profile = backup_profile(state_root)
     if profile and selected_backup_namespace(profile) == "protected-v1":
-        if profile == "standalone-linux":
-            uid = pwd.getpwnam("capivara-agent").pw_uid
-            gid = grp.getgrnam("capivara-agent").gr_gid
-        else:
-            uid, gid = _hybrid_identity(Path(os.environ.get("CAPIVARA_DSM_ROOT", "/opt/dsm")))
+        uid, gid = installed_permission_identity(state_root, profile)
         if uid <= 0 or gid <= 0:
             raise PermissionError("invalid_backup_service_identity")
         if existing_identity is not None:

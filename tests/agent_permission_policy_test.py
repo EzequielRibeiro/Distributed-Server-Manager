@@ -213,6 +213,8 @@ def test_content_activation_preflight_does_not_call_lifecycle(tmp_path, monkeypa
 
 def test_hybrid_resolves_configured_service_identity(tmp_path, monkeypatch):
     import permission_policy as policy
+    import permission_lock_migration as migration
+    monkeypatch.setattr(migration, "selected_backup_namespace", lambda _: "legacy")
     from types import SimpleNamespace
     root = tmp_path / "dsm"
     state = root / "runtime/hybrid-agent-state"
@@ -235,3 +237,43 @@ def test_hybrid_resolves_configured_service_identity(tmp_path, monkeypatch):
     with (config / "dsm.conf").open("a") as f:
         f.write('DSM_USER="duplicate"\n')
     assert policy.observe_permission_policy()["status"] == "unknown"
+
+
+def test_reconcile_service_owned_lock_in_place(locks, monkeypatch):
+    import permission_policy as policy
+    import permission_lock_migration as migration
+    state, directory = locks
+    file = directory / "dayz.lock"
+    file.touch()
+    file.chmod(0o400)
+    before = file.stat()
+    monkeypatch.setattr(policy, "installed_permission_identity", lambda *args: (os.geteuid(), os.getegid()))
+    monkeypatch.setattr(migration, "selected_backup_namespace", lambda _: "legacy")
+    assert policy.reconcile_legacy_lock(state, "standalone-linux", "dayz", apply=False)["eligible"]
+    assert file.stat().st_mode & 0o777 == 0o400
+    result = policy.reconcile_legacy_lock(state, "standalone-linux", "dayz", apply=True)
+    assert result["changed"] and result["validated"]
+    assert file.stat().st_mode & 0o777 == 0o600
+    assert file.stat().st_ino == before.st_ino
+    assert not policy.reconcile_legacy_lock(state, "standalone-linux", "dayz", apply=True)["changed"]
+    os.link(file, directory / "other.lock")
+    with pytest.raises(PermissionError):
+        policy.reconcile_legacy_lock(state, "standalone-linux", "dayz", apply=True)
+
+
+
+def test_content_permission_block_retains_installed_state_and_backs_off(monkeypatch):
+    import content_client
+
+    monkeypatch.setattr(content_client.time, "time", lambda: 1000)
+    monkeypatch.setattr(content_client, "OPERATIONAL_RETRY_SECONDS", 60)
+    previous = {"desired_revision": 2, "desired_checksum": "new", "applied_revision": 1,
+                "applied_checksum": "old", "permission_attempts": 2,
+                "installed_version": "last-good", "managed_path": "/fixture/mod"}
+    report = content_client._content_permission_block(
+        previous, instance_id="dayz", content_id="vpp", revision=2, checksum="new",
+        error=PermissionError("unfinished content transaction detected (.c4-old)"), source={})
+    assert report["applied_revision"] == 1
+    assert report["installed_version"] == "last-good"
+    assert report["readiness"] == "permission_preflight_blocked"
+    assert report["operational_retry_after_epoch"] == 1240

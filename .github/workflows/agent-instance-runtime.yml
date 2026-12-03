@@ -102,6 +102,15 @@ jobs:
             tests/agent_systemd_materializer_regression_test.py \
             -q
 
+      - name: Validate Permission Policy Manager contracts
+        env:
+          DSM_RUNTIME_SECRET_OUTBOX: ${{ runner.temp }}/permission-policy-test-outbox
+        run: |
+          PYTHONPATH=tests:database:core:dashboard python3 -m pytest -q \
+            tests/agent_permission_policy_test.py tests/agent_permission_lock_migration_test.py \
+            tests/agent_permission_metadata_transaction_test.py tests/universal_event_platform_test.py \
+            tests/p8_admin_observability_test.py
+
       - name: Exercise systemd instance-root repair on disposable CI service
         run: sudo --preserve-env=GITHUB_WORKSPACE bash tests/agent_instance_state_systemd_e2e.sh
 

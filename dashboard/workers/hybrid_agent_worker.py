@@ -1064,6 +1064,18 @@ def heartbeat_cycle(root: Path = ROOT, *, backend=None) -> dict[str, Any]:
     )
     _append_hybrid_agent_log(root, message)
     try:
+        from permission_reporting import record_permission_report
+        runtime = _instance_runtime_module(root)
+        from permission_policy import periodic_permission_report
+        owned = ()
+        if os.environ.get("CAPIVARA_PERMISSION_AUTO_REPAIR") == "1":
+            owned = (item["instance_id"] for item in runtime.list_instances(_hybrid_agent_config(root, agent_id))
+                     if item.get("instance_id"))
+        record_permission_report(effective_backend, agent_id,
+                                 periodic_permission_report(agent_id, owned_instances=owned))
+    except Exception:
+        response["permission_report_unavailable"] = True
+    try:
         response["published_log_lines"] = _publish_hybrid_agent_logs(
             effective_backend, root, agent_id
         )
