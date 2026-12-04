@@ -695,7 +695,8 @@ def _prepare_dayz_bind_target(
         fds.append(parent)
         root_stat = os.fstat(parent)
         root_mount = _bind_mount_id(parent)
-        if root_stat.st_uid != uid:
+        if (root_stat.st_uid != uid
+                or root_stat.st_gid not in {agent_account.pw_gid, gid}):
             raise PermissionError("DayZ shared installation is not Agent-owned")
         for index, name in enumerate(parts):
             final = index == len(parts) - 1
@@ -820,9 +821,20 @@ def _prepare_private_state(spec: dict[str, Any], account: pwd.struct_passwd, sto
             optional=bool(item.get("optional", False)),
             overlay=bool(item.get("overlay", False)),
         )
+    # Match the existing shared DayZ ACL boundary. Never extend privileged
+    # target ownership reconciliation to user-managed installations.
+    trusted_dayz = (STATE_DIR / "game-data" / "dayz").resolve()
+    managed_dayz = (
+        str(spec.get("game_id") or "").strip().lower() == "dayz"
+        and working_root.parent == trusted_dayz
+    )
     for item in spec.get("bind_paths", []):
         source = _within(state_root, str(item["source"]), "bind source")
         target = _within(working_root, str(item["target"]), "bind target")
+        if managed_dayz:
+            if Path(str(spec["working_directory"])) != working_root:
+                raise RuntimeError("unsafe DayZ managed installation path")
+            _prepare_dayz_bind_target(working_root, state_root, item, agent_account, agent_group)
         source.mkdir(parents=True, exist_ok=True)
         if dayz_keyring is not None and source == dayz_keyring:
             # Do not transfer ownership to the game's user or replace the
@@ -833,9 +845,7 @@ def _prepare_private_state(spec: dict[str, Any], account: pwd.struct_passwd, sto
         else:
             os.chown(source, account.pw_uid, account.pw_gid)
             os.chmod(source, 0o700)
-        if str(spec.get("game_id") or "").strip().lower() == "dayz":
-            _prepare_dayz_bind_target(working_root, state_root, item, agent_account, agent_group)
-        else:
+        if not managed_dayz:
             target.mkdir(parents=True, exist_ok=True)
 
 

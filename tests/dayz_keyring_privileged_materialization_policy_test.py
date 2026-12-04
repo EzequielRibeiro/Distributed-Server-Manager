@@ -223,3 +223,29 @@ def test_dayz_legacy_empty_root_placeholder_is_repaired_without_source_change(tm
     assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
     assert source.stat().st_uid == private.st_uid
     assert (source / "init.c").read_bytes() == b"private mission"
+
+
+def test_managed_dayz_materializer_routes_keyring_through_bind_policy(tmp_path):
+    storage = tmp_path / "pool"
+    state = storage / "instance"
+    state.mkdir(parents=True)
+    agent_state = tmp_path / "agent"
+    working = agent_state / "game-data" / "dayz" / "serverfiles"
+    working.mkdir(parents=True)
+    binding = {"source": str(state / ".dsm" / "dayz-keys"),
+               "target": str(working / "keys")}
+    spec = {"instance_id": state.name, "game_id": "dayz",
+            "instance_state_root": str(state), "working_directory": str(working),
+            "bind_paths": [binding]}
+    account = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
+    group = SimpleNamespace(gr_gid=os.getgid())
+    with mock.patch.object(materialize_instance, "STATE_DIR", agent_state), \
+         mock.patch.object(materialize_instance.os, "chown"), \
+         mock.patch.object(materialize_instance.pwd, "getpwnam", return_value=account), \
+         mock.patch.object(materialize_instance.grp, "getgrnam", return_value=group), \
+         mock.patch.object(materialize_instance, "_prepare_dayz_bind_target",
+                           wraps=materialize_instance._prepare_dayz_bind_target) as prepare:
+        materialize_instance._prepare_private_state(spec, account, storage)
+        prepare.assert_called_once_with(working, state, binding, account, group)
+    assert _mode(working / "keys") == 0o755
+    assert _mode(state / ".dsm" / "dayz-keys") == 0o755
