@@ -649,6 +649,98 @@ def _prepare_dayz_content_directories(
     finally:
         os.close(root_fd)
 
+
+def _bind_mount_id(fd: int) -> int:
+    """Read the mount identity, including same-device bind mounts."""
+    for line in Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines():
+        if line.startswith("mnt_id:"):
+            return int(line.split(":", 1)[1].strip())
+    raise RuntimeError("DayZ bind target mount identity unavailable")
+
+
+def _prepare_dayz_bind_target(
+    working_root: Path, state_root: Path, binding: dict[str, Any],
+    agent_account: pwd.struct_passwd, agent_group: grp.struct_group,
+) -> None:
+    """Create/repair only canonical empty shared DayZ mount placeholders.
+
+    Existing provider files, private bind sources and mounted directories
+    must never be chowned by this operation.
+    """
+    raw_source = Path(str(binding["source"]))
+    raw_target = Path(str(binding["target"]))
+    if (not raw_source.is_absolute() or not raw_target.is_absolute()
+            or raw_source.resolve() != raw_source
+            or raw_target.resolve() != raw_target
+            or working_root.resolve() != working_root
+            or state_root.resolve() != state_root):
+        raise RuntimeError("unsafe DayZ bind path")
+    try:
+        parts = raw_target.relative_to(working_root).parts
+        source_parts = raw_source.relative_to(state_root).parts
+    except ValueError as exc:
+        raise RuntimeError("DayZ bind path escapes its allowed root") from exc
+    mission = (len(parts) == 2 and parts[0] == "mpmissions"
+               and parts[1] not in {".", ".."}
+               and all(c.isascii() and (c.isalnum() or c in "._-") for c in parts[1])
+               and source_parts == parts)
+    keyring = parts == ("keys",) and source_parts == (".dsm", "dayz-keys")
+    if not (mission or keyring):
+        raise RuntimeError("unapproved DayZ bind target")
+    uid, gid = agent_account.pw_uid, agent_group.gr_gid
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fds = []
+    try:
+        parent = os.open(working_root, flags)
+        fds.append(parent)
+        root_stat = os.fstat(parent)
+        root_mount = _bind_mount_id(parent)
+        if root_stat.st_uid != uid:
+            raise PermissionError("DayZ shared installation is not Agent-owned")
+        for index, name in enumerate(parts):
+            final = index == len(parts) - 1
+            created = False
+            try:
+                child = os.open(name, flags, dir_fd=parent)
+            except FileNotFoundError:
+                # No recursive chown: every newly created directory is
+                # opened by descriptor and provisioned individually.
+                os.mkdir(name, 0o755, dir_fd=parent)
+                created = True
+                child = os.open(name, flags, dir_fd=parent)
+            fds.append(child)
+            info = os.fstat(child)
+            if info.st_dev != root_stat.st_dev or _bind_mount_id(child) != root_mount:
+                raise RuntimeError("DayZ bind target crosses a mount boundary")
+
+            def require_pinned():
+                current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                    raise RuntimeError("DayZ bind target changed during preparation")
+
+            require_pinned()
+            if created:
+                if not stat.S_ISDIR(info.st_mode) or os.listdir(child):
+                    raise RuntimeError("new DayZ bind target is not an empty directory")
+                os.fchown(child, uid, gid)
+                os.fchmod(child, 0o755)
+                require_pinned()
+            elif final and info.st_uid == 0 and info.st_gid == 0 and uid != 0:
+                # Repair the exact legacy root-created, empty 0755
+                # placeholder. Nonempty provider data is never modified.
+                if not os.listdir(child):
+                    if stat.S_IMODE(info.st_mode) != 0o755 or os.listxattr(child):
+                        raise PermissionError("noncanonical DayZ bind placeholder requires review")
+                    os.fchown(child, uid, gid)
+                    require_pinned()
+            elif not final and info.st_uid != uid:
+                raise PermissionError("DayZ bind target parent is not Agent-owned")
+            parent = child
+    finally:
+        for fd in reversed(fds):
+            os.close(fd)
+
+
 def _prepare_private_state(spec: dict[str, Any], account: pwd.struct_passwd, storage_root: Path) -> None:
     raw_root = spec.get("instance_state_root")
     if not raw_root:
@@ -741,7 +833,10 @@ def _prepare_private_state(spec: dict[str, Any], account: pwd.struct_passwd, sto
         else:
             os.chown(source, account.pw_uid, account.pw_gid)
             os.chmod(source, 0o700)
-        target.mkdir(parents=True, exist_ok=True)
+        if str(spec.get("game_id") or "").strip().lower() == "dayz":
+            _prepare_dayz_bind_target(working_root, state_root, item, agent_account, agent_group)
+        else:
+            target.mkdir(parents=True, exist_ok=True)
 
 
 def _sync_private_minecraft_content(spec: dict[str, Any], config: dict[str, Any]) -> list[str]:

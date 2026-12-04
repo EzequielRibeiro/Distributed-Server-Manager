@@ -139,3 +139,87 @@ def test_dayz_workshop_keeps_existing_lowercase_addons(tmp_path):
     assert addons.is_dir() and not addons.is_symlink()
     assert pbo.read_bytes() == b"unchanged"
     assert runtime_alias.is_symlink()
+
+
+def _bind_fixture(tmp_path):
+    working = tmp_path / "serverfiles"
+    state = tmp_path / "instance"
+    working.mkdir()
+    source = state / "mpmissions" / "hardcore.namalsk"
+    source.mkdir(parents=True)
+    (source / "init.c").write_bytes(b"private mission")
+    target = working / "mpmissions" / "hardcore.namalsk"
+    binding = {"source": str(source), "target": str(target)}
+    account = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
+    group = SimpleNamespace(gr_gid=os.getgid())
+    return working, state, source, target, binding, account, group
+
+
+def test_dayz_bind_target_created_with_agent_access_and_idempotent(tmp_path):
+    working, state, source, target, binding, account, group = _bind_fixture(tmp_path)
+    original = source.stat()
+    materialize_instance._prepare_dayz_bind_target(working, state, binding, account, group)
+    inode = target.stat().st_ino
+    assert _mode(target) == 0o755
+    assert (target.stat().st_uid, target.stat().st_gid) == (account.pw_uid, group.gr_gid)
+    assert os.access(target, os.R_OK | os.W_OK | os.X_OK)
+    materialize_instance._prepare_dayz_bind_target(working, state, binding, account, group)
+    assert target.stat().st_ino == inode
+    assert source.stat().st_ino == original.st_ino
+    assert _mode(source) == stat.S_IMODE(original.st_mode)
+    assert (source / "init.c").read_bytes() == b"private mission"
+
+
+def test_dayz_bind_target_does_not_reown_provider_payload(tmp_path):
+    working, state, source, target, binding, account, group = _bind_fixture(tmp_path)
+    target.mkdir(parents=True)
+    (target / "init.c").write_bytes(b"provider mission")
+    with mock.patch.object(materialize_instance.os, "fchown") as chown:
+        materialize_instance._prepare_dayz_bind_target(working, state, binding, account, group)
+    chown.assert_not_called()
+    assert (target / "init.c").read_bytes() == b"provider mission"
+
+
+def test_dayz_bind_target_rejects_symlink(tmp_path):
+    working, state, source, target, binding, account, group = _bind_fixture(tmp_path)
+    target.parent.mkdir()
+    target.symlink_to(source, target_is_directory=True)
+    with pytest.raises(RuntimeError, match="unsafe DayZ bind path"):
+        materialize_instance._prepare_dayz_bind_target(working, state, binding, account, group)
+
+
+def test_dayz_bind_target_rejects_wrong_pair(tmp_path):
+    working, state, source, target, binding, account, group = _bind_fixture(tmp_path)
+    binding["target"] = str(working / "keys")
+    with pytest.raises(RuntimeError, match="unapproved"):
+        materialize_instance._prepare_dayz_bind_target(working, state, binding, account, group)
+    assert not (working / "keys").exists()
+
+
+def test_dayz_bind_target_rejects_same_device_mount(tmp_path):
+    working, state, source, target, binding, account, group = _bind_fixture(tmp_path)
+    target.mkdir(parents=True)
+    with mock.patch.object(materialize_instance, "_bind_mount_id", side_effect=[10, 10, 11]), \
+         mock.patch.object(materialize_instance.os, "fchown") as chown:
+        with pytest.raises(RuntimeError, match="mount boundary"):
+            materialize_instance._prepare_dayz_bind_target(working, state, binding, account, group)
+    chown.assert_not_called()
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="real ownership regression requires isolated root fixture")
+def test_dayz_legacy_empty_root_placeholder_is_repaired_without_source_change(tmp_path):
+    working, state, source, target, binding, account, group = _bind_fixture(tmp_path)
+    account = SimpleNamespace(pw_uid=12345, pw_gid=12345)
+    group = SimpleNamespace(gr_gid=12345)
+    target.mkdir(parents=True)
+    target.chmod(0o755)
+    os.chown(working, account.pw_uid, group.gr_gid)
+    os.chown(target.parent, account.pw_uid, group.gr_gid)
+    before = target.stat()
+    private = source.stat()
+    materialize_instance._prepare_dayz_bind_target(working, state, binding, account, group)
+    after = target.stat()
+    assert (after.st_uid, after.st_gid, stat.S_IMODE(after.st_mode)) == (12345, 12345, 0o755)
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    assert source.stat().st_uid == private.st_uid
+    assert (source / "init.c").read_bytes() == b"private mission"
