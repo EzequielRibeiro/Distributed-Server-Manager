@@ -61,6 +61,7 @@ on:
       - 'tests/dayz_community_mission_ingest_test.py'
       - 'tests/customer_dayz_upload_dependencies_test.py'
       - 'tests/customer_dayz_community_map_flow.test.js'
+      - 'tests/customer_content_install_feedback.test.js'
       - 'dashboard/customer_dayz_http.py'
       - 'dashboard/web/customer-dayz.js'
       - 'tests/content_provider_*'
@@ -85,7 +86,9 @@ jobs:
           python3 tests/dayz_map_agent_reconciliation_sandbox_test.py -q
           python3 tests/dayz_community_mission_ingest_test.py -q
           python3 tests/customer_dayz_upload_dependencies_test.py -q
-          node --test tests/customer_dayz_community_map_flow.test.js
+          node --test tests/customer_dayz_community_map_flow.test.js tests/customer_content_install_feedback.test.js
+      - name: Exercise real pinned YARA-X with managed DayZ alias
+        run: sudo env CAPIVARA_REAL_YARAX_TEST=1 python3 -m unittest -v tests.universal_content_security_test.UniversalContentSecurityTest.test_real_managed_dayz_alias_yarax
       - name: Test Steam Workshop Controller detector
         run: python3 -m unittest -v tests/steam_workshop_controller_detector_test.py
       - name: Test Universal Content E2E on Linux

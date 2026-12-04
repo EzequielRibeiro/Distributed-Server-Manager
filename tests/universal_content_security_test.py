@@ -158,4 +158,47 @@ class UniversalContentSecurityTest(unittest.TestCase):
      self.assertEqual(module.scan_content(target,context=ctx,managed_record=record)["security_state"],"blocked")
      runner.assert_not_called()
 
+ @unittest.skipUnless(os.environ.get("CAPIVARA_REAL_YARAX_TEST")=="1","real engine integration is enabled explicitly in CI")
+ def test_real_managed_dayz_alias_yarax(self):
+  import sys
+  from types import SimpleNamespace
+  self.assertEqual(os.geteuid(),0,"real root-owned alias fixture requires isolated root CI")
+  with tempfile.TemporaryDirectory() as td:
+   root=Path(td);rules=root/"rules";rules.mkdir()
+   (rules/"test.yar").write_text('rule capivara_test_marker : malware { strings: $marker = "CAPIVARA_SAFE_TEST_MARKER_1181" condition: $marker }\n')
+   instance=root/"instance";cid="steam-workshop:2289456201";target=instance/"content"/"workshop"/cid
+   (target/"Addons").mkdir(parents=True);pbo=target/"Addons"/"payload.pbo";pbo.write_bytes(b"benign fixture");meta=target/"meta.cpp";meta.write_text("benign metadata")
+   alias=target/"addons";alias.symlink_to("Addons",target_is_directory=True)
+   self.assertEqual(alias.lstat().st_uid,0)
+   record={"instance_id":"instance","content_id":cid,"game_id":"dayz","provider":"steam-workshop","content_type":"workshop","target":"workshop/"+cid,"managed_path":str(target),"applied_revision":1,"applied_checksum":"a"*64,"installed_version":"1","applied_security_state":"clean"}
+   ctx={"instance_id":"instance","content_id":cid,"game_id":"dayz","provider":"steam-workshop","agent_id":"agent"}
+   local={"instance_id":"instance","agent_id":"agent","game_id":"dayz","instance_state_root":str(instance)}
+   env={"CAPIVARA_AGENT_STATE_DIR":str(root/"state"),"CAPIVARA_YARAX_BIN":"","CAPIVARA_YARAX_RULES_PATH":str(rules)}
+   with patch.dict(os.environ,env,clear=False):
+    engine=load(ROOT/"agents/linux/runtime/security_yarax.py","real_managed_engine_1181")
+    self.assertEqual(engine.VERSION,"1.20.0")
+    installed=engine.install()
+    self.assertTrue(installed["functional"],installed)
+    with patch.dict(sys.modules,{"security_yarax":engine,"instance_runtime":SimpleNamespace(get_instance=lambda iid:local)}):
+     module=load(ROOT/"agents/linux/runtime/content_security.py","real_content_security_1181")
+     self.assertTrue(module.scanner_status()["engine_managed"])
+     clean=module.scan_content(target,context=ctx,managed_record=record)
+     self.assertEqual(clean["security_state"],"clean",clean)
+     self.assertEqual(clean["engine_version"],"1.20.0")
+     strict=module.scan_content(target,context=ctx)
+     self.assertEqual(strict["security_state"],"blocked",strict)
+     self.assertEqual(strict["matches"],[])
+     for physical,relative in ((pbo,"Addons/payload.pbo"),(meta,"meta.cpp")):
+      original=physical.read_bytes();physical.write_bytes(b"CAPIVARA_SAFE_TEST_MARKER_1181")
+      detected=module.scan_content(target,context=ctx,managed_record=record)
+      self.assertEqual(detected["security_state"],"blocked",detected)
+      self.assertEqual(detected["reason"],"YARA-X matched content")
+      self.assertIn(relative,[m["relative_path"] for m in detected["matches"]])
+      physical.write_bytes(original)
+     extra=target/"extra";extra.symlink_to("Addons",target_is_directory=True)
+     structural=module.scan_content(target,context=ctx,managed_record=record)
+     self.assertEqual(structural["security_state"],"blocked",structural)
+     self.assertEqual(structural["matches"],[])
+     self.assertNotEqual(structural["reason"],"YARA-X matched content")
+
 if __name__=='__main__':unittest.main()
