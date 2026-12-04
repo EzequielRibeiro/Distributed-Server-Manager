@@ -78,4 +78,60 @@ class UniversalContentSecurityTest(unittest.TestCase):
     self.assertIsNone(module._entry({**base,"status":"security_blocked","security_state":"blocked","applied_security_state":"unscanned"}))
     self.assertIsNone(module._entry({**base,"status":"security_blocked","security_state":"blocked","applied_revision":None,"applied_checksum":None}))
 
+
+ def test_managed_dayz_alias_revalidates_every_physical_file(self):
+  import sys
+  from types import SimpleNamespace
+  from unittest.mock import Mock
+  with tempfile.TemporaryDirectory() as td:
+   root=Path(td);binary,rules=self.fake_scanner(root);instance=root/"instance";cid="steam-workshop:2289456201";target=instance/"content"/"workshop"/cid
+   (target/"Addons").mkdir(parents=True);pbo=target/"Addons"/"payload.pbo";pbo.write_bytes(b"payload");meta=target/"meta.cpp";meta.write_text("metadata");alias=target/"addons";alias.symlink_to("Addons",target_is_directory=True)
+   record={"instance_id":"instance","content_id":cid,"game_id":"dayz","provider":"steam-workshop","content_type":"workshop","target":"workshop/"+cid,"managed_path":str(target),"applied_revision":1,"applied_checksum":"a"*64,"installed_version":"1","applied_security_state":"clean"}
+   ctx={"instance_id":"instance","content_id":cid,"game_id":"dayz","provider":"steam-workshop","agent_id":"agent"}
+   local={"instance_id":"instance","agent_id":"agent","game_id":"dayz","instance_state_root":str(instance)}
+   env={"CAPIVARA_AGENT_STATE_DIR":str(root/"state"),"CAPIVARA_YARAX_BIN":str(binary),"CAPIVARA_YARAX_RULES_PATH":str(rules)}
+   with patch.dict(os.environ,env,clear=False),patch.dict(sys.modules,{"instance_runtime":SimpleNamespace(get_instance=lambda iid:local)}):
+    module=load(ROOT/"agents/linux/runtime/content_security.py",f"u7_managed_{id(self)}")
+    original_lstat=Path.lstat
+    def lstat(path,*args,**kwargs):
+     info=original_lstat(path,*args,**kwargs)
+     # Simulate only the privileged materializer's root-owned alias.
+     if path==alias:
+      from types import SimpleNamespace
+      fields={k:getattr(info,k) for k in ("st_dev","st_ino","st_mode","st_uid","st_gid","st_nlink","st_size","st_mtime_ns","st_ctime_ns")}
+      fields["st_uid"]=0
+      return SimpleNamespace(**fields)
+     return info
+    observed=[]
+    def scan(args,**kwargs):
+     self.assertIn("--scan-list",args)
+     files=Path(args[-1]).read_text().splitlines()
+     self.assertEqual(set(files),{str(pbo),str(meta)})
+     observed.extend(files)
+     return SimpleNamespace(returncode=0,stderr="",stdout="\n".join(json.dumps({"path":f,"rules":[]}) for f in files))
+    with patch.object(Path,"lstat",lstat),patch.object(module.subprocess,"run",side_effect=scan):
+     self.assertEqual(module.scan_content(target,context=ctx,managed_record=record)["security_state"],"clean")
+     self.assertEqual(set(observed),{str(pbo),str(meta)})
+    with patch.object(module.subprocess,"run") as runner:
+     self.assertEqual(module.scan_content(target,context=ctx)["security_state"],"blocked")
+     runner.assert_not_called()
+    # Missing output for a physical file may not be treated as clean.
+    with patch.object(Path,"lstat",lstat),patch.object(module.subprocess,"run",return_value=SimpleNamespace(returncode=0,stderr="",stdout=json.dumps({"path":str(meta),"rules":[]}))):
+     self.assertEqual(module.scan_content(target,context=ctx,managed_record=record)["security_state"],"scan_failed")
+    # A real rule match on Addons must still block.
+    output="\n".join([json.dumps({"path":str(meta),"rules":[]}),json.dumps({"path":str(pbo),"rules":[{"identifier":"test","tags":["malware"]}]})])
+    with patch.object(Path,"lstat",lstat),patch.object(module.subprocess,"run",return_value=SimpleNamespace(returncode=0,stderr="",stdout=output)):
+     verdict=module.scan_content(target,context=ctx,managed_record=record)
+     self.assertEqual(verdict["security_state"],"blocked");self.assertEqual(verdict["matches"][0]["relative_path"],"Addons/payload.pbo")
+    # Additional links and links to outside the approved sibling remain blocked.
+    outside=root/"outside";outside.mkdir()
+    extra=target/"escape";extra.symlink_to(outside,target_is_directory=True)
+    with patch.object(Path,"lstat",lstat),patch.object(module.subprocess,"run") as runner:
+     self.assertEqual(module.scan_content(target,context=ctx,managed_record=record)["security_state"],"blocked")
+     runner.assert_not_called()
+    extra.unlink();alias.unlink();alias.symlink_to(outside,target_is_directory=True)
+    with patch.object(Path,"lstat",lstat),patch.object(module.subprocess,"run") as runner:
+     self.assertEqual(module.scan_content(target,context=ctx,managed_record=record)["security_state"],"blocked")
+     runner.assert_not_called()
+
 if __name__=='__main__':unittest.main()

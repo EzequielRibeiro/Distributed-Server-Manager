@@ -382,7 +382,8 @@ def _apply(config,cmd):
  try:
   desired=str(cmd.get("desired_state") or "installed");security={"security_state":"clean","engine":"none","policy_version":1,"reason":None,"matches":[]}
   if desired=="absent":path=_remove(config,cmd)
-  elif _reuse_installed(config,previous,cmd,source_meta):path=str(previous.get("managed_path"));security=require_clean(Path(path),context=_security_context(config,cmd))
+  elif _reuse_installed(config,previous,cmd,source_meta):
+   path=str(previous.get("managed_path"));security=require_clean(Path(path),context=_security_context(config,cmd),managed_record=previous)
   else:path,security=_install(config,cmd)
   report={"instance_id":iid,"content_id":cid,"desired_revision":revision,"applied_revision":revision,"desired_checksum":checksum,"applied_checksum":checksum,"status":"applied","installed_version":None if desired=="absent" else str(cmd.get("version") or "latest"),"managed_path":path,"last_error":None,"readiness":"healthy","security_state":str(security.get("security_state") or "clean"),"applied_security_state":str(security.get("security_state") or "clean"),"security_policy_version":1,"security":{"engine":security.get("engine"),"matches":security.get("matches") or []},**source_meta}
  except ContentPermissionPreflightError as exc:
