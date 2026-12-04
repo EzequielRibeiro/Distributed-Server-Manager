@@ -1126,116 +1126,76 @@ def _sync_working_file_copies(spec: dict[str, Any]) -> list[dict[str, Any]]:
     return results
 
 
-def _ensure_dayz_addons_case_alias(source: Path) -> bool:
-    """Make a managed Workshop mod's addons visible to case-sensitive DayZ.
+def _dayz_projection_inactive(spec: dict[str, Any]) -> bool:
+    """No projection mutation while a game or a pending start owns the unit."""
+    from adapters.systemd import unit_for_instance
 
-    Steam Workshop revisions may ship with Addons/ instead of addons/. Create
-    only a relative alias inside the validated instance-owned mod root; never
-    rename, overwrite or copy PBOs, and fail closed on ambiguous/suspicious
-    existing entries.
-    """
-    lower = source / "addons"
-    if lower.is_symlink():
-        linked = os.readlink(lower)
-        if (Path(linked).name != linked or linked == "addons"
-                or linked.casefold() != "addons"
-                or not (source / linked).is_dir()
-                or (source / linked).is_symlink()):
-            raise RuntimeError("unsafe DayZ addons case alias")
-        return False
-    if lower.exists():
-        if not lower.is_dir():
-            raise RuntimeError("DayZ addons path is not a directory")
-        return False
-    candidates = [
-        child for child in source.iterdir()
-        if child.name.casefold() == "addons" and child.name != "addons"
-    ]
-    if any(child.is_symlink() or not child.is_dir() for child in candidates):
-        raise RuntimeError("unsafe DayZ addons directory")
-    if len(candidates) > 1:
-        raise RuntimeError("ambiguous DayZ addons directory casing")
-    if not candidates:
-        return False
-    lower.symlink_to(candidates[0].name, target_is_directory=True)
-    return True
+    completed = subprocess.run(
+        ["systemctl", "show", unit_for_instance(spec), "--property=LoadState",
+         "--property=ActiveState", "--property=MainPID", "--property=Job", "--no-pager"],
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    props = dict(line.split("=", 1) for line in completed.stdout.splitlines() if "=" in line)
+    return (completed.returncode == 0
+            and props.get("LoadState") in {"loaded", "not-found"}
+            and props.get("ActiveState") in {"inactive", "failed"}
+            and props.get("MainPID") == "0"
+            and props.get("Job", "0") in {"0", ""})
 
 
-def _sync_dayz_mod_aliases(spec: dict[str, Any]) -> list[dict[str, Any]]:
-    aliases = spec.get("content_dayz_mod_aliases") or []
-    if not isinstance(aliases, list):
-        raise RuntimeError("invalid DayZ mod alias projection")
-    if str(spec.get("game_id") or "").strip().lower() != "dayz":
+def _reconcile_dayz_mod_projection(spec: dict[str, Any], config: dict[str, Any], *, remove=False):
+    from dayz_mod_projection import is_dayz, prepare_mod_projection, sync_working_aliases, workshop_aliases
+
+    if not is_dayz(spec):
+        return []
+    aliases = workshop_aliases(spec)
+    pool = _instance_storage_root(config, spec.get("storage_pool_id"))
+    if Path(str(spec.get("instance_state_root") or "")) != pool / spec["instance_id"]:
         if aliases:
-            raise RuntimeError("DayZ mod aliases cannot be applied to another game")
+            raise RuntimeError("DayZ Workshop projection requires canonical instance storage")
         return []
-
-    working_root = Path(str(spec["working_directory"])).resolve()
-    state_root = Path(str(spec.get("instance_state_root") or "")).resolve()
-    content_root = (state_root / "content").resolve()
-    instance_id = str(spec["instance_id"])
-    prefix = f"@dsm-{instance_id}-"
-    desired: dict[str, Path] = {}
-
-    for item in aliases:
-        if not isinstance(item, dict):
-            raise RuntimeError("invalid DayZ mod alias entry")
-        alias = str(item.get("alias") or "")
-        if not alias.startswith(prefix) or not alias[len(prefix):].isdigit():
-            raise RuntimeError("invalid DayZ mod alias name")
-        source_raw = Path(str(item.get("source") or ""))
-        if not source_raw.is_absolute() or source_raw.is_symlink():
-            raise RuntimeError("invalid DayZ mod alias source")
-        source = source_raw.resolve()
-        try:
-            source.relative_to(content_root)
-        except ValueError as exc:
-            raise RuntimeError("DayZ mod alias source escapes instance content") from exc
-        if not source.is_dir():
-            raise RuntimeError("DayZ mod alias source is unavailable")
-        _ensure_dayz_addons_case_alias(source)
-        target = working_root / alias
-        if str(item.get("target") or "") != str(target):
-            raise RuntimeError("DayZ mod alias target mismatch")
-        desired[alias] = source
-
-    for target in working_root.glob(prefix + "*"):
-        if target.name in desired:
-            continue
-        if not target.is_symlink():
-            raise RuntimeError(f"refusing to remove non-Capivara DayZ alias: {target.name}")
-        target.unlink()
-
-    results: list[dict[str, Any]] = []
-    for alias, source in sorted(desired.items()):
-        target = working_root / alias
-        changed = False
-        if target.is_symlink():
-            current = (target.parent / os.readlink(target)).resolve()
-            if current != source:
-                target.unlink()
-                changed = True
-        elif target.exists():
-            raise RuntimeError(f"DayZ alias target is not a symlink: {alias}")
-        if not target.exists() and not target.is_symlink():
-            target.symlink_to(source, target_is_directory=True)
-            changed = True
-        results.append({"alias": alias, "source": str(source), "target": str(target), "changed": changed})
-    return results
-
-
-def _remove_dayz_mod_aliases(spec: dict[str, Any]) -> list[str]:
-    if str(spec.get("game_id") or "").strip().lower() != "dayz":
-        return []
-    working_root = Path(str(spec["working_directory"])).resolve()
+    from dayz_mod_projection import projection_root
+    projection = projection_root(spec)
     prefix = f"@dsm-{spec['instance_id']}-"
-    removed: list[str] = []
-    for target in working_root.glob(prefix + "*"):
-        if not target.is_symlink():
-            raise RuntimeError(f"refusing to remove non-Capivara DayZ alias: {target.name}")
-        target.unlink()
-        removed.append(str(target))
-    return removed
+    working = Path(spec["working_directory"])
+    legacy_aliases = any(
+        item.name.startswith(prefix) and item.name[len(prefix):].isdigit()
+        for item in working.iterdir()
+    ) if working.is_dir() else False
+    if not (aliases or projection.exists() or projection.is_symlink() or legacy_aliases):
+        return []
+    if not _dayz_projection_inactive(spec):
+        raise RuntimeError("DayZ projection changes require an inactive instance")
+    if aliases and not remove:
+        if spec.get("user") != _DEFAULT_RUNTIME_USER:
+            raise RuntimeError("DayZ Workshop projection requires the dedicated runtime identity")
+        agent = pwd.getpwnam(os.environ.get("CAPIVARA_AGENT_RESULT_USER") or "capivara-agent")
+        prepare_mod_projection(spec, pool, agent.pw_uid)
+    return sync_working_aliases(spec, remove=remove)
+
+
+def _cleanup_dayz_mod_projection(spec: dict[str, Any], config: dict[str, Any], *, remove=False):
+    from dayz_mod_projection import is_dayz, projection_root, prune_projection
+    from adapters.systemd import unit_for_instance
+
+    if not is_dayz(spec):
+        return
+    pool = _instance_storage_root(config, spec.get("storage_pool_id"))
+    if Path(str(spec.get("instance_state_root") or "")) != pool / spec["instance_id"]:
+        return
+    root = projection_root(spec)
+    if not root.exists() and not root.is_symlink():
+        return
+    if not remove:
+        # Old source generations may still be mounted by a running game.
+        result = subprocess.run(
+            ["systemctl", "show", unit_for_instance(spec), "--property=ActiveState", "--value"],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+        if result.returncode or result.stdout.strip() not in {"inactive", "failed"}:
+            return
+    agent = pwd.getpwnam(os.environ.get("CAPIVARA_AGENT_RESULT_USER") or "capivara-agent")
+    prune_projection(spec, pool, agent.pw_uid, remove=remove)
 
 
 def _verify_tree(source: Path, target: Path) -> tuple[int, int]:
@@ -1610,7 +1570,7 @@ def run(instance_id: str) -> dict[str, Any]:
     materializer = resolve_materializer(spec)
     templates: list[Any] = []
     working_file_copies: list[dict[str, Any]] = []
-    dayz_mod_aliases: list[dict[str, Any]] = []
+    dayz_mod_aliases: list[str] = []
     removed_dayz_mod_aliases: list[str] = []
     content_files: list[str] = []
     if (action in {"minecraft-serverpack-prepare-inputs", "minecraft-serverpack-build-candidate"}
@@ -1618,11 +1578,14 @@ def run(instance_id: str) -> dict[str, Any]:
                 and request.get("phase") in {"prepare", "switch", "recover", "archive-committed"})):
         _serverpack_require_inactive(instance_id)
     if action == "apply":
+        if str(spec.get("game_id") or "").lower() == "dayz" and spec.get("content_dayz_mod_aliases"):
+            if not _dayz_projection_inactive(spec):
+                raise RuntimeError("DayZ projection materialization deferred until instance stops")
         _ensure_runtime_identity(spec, config)
         _ensure_dayz_runtime_root_acl(spec)
         _normalize_dayz_dlc_ownership(spec)
         working_file_copies = _sync_working_file_copies(spec)
-        dayz_mod_aliases = _sync_dayz_mod_aliases(spec)
+        dayz_mod_aliases = _reconcile_dayz_mod_projection(spec, config)
         templates = materialize_templates(spec)
         templates.extend(materialize_network_properties(spec))
         game_id = str(spec.get("game_id") or "").lower()
@@ -1638,6 +1601,7 @@ def run(instance_id: str) -> dict[str, Any]:
         ).lower().startswith("minecraft.java."):
             content_files = _sync_private_minecraft_content(spec, config)
         operation = materializer.apply(spec)
+        _cleanup_dayz_mod_projection(spec, config)
     elif action == "prepare-dayz-customer-read-access":
         operation = _prepare_dayz_customer_read_access(spec, config, str(request.get("relative_path") or ""))
     elif action == "apply-dayz-battleye":
@@ -1645,10 +1609,17 @@ def run(instance_id: str) -> dict[str, Any]:
     elif action == "repair-dayz-dlc-ownership":
         if str(spec.get("game_id") or "").lower() != "dayz":
             raise RuntimeError("DayZ DLC repair requires a DayZ instance")
+        if spec.get("content_dayz_mod_aliases") and not _dayz_projection_inactive(spec):
+            raise RuntimeError("DayZ projection repair requires an inactive instance")
         root_acl_checked = _ensure_dayz_runtime_root_acl(spec)
         updated = _normalize_dayz_dlc_ownership(spec)
-        operation = {"action": action, "changed": updated > 0, "updated_paths": updated,
-                     "runtime_root_acl_checked": root_acl_checked}
+        dayz_mod_aliases = _reconcile_dayz_mod_projection(spec, config)
+        unit_changed = False
+        if spec.get("content_dayz_mod_aliases"):
+            unit_changed = bool(materializer.apply(spec).get("changed"))
+        _cleanup_dayz_mod_projection(spec, config)
+        operation = {"action": action, "changed": updated > 0 or unit_changed or bool(dayz_mod_aliases),
+                     "updated_paths": updated, "runtime_root_acl_checked": root_acl_checked}
     elif action == "sync-minecraft-content":
         installed = materializer.inspect(spec)
         if not installed.get("exists") or not installed.get("owned"):
@@ -1657,7 +1628,8 @@ def run(instance_id: str) -> dict[str, Any]:
         operation = {"action": action, "changed": bool(content_files), "content_files": content_files}
     elif action == "remove":
         operation = materializer.remove(spec)
-        removed_dayz_mod_aliases = _remove_dayz_mod_aliases(spec)
+        removed_dayz_mod_aliases = _reconcile_dayz_mod_projection(spec, config, remove=True)
+        _cleanup_dayz_mod_projection(spec, config, remove=True)
         private_state_cleanup = _remove_instance_private_state(spec, config)
         operation = {**operation, "private_state_cleanup": private_state_cleanup}
     elif action == "minecraft-serverpack-prepare-inputs":

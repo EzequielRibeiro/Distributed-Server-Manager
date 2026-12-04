@@ -5,6 +5,7 @@ import hashlib, json, os, pwd, re, stat, subprocess
 from pathlib import Path
 from typing import Any,Callable
 from adapters.systemd import unit_for_instance
+from dayz_mod_projection import ProjectionUnavailable, mount_entries
 from runtime_secret_store import RuntimeSecretError,credential_path
 from .base import InstanceRuntimeMaterializer,MaterializerError
 from .instance_state_access import reconcile_instance_root_traversal
@@ -223,6 +224,14 @@ def render_unit(spec, *, pinned_supervisor_preview=None):
   ])
  for binding in spec.get("bind_paths",[]):lines.append(f"BindPaths={_bind_path(binding['source'],binding['target'])}")
  for binding in spec.get("runtime_bind_paths",[]):lines.append(f"BindPaths={_bind_path(binding['source'],binding['target'])}")
+ entries=mount_entries(spec)
+ if entries:
+  account=pwd.getpwnam(str(spec["user"]))
+  for target,children in entries:
+   options=f"rw,nosuid,nodev,noexec,mode=0700,uid={account.pw_uid},gid={account.pw_gid},size=4M"
+   lines.append(f"TemporaryFileSystem={_quote(f'{target}:{options}')}")
+   for source,destination in children:
+    lines.append(f"BindReadOnlyPaths={_quote(f'{source}:{destination}')}")
  for hidden in spec.get("inaccessible_content_paths", []):
   root=Path(_working_directory(spec["working_directory"]))
   candidate=Path(_working_directory(hidden))
@@ -355,7 +364,9 @@ class SystemdMaterializer(InstanceRuntimeMaterializer):
   try:content=path.read_text(encoding="utf-8")
   except FileNotFoundError:return {"materializer":self.name,"unit":path.name,"path":str(path),"exists":False,"owned":False,"matches":False}
   except OSError as exc:raise MaterializerError(str(exc)) from exc
-  expected=render_unit(spec);return {"materializer":self.name,"unit":path.name,"path":str(path),"exists":True,"owned":_owned_content(content,spec),"matches":content==expected}
+  try:expected=render_unit(spec)
+  except ProjectionUnavailable:expected=None
+  return {"materializer":self.name,"unit":path.name,"path":str(path),"exists":True,"owned":_owned_content(content,spec),"matches":content==expected}
  def _reload(self):
   code,stdout,stderr=self.runner(["systemctl","daemon-reload"],30)
   if code!=0:raise MaterializerError((stderr or stdout or "systemctl daemon-reload failed")[:2000])

@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import fnmatch
+import grp
+import pwd
 import hashlib
 import json
 import os
@@ -472,26 +474,56 @@ def _validate_manifest(record, manifest):
 
 
 
-def _preserve_restored_owner(stage: Path, original: Path, aliases: set[Path] | frozenset[Path] = frozenset()) -> None:
-    """Restore the instance owner's UID/GID before activating a root-staged tree."""
+def _preserve_restored_owner(
+    stage: Path, original: Path,
+    aliases: set[Path] | frozenset[Path] = frozenset(), *, record: dict | None = None,
+) -> None:
+    """Restore instance ownership without handing managed DayZ content to the game."""
     if os.geteuid() != 0:
         return
     owner = original.stat()
-    pending = [stage]
+    managed = None
+    if (record or {}).get("game_id") == "dayz" and (stage / "content").exists():
+        state = Path(str(record.get("instance_state_root") or ""))
+        if not state.is_absolute() or state != original:
+            raise RuntimeError("DayZ restore content requires the canonical instance root")
+        agent = pwd.getpwnam(os.environ.get("CAPIVARA_AGENT_RESULT_USER") or "capivara-agent")
+        group = grp.getgrnam("capivara-agent")
+        runtime = pwd.getpwnam("capivara-instance")
+        if agent.pw_uid in {0, runtime.pw_uid} or owner.st_uid != runtime.pw_uid:
+            raise RuntimeError("DayZ restore requires separate Agent and runtime identities")
+        managed = (agent.pw_uid, group.gr_gid)
+    os.chmod(stage, 0o700)
+    pending = list(stage.iterdir())
     while pending:
         current = pending.pop()
         if current in aliases and current.is_symlink() and os.readlink(current) == "Addons":
             continue
-        if current.is_symlink():
+        info = current.lstat()
+        if stat.S_ISLNK(info.st_mode):
             raise RuntimeError(f"restore staging contains a symlink: {current}")
-        if current.is_dir():
+        directory = stat.S_ISDIR(info.st_mode)
+        if directory:
             pending.extend(current.iterdir())
-        elif not current.is_file():
+        elif not stat.S_ISREG(info.st_mode):
             raise RuntimeError(f"unsupported restore staging entry: {current}")
-        os.chown(current, owner.st_uid, owner.st_gid)
+        relative = current.relative_to(stage)
+        if managed is not None and relative.parts and relative.parts[0] == "content":
+            os.chown(current, *managed)
+            # Never restore archive-supplied write access or special bits
+            # to the game account. Retain executable bits on regular files
+            # only where the original archived mode provided them.
+            if directory:
+                mode = 0o750 if relative.parts in {("content",), ("content", "workshop")} else 0o755
+            else:
+                mode = 0o644 | (stat.S_IMODE(info.st_mode) & 0o111)
+            os.chmod(current, mode)
+        else:
+            os.chown(current, owner.st_uid, owner.st_gid)
     # tarfile may reset the staging root's mode from the archive. Preserve
     # the actual live instance root permissions (not a broad default).
     os.chmod(stage, stat.S_IMODE(owner.st_mode))
+    os.chown(stage, owner.st_uid, owner.st_gid)
 
 
 def _restore_workshop_aliases(stage: Path, manifest: dict | None, record: dict) -> set[Path]:
@@ -566,7 +598,7 @@ def _restore_direct_admitted(config, command):
         if manifest_path.exists():
             manifest_path.unlink()
         aliases = _restore_workshop_aliases(stage, manifest, record)
-        _preserve_restored_owner(stage, root, aliases)
+        _preserve_restored_owner(stage, root, aliases, record=record)
         require_replacement_access(root, stage)
         if was_running:
             stop_attempted = True

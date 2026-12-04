@@ -153,6 +153,51 @@ class RestoreRollbackSafetyTest(unittest.TestCase):
             self.assertEqual(world.read_text(), "unchanged")
             self.assertEqual(stage.stat().st_mode & 0o7777, original.stat().st_mode & 0o7777)
 
+    def test_dayz_restore_keeps_workshop_agent_owned_and_runtime_readonly(self):
+        import os
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            original = base / "instance"
+            original.mkdir(mode=0o710)
+            stage = base / "stage"
+            stage.mkdir()
+            mod = stage / "content/workshop/steam-workshop:2289456201"
+            addons = mod / "Addons"
+            addons.mkdir(parents=True)
+            pbo = addons / "namalsk.pbo"
+            pbo.write_bytes(b"original PBO")
+            pbo.chmod(0o666)
+            alias = mod / "addons"
+            alias.symlink_to("Addons")
+            mission = stage / "mpmissions"
+            mission.mkdir()
+            save = mission / "world.dat"
+            save.write_bytes(b"save")
+            runtime_uid = original.stat().st_uid
+            agent_uid = runtime_uid + 1
+            agent_gid = original.stat().st_gid + 1
+            def account(name):
+                return SimpleNamespace(pw_uid=runtime_uid if name == "capivara-instance" else agent_uid)
+            record = {"game_id": "dayz", "instance_state_root": str(original)}
+            with (
+                patch.object(backup_client.os, "geteuid", return_value=0),
+                patch.object(backup_client.pwd, "getpwnam", side_effect=account),
+                patch.object(backup_client.grp, "getgrnam", return_value=SimpleNamespace(gr_gid=agent_gid)),
+                patch.object(backup_client.os, "chown") as chown,
+            ):
+                backup_client._preserve_restored_owner(stage, original, {alias}, record=record)
+            owners = {call.args[0]: call.args[1:] for call in chown.call_args_list}
+            for path in (stage / "content", mod.parent, mod, addons, pbo):
+                self.assertEqual(owners[path], (agent_uid, agent_gid))
+                self.assertFalse(path.stat().st_mode & 0o022)
+            for path in (stage, mission, save):
+                self.assertEqual(owners[path], (runtime_uid, original.stat().st_gid))
+            self.assertNotIn(alias, owners)
+            self.assertEqual(os.readlink(alias), "Addons")
+            self.assertEqual(pbo.read_bytes(), b"original PBO")
+            self.assertEqual(pbo.stat().st_mode & 0o777, 0o644)
+
     def test_unprivileged_staging_does_not_attempt_chown(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
