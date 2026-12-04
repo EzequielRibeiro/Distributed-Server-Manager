@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import instance_runtime
+from backup_client import persist_update_storage_limits
 from backup_client import (create_update_backup as create_backup,
                            preflight_create_lock, preflight_update_backup_storage)
 from server_update_agent import ServerUpdateError, _affected, _ensure_staging_space, _provider_metadata_snapshot, _local_agent_config
@@ -170,6 +171,7 @@ def _prepare_locked(selection:dict[str,Any],target:Path,installer:Callable[[Path
     require_content_replace_access(target, reject_pending_content=True)
     backup_enabled = game == "dayz" or bool(meta.get("backup_before_update", True))
     if backup_enabled:
+        persist_update_storage_limits(config, affected, selection)
         for current in affected:
             preflight_create_lock(current)
             preflight_update_backup_storage(config, current)

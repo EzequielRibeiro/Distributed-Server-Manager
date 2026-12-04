@@ -64,6 +64,24 @@ class InstanceWorkspaceRepository:
             except (TypeError, ValueError): pass
         return None
 
+    def storage_limits_for_agent(self, root, agent_id):
+        from core.workspace_resource_policy import resolve_workspace_resource_policy
+
+        ph = self.dialect.placeholder
+        with self.session() as session:
+            rows = session.execute(f"SELECT id FROM instances WHERE agent_id={ph}", (agent_id,)).fetchall()
+        limits = {}
+        for row in rows:
+            iid = str(row["id"])
+            context = self.instance_context(iid)
+            if str(context.get("agent_id") or "") != str(agent_id):
+                continue
+            policy = self.workspace_policy(iid, context=context)
+            limit = resolve_workspace_resource_policy(root, context, policy).get("storage_limit_bytes")
+            if type(limit) is int and limit > 0:
+                limits[iid] = limit
+        return limits
+
     def instance_context(self, instance_id: str) -> dict[str, Any]:
         instance_id = str(instance_id or "").strip()
         if not instance_id:

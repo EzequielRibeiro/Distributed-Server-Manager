@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import instance_runtime
+from backup_client import persist_update_storage_limits
 from backup_client import (create_update_backup as create_backup, preflight_create_lock,
                            preflight_update_backup_storage as preflight_create_storage)
 from backup_storage_accounting import source_size
@@ -237,6 +238,7 @@ def _perform_update_locked(
         }
 
     if backup_enabled:
+        persist_update_storage_limits(config, affected, selection)
         for current in affected:
             preflight_create_lock(current)
             preflight_create_storage(config, current)
@@ -257,6 +259,7 @@ def _perform_update_locked(
         if backup_enabled:
             for current in affected:
                 preflight_create_lock(current)
+                preflight_create_storage(config, current)
         require_replacement_access(target, staging)
 
         for current in affected:

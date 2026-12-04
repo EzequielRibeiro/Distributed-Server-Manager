@@ -268,9 +268,45 @@ def _require_archive_destination(instance_id):
     require_directory_access(destination, os.W_OK | os.X_OK)
 
 
+def _backup_quota(record, policy):
+    # Both limits are controller/Agent authoritative: the smaller one wins.
+    # Never interpret an unknown quota as unlimited for a new customer backup.
+    limits = []
+    for raw in (record.get("storage_limit_bytes"), policy.get("storage_limit_bytes")):
+        if raw is not None:
+            if type(raw) is bool or int(raw) <= 0:
+                raise ValueError("invalid storage quota for backup")
+            limits.append(int(raw))
+    if not limits:
+        raise OSError("backup denied: instance storage quota is unavailable")
+    return min(limits)
+
+
+def persist_update_storage_limits(config, affected, selection):
+    if "_storage_limits_bytes" not in selection:
+        return
+    limits = selection["_storage_limits_bytes"]
+    if not isinstance(limits, dict):
+        raise ValueError("invalid Controller storage quota map")
+    records = []
+    for instance_id in affected:
+        limit = limits.get(instance_id)
+        if type(limit) is not int or limit <= 0:
+            raise OSError(f"backup denied: instance storage quota is unavailable for {instance_id}")
+        record, _ = _owned(config, instance_id)
+        records.append((record, limit))
+    from instance_runtime import register_instance
+    for record, limit in records:
+        if record.get("storage_limit_bytes") != limit:
+            register_instance({**record, "storage_limit_bytes": limit})
+
+
 def preflight_create_storage(config, instance_id):
     """Verify source and prospective destination under the archive writer's identity."""
-    _, root = _owned(config, instance_id)
+    record, root = _owned(config, instance_id)
+    limit = _backup_quota(record, {})
+    if quota_snapshot(record, BACKUP_ROOT)["instance_used_bytes"] > limit:
+        raise OSError("backup denied: instance data exceeds storage quota")
     source_size(_selected(root, {"mode": "full"}), root, verify_read=True)
     _require_archive_destination(instance_id)
 
@@ -308,17 +344,7 @@ def _create_unlocked(config, command, *, stopped_check=None):
     instance_dir = BACKUP_ROOT / _safe(instance_id)
     _retained_backup_capacity(instance_dir, policy)
     selected_paths = _selected(root, policy)
-    # Both limits are controller/Agent authoritative: the smaller one wins.
-    # Never interpret an unknown quota as unlimited for a new customer backup.
-    limits = []
-    for raw in (record.get("storage_limit_bytes"), policy.get("storage_limit_bytes")):
-        if raw is not None:
-            if type(raw) is bool or int(raw) <= 0:
-                raise ValueError("invalid storage quota for backup")
-            limits.append(int(raw))
-    if not limits:
-        raise OSError("backup denied: instance storage quota is unavailable")
-    quota_limit = min(limits)
+    quota_limit = _backup_quota(record, policy)
     aliases = []
     snapshot = quota_snapshot(record, BACKUP_ROOT, aliases=aliases)
     if (BACKUP_ROOT / _safe(instance_id)).resolve().is_relative_to(root):

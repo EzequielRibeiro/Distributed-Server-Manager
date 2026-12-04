@@ -125,6 +125,25 @@ class BackupClientInstanceRootTest(unittest.TestCase):
             },
         }
 
+    def test_shared_update_persists_legacy_quotas_only_after_full_validation(self):
+        from instance_runtime import register_instance
+
+        config = self.config
+        affected = ["instance-safe", "instance-other"]
+        records = {iid: {"instance_id": iid, "agent_id": config["agent_id"]} for iid in affected}
+        quotas = {affected[0]: 32212254720, affected[1]: 42949672960}
+        with (patch.object(backup_client, "_owned", side_effect=lambda _, iid: (records[iid], self.private)),
+              patch("instance_runtime.register_instance", wraps=register_instance) as persist,
+              patch("instance_runtime.INSTANCE_DIR", self.root / "runtime-instances")):
+            with self.assertRaisesRegex(OSError, "quota is unavailable for instance-other"):
+                backup_client.persist_update_storage_limits(
+                    config, affected, {"_storage_limits_bytes": {affected[0]: quotas[affected[0]]}},
+                )
+            persist.assert_not_called()
+            backup_client.persist_update_storage_limits(config, affected, {"_storage_limits_bytes": quotas})
+            self.assertEqual({call.args[0]["instance_id"]: call.args[0]["storage_limit_bytes"]
+                              for call in persist.call_args_list}, quotas)
+
     def test_backup_root_prefers_files_root_over_shared_runtime_path(self):
         with patch.object(
             backup_client,
