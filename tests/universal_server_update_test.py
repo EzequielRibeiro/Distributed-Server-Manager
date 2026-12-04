@@ -20,6 +20,8 @@ def _verified_backup_fixture(target):
 class UniversalServerUpdateTest(unittest.TestCase):
  def setUp(self):
   # Transaction tests exercise mocked update flows; dedicated ACL tests cover setfacl.
+  temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup)
+  state_patcher=patch("server_update_agent.instance_runtime.STATE_DIR",Path(temp.name));state_patcher.start();self.addCleanup(state_patcher.stop)
   patcher=patch('server_update_agent._ensure_dayz_staging_root_access')
   patcher.start()
   self.addCleanup(patcher.stop)

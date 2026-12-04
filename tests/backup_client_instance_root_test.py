@@ -514,6 +514,8 @@ class BackupClientInstanceRootTest(unittest.TestCase):
                 create.assert_not_called()
 
     def test_game_update_direct_backup_never_stops_or_starts_a_game(self):
+        ownership=patch.object(backup_client,"get_instance",return_value=self.record)
+        ownership.start();self.addCleanup(ownership.stop)
         command = self.command()
         command["policy"]["consistency"] = "stopped"
         with patch.object(backup_client, "_update_backup_template", return_value=None), \
@@ -526,6 +528,8 @@ class BackupClientInstanceRootTest(unittest.TestCase):
             lifecycle.assert_not_called()
 
     def test_game_update_direct_backup_rejects_deactivating_systemd(self):
+        ownership=patch.object(backup_client,"get_instance",return_value=self.record)
+        ownership.start();self.addCleanup(ownership.stop)
         command = self.command()
         command["policy"]["consistency"] = "stopped"
         observed = {"observed_state": "stopped", "adapter": "systemd",
@@ -539,6 +543,8 @@ class BackupClientInstanceRootTest(unittest.TestCase):
             create.assert_not_called()
 
     def test_game_update_direct_backup_passes_stopped_guard(self):
+        ownership=patch.object(backup_client,"get_instance",return_value=self.record)
+        ownership.start();self.addCleanup(ownership.stop)
         command = self.command()
         command["policy"]["consistency"] = "stopped"
         def create(config, request, *, stopped_check):

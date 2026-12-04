@@ -27,6 +27,7 @@ if str(INSTALL_ROOT / "privileged") not in sys.path:
     sys.path.insert(0, str(INSTALL_ROOT / "privileged"))
 
 import backup_client
+from game_update_admission import require_delegated_update
 from game_uptime_privileged_admission import (
     fence_privileged_helper_run, require_privileged_mutation_admission,
 )
@@ -92,10 +93,12 @@ def _stopped_guard(config, instance_id, agent, group, source_root):
                 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_dev != directory.st_dev):
             raise PermissionError("unsafe game-update instance lock")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require_delegated_update(STATE, instance_id)
         source = source_root.stat()
         baseline = _stopped_snapshot(instance_id)
 
         def check():
+            require_delegated_update(STATE, instance_id)
             current_dir = os.stat(STATE / "instance-locks", follow_symlinks=False)
             current_lock = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
             current_source = source_root.lstat()

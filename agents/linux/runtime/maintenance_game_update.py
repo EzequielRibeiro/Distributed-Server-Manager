@@ -23,6 +23,7 @@ from server_update_transaction import ProviderSnapshot, validate_provider_snapsh
 from game_data_update_lock import game_data_update_lock
 from permission_policy import require_content_replace_access, require_replacement_access
 from prepared_game_data_guard import reject_prepared_dayz_transaction
+from game_update_admission import update_admission
 
 STATE_ROOT = Path(os.environ.get("CAPIVARA_AGENT_STATE_DIR", "/var/lib/capivara-agent"))
 TRANSACTION_ROOT = STATE_ROOT / "server-update-maintenance"
@@ -229,26 +230,40 @@ def _rollback_transaction_locked(selection:dict[str,Any],transaction_id:str)->di
 
 def prepare(selection:dict[str,Any],target:Path,installer:Callable[[Path],None],steamcmd:str|None=None)->dict[str,Any]:
  instance_id,record,_=_context(selection);config=_local_agent_config(record);game=str(record.get("game_id") or "")
- target=Path(target).resolve(strict=True);_affected(config,game,target,instance_id)
- if game!="dayz":return _prepare_locked(selection,target,installer,steamcmd)
+ target=Path(target).resolve(strict=True);affected=_affected(config,game,target,instance_id)
+ def run():
+  with update_admission(STATE_ROOT,affected):
+   if set(_affected(config,game,target,instance_id))!=set(affected):raise MaintenanceGameUpdateError("affected instance set changed during update admission")
+   return _prepare_locked(selection,target,installer,steamcmd)
+ if game!="dayz":return run()
  with game_data_update_lock(target,timeout=3):
-  return _prepare_locked(selection,target,installer,steamcmd)
+  return run()
 
 
 def finalize(selection:dict[str,Any],transaction_id:str)->dict[str,Any]:
  checkpoint,_=_load(selection,transaction_id)
  if checkpoint.get("state")!="prepared":raise MaintenanceGameUpdateError("maintenance transaction is not prepared")
- if checkpoint.get("game_id")!="dayz":return _finalize_locked(selection, transaction_id)
+ def run():
+  with update_admission(STATE_ROOT,checkpoint["affected_instances"]):
+   current,_=_load(selection,transaction_id)
+   if current!=checkpoint:raise MaintenanceGameUpdateError("maintenance checkpoint changed during admission")
+   return _finalize_locked(selection, transaction_id)
+ if checkpoint.get("game_id")!="dayz":return run()
  with game_data_update_lock(Path(checkpoint["target"]), timeout=3):
-  return _finalize_locked(selection, transaction_id)
+  return run()
 
 
 def rollback_transaction(selection:dict[str,Any],transaction_id:str)->dict[str,Any]:
  checkpoint,_=_load(selection,transaction_id)
  if checkpoint.get("state")!="prepared":raise MaintenanceGameUpdateError("maintenance transaction is not prepared")
- if checkpoint.get("game_id")!="dayz":return _rollback_transaction_locked(selection, transaction_id)
+ def run():
+  with update_admission(STATE_ROOT,checkpoint["affected_instances"]):
+   current,_=_load(selection,transaction_id)
+   if current!=checkpoint:raise MaintenanceGameUpdateError("maintenance checkpoint changed during admission")
+   return _rollback_transaction_locked(selection, transaction_id)
+ if checkpoint.get("game_id")!="dayz":return run()
  with game_data_update_lock(Path(checkpoint["target"]), timeout=3):
-  return _rollback_transaction_locked(selection, transaction_id)
+  return run()
 
 
 __all__=["MaintenanceGameUpdateError","finalize","prepare","rollback_transaction"]

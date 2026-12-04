@@ -19,6 +19,7 @@ from server_update_provider import _manifest_candidates, detect_update
 from server_update_transaction import ProviderSnapshot, activate, cleanup_staging, commit, prepare_staging, restore_files, rollback, snapshot_files
 from permission_policy import require_content_replace_access, require_replacement_access
 from prepared_game_data_guard import reject_prepared_dayz_transaction
+from game_update_admission import update_admission
 
 
 class ServerUpdateError(RuntimeError):
@@ -382,12 +383,18 @@ def perform_update(selection: dict[str, Any], target: Path,
     game = str(record.get("game_id") or "")
     meta = selection.get("_server_update") or {}
     target = Path(target).resolve(strict=True)
-    _affected(config, game, target, str(meta.get("instance_id") or ""))
+    instance_id = str(meta.get("instance_id") or "")
+    affected = _affected(config, game, target, instance_id)
+    def run():
+        with update_admission(instance_runtime.STATE_DIR, affected):
+            if set(_affected(config, game, target, instance_id)) != set(affected):
+                raise ServerUpdateError("affected instance set changed during update admission")
+            return _perform_update_locked(selection, target, installer, steamcmd)
     if game != "dayz":
-        return _perform_update_locked(selection, target, installer, steamcmd)
+        return run()
     from game_data_update_lock import game_data_update_lock
     with game_data_update_lock(target, timeout=3):
-        return _perform_update_locked(selection, target, installer, steamcmd)
+        return run()
 
 
 __all__ = [

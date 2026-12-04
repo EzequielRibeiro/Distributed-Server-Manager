@@ -14,6 +14,8 @@ import tarfile
 import tempfile
 import uuid
 from datetime import datetime, timezone
+from contextlib import nullcontext
+from game_update_admission import operation_gate, require_delegated_update
 from pathlib import Path
 from typing import Any
 
@@ -274,6 +276,17 @@ def preflight_create_storage(config, instance_id):
 
 
 def _create(config, command, *, privileged_lock_identity=None, stopped_check=None):
+    instance_id = _safe(command["instance_id"])
+    _owned(config, instance_id)
+    delegated = privileged_lock_identity is not None and stopped_check is not None
+    if delegated:
+        require_delegated_update(STATE_ROOT, instance_id)
+    with (nullcontext() if delegated else operation_gate(STATE_ROOT, instance_id)):
+        return _create_admitted(config, command, privileged_lock_identity=privileged_lock_identity,
+                                stopped_check=stopped_check)
+
+
+def _create_admitted(config, command, *, privileged_lock_identity=None, stopped_check=None):
     """Serialize creates using the administratively selected permission contract."""
     instance_id = _safe(command["instance_id"])
     record, root = _owned(config, instance_id)
@@ -472,6 +485,13 @@ def _restore_workshop_aliases(stage: Path, manifest: dict | None, record: dict) 
 
 
 def _restore_direct(config, command):
+    instance_id = _safe(command["instance_id"])
+    _owned(config, instance_id)
+    with operation_gate(STATE_ROOT, instance_id):
+        return _restore_direct_admitted(config, command)
+
+
+def _restore_direct_admitted(config, command):
     """Restore locally when the Agent process owns the storage boundary."""
     instance_id = str(command["instance_id"])
     record, root = _owned(config, instance_id)
@@ -577,6 +597,14 @@ def _restore_direct(config, command):
 
 
 def _create_via_privileged_helper(config, command, unit_template, *, update_action=None):
+    instance_id = _safe(command["instance_id"])
+    _owned(config, instance_id)
+    with operation_gate(STATE_ROOT, instance_id, exclusive=update_action == "create"):
+        return _create_via_privileged_helper_admitted(config, command, unit_template,
+                                                       update_action=update_action)
+
+
+def _create_via_privileged_helper_admitted(config, command, unit_template, *, update_action=None):
     """Read protected instance data only through the validated systemd helper."""
     def token(value):
         raw = str(value or "").strip()
@@ -719,6 +747,17 @@ def preflight_update_backup_storage(config, instance_id):
 
 
 def create_update_backup(config, command):
+    policy = command.get("policy")
+    if (not isinstance(policy, dict) or policy.get("consistency") != "stopped"
+            or policy.get("mode") != "full" or policy.get("include_paths") or policy.get("exclude_paths")):
+        raise ValueError("game-update backup requires stopped consistency and full selection")
+    instance_id = _safe(command["instance_id"])
+    _owned(config, instance_id)
+    with operation_gate(STATE_ROOT, instance_id, exclusive=True):
+        return _create_update_backup_admitted(config, command)
+
+
+def _create_update_backup_admitted(config, command):
     """Verify an actual, fresh backup before either game-data swap."""
     instance_id = _safe(command["instance_id"])
     policy = command.get("policy")
@@ -862,6 +901,13 @@ def _restore_via_privileged_helper(config, command, unit_template):
 
 
 def _restore(config, command):
+    instance_id = _safe(command["instance_id"])
+    _owned(config, instance_id)
+    with operation_gate(STATE_ROOT, instance_id):
+        return _restore_admitted(config, command)
+
+
+def _restore_admitted(config, command):
     unit_template = str(
         os.environ.get("CAPIVARA_BACKUP_RESTORE_UNIT_TEMPLATE") or ""
     ).strip()
@@ -875,6 +921,13 @@ def _restore(config, command):
 
 
 def _delete(config, command):
+    instance_id = _safe(command["instance_id"])
+    _owned(config, instance_id)
+    with operation_gate(STATE_ROOT, instance_id):
+        return _delete_admitted(config, command)
+
+
+def _delete_admitted(config, command):
     # Defense in depth for retention commands already delivered to the Agent.
     # Manual deletions are intentionally separate from automatic retention.
     if (str(command.get("reason") or "").strip().lower() not in {"manual", "customer"}
