@@ -273,17 +273,19 @@ def preflight_create_storage(config, instance_id):
     _require_archive_destination(instance_id)
 
 
-def _create(config, command, *, privileged_lock_identity=None):
+def _create(config, command, *, privileged_lock_identity=None, stopped_check=None):
     """Serialize creates using the administratively selected permission contract."""
     instance_id = _safe(command["instance_id"])
     record, root = _owned(config, instance_id)
     _selected(root, dict(command.get("policy") or {}))
     with backup_create_lock(STATE_ROOT, instance_id,
                             existing_identity=privileged_lock_identity):
+        if stopped_check is not None:
+            return _create_unlocked(config, command, stopped_check=stopped_check)
         return _create_unlocked(config, command)
 
 
-def _create_unlocked(config, command):
+def _create_unlocked(config, command, *, stopped_check=None):
     instance_id = str(command["instance_id"])
     record, root = _owned(config, instance_id)
     policy = dict(command.get("policy") or {})
@@ -325,7 +327,11 @@ def _create_unlocked(config, command):
         raise RuntimeError(
             "quiesced backup requires a game-specific consistency hook"
         )
-    if consistency == "stopped":
+    if stopped_check is not None:
+        if consistency != "stopped":
+            raise ValueError("stopped backup guard requires stopped consistency")
+        stopped_check()
+    elif consistency == "stopped":
         was_running = (
             status(config, instance_id).get("observed_state") == "running"
         )
@@ -365,6 +371,8 @@ def _create_unlocked(config, command):
                 raise OSError("backup denied: instance data exceeds storage quota after archive creation")
             _validate_archive_payload(path)
             sha256 = _digest(path)
+            if stopped_check is not None:
+                stopped_check()
         except Exception:
             # Only this newly allocated destination may be removed on failure.
             # An earlier completed backup is never affected by a failed create.
@@ -568,7 +576,7 @@ def _restore_direct(config, command):
     }
 
 
-def _create_via_privileged_helper(config, command, unit_template):
+def _create_via_privileged_helper(config, command, unit_template, *, update_action=None):
     """Read protected instance data only through the validated systemd helper."""
     def token(value):
         raw = str(value or "").strip()
@@ -584,8 +592,13 @@ def _create_via_privileged_helper(config, command, unit_template):
     policy = command.get("policy")
     if not isinstance(policy, dict):
         raise ValueError("privileged backup creation requires a policy")
-    if str(policy.get("consistency") or "live") != "live":
-        raise ValueError("privileged live backup create requires live consistency")
+    consistency = str(policy.get("consistency") or "live")
+    if update_action is None:
+        if consistency != "live":
+            raise ValueError("privileged live backup create requires live consistency")
+    elif update_action not in {"preflight", "create"} or consistency != "stopped":
+        raise ValueError("invalid privileged game-update backup request")
+    action = update_action or "create"
 
     request_dir = STATE_ROOT / "privileged-backup-create"
     request_dir.mkdir(parents=True, exist_ok=True)
@@ -598,17 +611,30 @@ def _create_via_privileged_helper(config, command, unit_template):
     if request_path.is_symlink() or result_path.is_symlink():
         raise PermissionError("unsafe privileged backup request boundary")
     previous_result = result_path.is_file()
+    if update_action is not None and (previous_result or request_path.exists()):
+        raise RuntimeError("game-update backup command identity already used")
     if not previous_result:
         preflight_create_lock(instance_id)
-    _write(request_path, {
+    if update_action == "create":
+        # Provision the ordinary Agent-owned runtime lock, then release it.
+        # The root helper pins that same inode read-only, never writes its
+        # metadata, and takes it before the backup lock. Do not hold it while
+        # waiting synchronously for the helper.
+        from runtime_lock import instance_lock
+        with instance_lock(instance_id, "game-update-backup-admission"):
+            pass
+    request = {
         "schema_version": 1,
         "kind": "CapivaraPrivilegedBackupCreateRequest",
         "command_id": command_id,
-        "action": "create",
+        "action": action,
         "instance_id": instance_id,
         "agent_id": agent_id,
         "policy": policy,
-    })
+    }
+    if update_action is not None:
+        request["purpose"] = "game-update"
+    _write(request_path, request)
 
     try:
         unit = unit_template.format(command_id=command_id, instance_id=instance_id)
@@ -635,17 +661,83 @@ def _create_via_privileged_helper(config, command, unit_template):
                                or "privileged backup create failed")[:2000])
     for name, expected in (
         ("command_id", command_id), ("instance_id", instance_id),
-        ("agent_id", agent_id), ("action", "create"),
+        ("agent_id", agent_id), ("action", action),
     ):
         if str(result.get(name) or "") != expected:
             raise RuntimeError(f"privileged backup create {name} mismatch")
     operation = result.get("operation")
+    if update_action is not None:
+        if result.get("purpose") != "game-update" or result.get("policy") != policy:
+            raise RuntimeError("game-update backup receipt policy mismatch")
+        if update_action == "preflight":
+            if operation != {"preflight": True}:
+                raise RuntimeError("invalid game-update backup preflight receipt")
+            return operation
     if not isinstance(operation, dict) or not operation.get("artifact_path") or not operation.get("sha256"):
         raise RuntimeError("privileged backup create returned invalid operation")
     if previous_result:
         artifact = _artifact(instance_id, operation.get("backup_id"))
         if str(artifact) != operation["artifact_path"] or _digest(artifact) != operation["sha256"]:
             raise RuntimeError("privileged backup receipt does not match the stored archive")
+    return operation
+
+
+
+def _update_backup_template(config, instance_id):
+    """Select the existing confined helper for the default external root."""
+    record, root = _owned(config, instance_id)
+    canonical = Path("/var/lib/capivara-instances") / _safe(instance_id)
+    if os.environ.get("CAPIVARA_AGENT_MODE") == "hybrid" or root != canonical:
+        return None
+    if (str(record.get("files_root") or "") != str(canonical)
+            or str(record.get("instance_state_root") or "") != str(canonical)):
+        raise PermissionError("protected game-update backup root identity mismatch")
+    template = str(os.environ.get("CAPIVARA_BACKUP_CREATE_UNIT_TEMPLATE") or "").strip()
+    if not template:
+        raise PermissionError("protected game-update backup helper unavailable")
+    return template
+
+
+def _update_backup_command(instance_id, policy, action):
+    return {
+        "command_id": "game-update-" + action + "-" + uuid.uuid4().hex,
+        "instance_id": instance_id,
+        "action": "create",
+        "policy": {**policy, "consistency": "stopped"},
+    }
+
+
+def preflight_update_backup_storage(config, instance_id):
+    template = _update_backup_template(config, instance_id)
+    if template is None:
+        return preflight_create_storage(config, instance_id)
+    _require_archive_destination(instance_id)
+    _create_via_privileged_helper(
+        config, _update_backup_command(instance_id, {"mode": "full"}, "preflight"),
+        template, update_action="preflight",
+    )
+
+
+def create_update_backup(config, command):
+    """Verify an actual, fresh backup before either game-data swap."""
+    instance_id = _safe(command["instance_id"])
+    template = _update_backup_template(config, instance_id)
+    if template is None:
+        operation = _create(config, command)
+    else:
+        operation = _create_via_privileged_helper(
+            config, _update_backup_command(instance_id, dict(command["policy"]), "backup"),
+            template, update_action="create",
+        )
+    if not isinstance(operation, dict) or not operation.get("backup_id"):
+        raise RuntimeError("game-update backup receipt incomplete")
+    artifact = _artifact(instance_id, operation["backup_id"])
+    size = operation.get("size_bytes")
+    checksum = operation.get("sha256")
+    if (type(size) is not int or size <= 0 or artifact.stat().st_size != size
+            or str(artifact) != operation.get("artifact_path")
+            or not isinstance(checksum, str) or _digest(artifact) != checksum.lower()):
+        raise RuntimeError("game-update backup receipt integrity mismatch")
     return operation
 
 

@@ -12,7 +12,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 import instance_runtime
-from backup_client import _create as create_backup, preflight_create_lock, preflight_create_storage
+from backup_client import (create_update_backup as create_backup, preflight_create_lock,
+                           preflight_update_backup_storage as preflight_create_storage)
 from backup_storage_accounting import source_size
 from server_update_provider import _manifest_candidates, detect_update
 from server_update_transaction import ProviderSnapshot, activate, cleanup_staging, commit, prepare_staging, restore_files, rollback, snapshot_files
@@ -236,6 +237,7 @@ def _perform_update_locked(
     if backup_enabled:
         for current in affected:
             preflight_create_lock(current)
+            preflight_create_storage(config, current)
 
     require_content_replace_access(target, reject_pending_content=True)
     try:
@@ -253,7 +255,6 @@ def _perform_update_locked(
         if backup_enabled:
             for current in affected:
                 preflight_create_lock(current)
-                preflight_create_storage(config, current)
         require_replacement_access(target, staging)
 
         for current in affected:

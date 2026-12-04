@@ -15,7 +15,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 import instance_runtime
-from backup_client import _create as create_backup
+from backup_client import (create_update_backup as create_backup,
+                           preflight_create_lock, preflight_update_backup_storage)
 from server_update_agent import ServerUpdateError, _affected, _ensure_staging_space, _provider_metadata_snapshot, _local_agent_config
 from server_update_provider import detect_update
 from server_update_transaction import ProviderSnapshot, validate_provider_snapshot, activate, cleanup_staging, commit, prepare_staging, restore_files, rollback
@@ -166,14 +167,21 @@ def _prepare_locked(selection:dict[str,Any],target:Path,installer:Callable[[Path
     instance_id,record,meta=_context(selection);config=_local_agent_config(record);game=str(record.get("game_id") or "");target=Path(target).resolve();affected=_affected(config,game,target,instance_id);_all_stopped(config,affected);reject_prepared_dayz_transaction(target,transaction_root=TRANSACTION_ROOT) if game=="dayz" else None;before=detect_update(selection,target,steamcmd)
     if before.get("state")=="up_to_date":return {"changed":False,"transaction_id":None,"affected_instances":affected,"update_status_before":before,"update_status_after":before}
     require_content_replace_access(target, reject_pending_content=True)
+    backup_enabled = game == "dayz" or bool(meta.get("backup_before_update", True))
+    if backup_enabled:
+        for current in affected:
+            preflight_create_lock(current)
+            preflight_update_backup_storage(config, current)
     staging=None;previous=None;activated=False;provider_snapshot={};backups=[]
     try:
         _ensure_staging_space(target);provider_snapshot=_provider_metadata_snapshot(selection,target);staging=prepare_staging(target);installer(staging);staged=detect_update(selection,staging,steamcmd,force_refresh=True)
         if staged.get("detector_supported") and staged.get("state")!="up_to_date":raise MaintenanceGameUpdateError("staged server version validation failed")
-        if game=="dayz" or bool(meta.get("backup_before_update",True)):
+        if backup_enabled:
+            _all_stopped(config, affected)
             for current in affected:
                 detail=create_backup(config,{"instance_id":current,"policy":{"mode":"full","compression":"gzip","retention_count":7,"consistency":"live"}});backups.append({"instance_id":current,"backup_id":detail.get("backup_id"),"sha256":detail.get("sha256"),"size_bytes":detail.get("size_bytes")})
         require_replacement_access(target, staging)
+        _all_stopped(config, affected)
         previous=activate(target,staging);staging=None;activated=True;after=detect_update(selection,target,steamcmd,force_refresh=True)
         if after.get("detector_supported") and after.get("state")!="up_to_date":raise MaintenanceGameUpdateError("activated server version validation failed")
         transaction_id="game-update-"+uuid.uuid4().hex;checkpoint={"schema_version":2,"kind":"CapivaraMaintenanceGameUpdateTransaction","transaction_id":transaction_id,"state":"prepared","instance_id":instance_id,"agent_id":str(record.get("agent_id") or ""),"game_id":game,"target":str(target),"previous":str(previous) if previous is not None else None,"provider_snapshot":_encode_snapshot(provider_snapshot),"affected_instances":affected};_write(_path(transaction_id),checkpoint)

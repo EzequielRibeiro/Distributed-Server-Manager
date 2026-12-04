@@ -73,6 +73,8 @@ cat > "$STATE/instances/$INSTANCE_ID.json" <<JSON
   "agent_id": "ci-agent-1102",
   "game_id": "dayz",
   "runtime_id": "dayz.stable",
+  "adapter": "systemd",
+  "desired_state": "stopped",
   "files_root": "$INSTANCE",
   "instance_state_root": "$INSTANCE",
   "storage_limit_bytes": 67108864
@@ -161,6 +163,27 @@ systemctl is-active --quiet "$(basename "$GAME_UNIT")"
 [[ "$(stat -c %a "$INSTANCE")" == 710 ]]
 echo "PASS: real systemd helper, full archive, game PID preserved, 0710 intact"
 
+# Update preflight must read the protected root without pausing the game.
+runuser -u "$AGENT" -- env \
+  CAPIVARA_AGENT_STATE_DIR="$STATE" \
+  PYTHONPATH="$INSTALL_ROOT/runtime" \
+  CAPIVARA_BACKUP_CREATE_UNIT_TEMPLATE='capivara-agent-backup-create@{command_id}.service' \
+  python3 - <<'PY'
+import backup_client
+config = {"agent_id": "ci-agent-1102"}
+instance_id = "dsm-ci-backup-1102"
+backup_client.preflight_update_backup_storage(config, instance_id)
+try:
+    backup_client.create_update_backup(config, {"instance_id": instance_id,
+        "policy": {"mode": "full", "compression": "gzip", "consistency": "stopped"}})
+except RuntimeError as exc:
+    assert "actually stopped" in str(exc), str(exc)
+else:
+    raise AssertionError("running instance was admitted as a stopped backup")
+print("PASS: private-root update preflight and running-instance rejection")
+PY
+[[ "$INITIAL_PID" == "$(systemctl show --value -p MainPID "$(basename "$GAME_UNIT")")" ]]
+
 # Reproduce the Stop authorization regression using only the disposable game.
 # First prove the previous backup did not restart the running fixture (above).
 systemctl stop "$(basename "$GAME_UNIT")"
@@ -178,3 +201,24 @@ runuser -u "$AGENT" -- systemctl --no-ask-password reset-failed "$(basename "$GA
 [[ "$(systemctl show --value -p MainPID "$(basename "$GAME_UNIT")")" == 0 ]]
 [[ "$(stat -c %a "$INSTANCE")" == 710 ]]
 echo "PASS: real Polkit reset-failed authorization for disposable Capivara instance"
+
+# The same confined helper must return a real checksum-bound stopped backup.
+runuser -u "$AGENT" -- env \
+  CAPIVARA_AGENT_STATE_DIR="$STATE" \
+  PYTHONPATH="$INSTALL_ROOT/runtime" \
+  CAPIVARA_BACKUP_CREATE_UNIT_TEMPLATE='capivara-agent-backup-create@{command_id}.service' \
+  python3 - <<'PY'
+import backup_client, hashlib
+from pathlib import Path
+config = {"agent_id": "ci-agent-1102"}
+instance_id = "dsm-ci-backup-1102"
+operation = backup_client.create_update_backup(config, {"instance_id": instance_id,
+    "policy": {"mode": "full", "compression": "gzip", "consistency": "stopped"}})
+archive = Path(operation["artifact_path"])
+assert archive.stat().st_size == operation["size_bytes"]
+assert hashlib.sha256(archive.read_bytes()).hexdigest() == operation["sha256"]
+print("PASS: verified stopped update backup through actual confined systemd helper")
+PY
+[[ "$(systemctl show --value -p ActiveState "$(basename "$GAME_UNIT")")" == inactive ]]
+[[ "$(systemctl show --value -p MainPID "$(basename "$GAME_UNIT")")" == 0 ]]
+[[ "$(stat -c %a "$INSTANCE")" == 710 ]]
