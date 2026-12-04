@@ -82,7 +82,6 @@ class UniversalContentSecurityTest(unittest.TestCase):
  def test_managed_dayz_alias_revalidates_every_physical_file(self):
   import sys
   from types import SimpleNamespace
-  from unittest.mock import Mock
   with tempfile.TemporaryDirectory() as td:
    root=Path(td);binary,rules=self.fake_scanner(root);instance=root/"instance";cid="steam-workshop:2289456201";target=instance/"content"/"workshop"/cid
    (target/"Addons").mkdir(parents=True);pbo=target/"Addons"/"payload.pbo";pbo.write_bytes(b"payload");meta=target/"meta.cpp";meta.write_text("metadata");alias=target/"addons";alias.symlink_to("Addons",target_is_directory=True)
@@ -115,6 +114,25 @@ class UniversalContentSecurityTest(unittest.TestCase):
     with patch.object(module.subprocess,"run") as runner:
      self.assertEqual(module.scan_content(target,context=ctx)["security_state"],"blocked")
      runner.assert_not_called()
+    # Provenance and ownership cannot be supplied by a fresh Workshop source.
+    with patch.object(module.subprocess,"run") as runner:
+     for foreign in ({**record,"applied_revision":0},{**record,"provider":"local"},{**record,"applied_security_state":"blocked"},{**record,"content_id":"steam-workshop:99"}):
+      self.assertEqual(module.scan_content(target,context=ctx,managed_record=foreign)["security_state"],"blocked")
+     runner.assert_not_called()
+    def foreign_lstat(path,*args,**kwargs):
+     info=lstat(path,*args,**kwargs)
+     if path==alias:info.st_uid=12345
+     return info
+    with patch.object(Path,"lstat",foreign_lstat),patch.object(module.subprocess,"run") as runner:
+     self.assertEqual(module.scan_content(target,context=ctx,managed_record=record)["security_state"],"blocked")
+     runner.assert_not_called()
+    # A changed tree is never admitted with a stale clean verdict.
+    def changed_scan(args,**kwargs):
+     result=scan(args,**kwargs)
+     pbo.write_bytes(b"changed during scan")
+     return result
+    with patch.object(Path,"lstat",lstat),patch.object(module.subprocess,"run",side_effect=changed_scan):
+     self.assertEqual(module.scan_content(target,context=ctx,managed_record=record)["security_state"],"scan_failed")
     # Missing output for a physical file may not be treated as clean.
     with patch.object(Path,"lstat",lstat),patch.object(module.subprocess,"run",return_value=SimpleNamespace(returncode=0,stderr="",stdout=json.dumps({"path":str(meta),"rules":[]}))):
      self.assertEqual(module.scan_content(target,context=ctx,managed_record=record)["security_state"],"scan_failed")
@@ -130,6 +148,12 @@ class UniversalContentSecurityTest(unittest.TestCase):
      self.assertEqual(module.scan_content(target,context=ctx,managed_record=record)["security_state"],"blocked")
      runner.assert_not_called()
     extra.unlink();alias.unlink();alias.symlink_to(outside,target_is_directory=True)
+    with patch.object(Path,"lstat",lstat),patch.object(module.subprocess,"run") as runner:
+     self.assertEqual(module.scan_content(target,context=ctx,managed_record=record)["security_state"],"blocked")
+     runner.assert_not_called()
+    alias.unlink();alias.symlink_to("Addons",target_is_directory=True)
+    (target/"Addons").rename(target/"real")
+    (target/"Addons").symlink_to("real",target_is_directory=True)
     with patch.object(Path,"lstat",lstat),patch.object(module.subprocess,"run") as runner:
      self.assertEqual(module.scan_content(target,context=ctx,managed_record=record)["security_state"],"blocked")
      runner.assert_not_called()
