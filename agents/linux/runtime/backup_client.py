@@ -721,9 +721,29 @@ def preflight_update_backup_storage(config, instance_id):
 def create_update_backup(config, command):
     """Verify an actual, fresh backup before either game-data swap."""
     instance_id = _safe(command["instance_id"])
+    policy = command.get("policy")
+    if (not isinstance(policy, dict) or policy.get("consistency") != "stopped"
+            or policy.get("mode") != "full" or policy.get("include_paths")
+            or policy.get("exclude_paths")):
+        raise ValueError("game-update backup requires stopped consistency and full selection")
     template = _update_backup_template(config, instance_id)
     if template is None:
-        operation = _create(config, command)
+        # The surrounding update owns lifecycle. This backup must never stop
+        # or start a game itself, including on a custom pool or Hybrid Agent.
+        def stopped_check():
+            observed = status(config, instance_id)
+            if observed.get("observed_state") != "stopped":
+                raise RuntimeError("game-update backup requires an already stopped instance")
+            adapter = observed.get("adapter_state")
+            if observed.get("adapter") == "systemd":
+                if (not isinstance(adapter, dict) or not adapter.get("available")
+                        or adapter.get("load_state") != "loaded"
+                        or adapter.get("active_state") != "inactive"
+                        or adapter.get("sub_state") != "dead"
+                        or adapter.get("main_pid") not in (None, 0)):
+                    raise RuntimeError("game-update backup requires inactive systemd state")
+        stopped_check()
+        operation = _create(config, command, stopped_check=stopped_check)
     else:
         operation = _create_via_privileged_helper(
             config, _update_backup_command(instance_id, dict(command["policy"]), "backup"),

@@ -501,6 +501,58 @@ class BackupClientInstanceRootTest(unittest.TestCase):
             run.assert_not_called()
 
 
+    def test_game_update_backup_rejects_live_and_partial_requests(self):
+        for policy in ({"mode": "full", "consistency": "live"},
+                       {"mode": "custom", "consistency": "stopped"},
+                       {"mode": "full", "consistency": "stopped", "exclude_paths": ["save.txt"]}):
+            command = {**self.command(), "policy": policy}
+            with patch.object(backup_client, "_update_backup_template") as select, \
+                 patch.object(backup_client, "_create") as create:
+                with self.assertRaisesRegex(ValueError, "stopped consistency and full selection"):
+                    backup_client.create_update_backup(self.config, command)
+                select.assert_not_called()
+                create.assert_not_called()
+
+    def test_game_update_direct_backup_never_stops_or_starts_a_game(self):
+        command = self.command()
+        command["policy"]["consistency"] = "stopped"
+        with patch.object(backup_client, "_update_backup_template", return_value=None), \
+             patch.object(backup_client, "status", return_value={"observed_state": "running"}), \
+             patch.object(backup_client, "_create") as create, \
+             patch.object(backup_client, "lifecycle") as lifecycle:
+            with self.assertRaisesRegex(RuntimeError, "already stopped"):
+                backup_client.create_update_backup(self.config, command)
+            create.assert_not_called()
+            lifecycle.assert_not_called()
+
+    def test_game_update_direct_backup_rejects_deactivating_systemd(self):
+        command = self.command()
+        command["policy"]["consistency"] = "stopped"
+        observed = {"observed_state": "stopped", "adapter": "systemd",
+                    "adapter_state": {"available": True, "load_state": "loaded",
+                                      "active_state": "deactivating", "sub_state": "stop-sigterm"}}
+        with patch.object(backup_client, "_update_backup_template", return_value=None), \
+             patch.object(backup_client, "status", return_value=observed), \
+             patch.object(backup_client, "_create") as create:
+            with self.assertRaisesRegex(RuntimeError, "inactive systemd"):
+                backup_client.create_update_backup(self.config, command)
+            create.assert_not_called()
+
+    def test_game_update_direct_backup_passes_stopped_guard(self):
+        command = self.command()
+        command["policy"]["consistency"] = "stopped"
+        def create(config, request, *, stopped_check):
+            stopped_check()
+            raise RuntimeError("fixture stopped guard reached")
+        with patch.object(backup_client, "_update_backup_template", return_value=None), \
+             patch.object(backup_client, "status", return_value={"observed_state": "stopped"}), \
+             patch.object(backup_client, "_create", side_effect=create) as mocked, \
+             patch.object(backup_client, "lifecycle") as lifecycle:
+            with self.assertRaisesRegex(RuntimeError, "fixture stopped guard reached"):
+                backup_client.create_update_backup(self.config, command)
+            mocked.assert_called_once()
+            lifecycle.assert_not_called()
+
     def test_custom_pool_preserves_unprivileged_backup_behavior(self):
         import os
         command = self.command()
