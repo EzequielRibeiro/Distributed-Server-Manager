@@ -12,6 +12,7 @@ import re
 import stat
 import threading
 import time
+import uuid
 
 _local = threading.local()
 
@@ -65,7 +66,12 @@ def _open(state, instance, *, existing_only=False):
         raise
 
 
-def _verify(parent, fd, name, before):
+def _verify(directory, parent, fd, name, before):
+    pinned = os.fstat(parent)
+    current_dir = directory.lstat()
+    if (not stat.S_ISDIR(current_dir.st_mode)
+            or (pinned.st_dev, pinned.st_ino) != (current_dir.st_dev, current_dir.st_ino)):
+        raise PermissionError("game update admission directory changed")
     named = os.stat(name, dir_fd=parent, follow_symlinks=False)
     current = os.fstat(fd)
     if any((x.st_dev, x.st_ino, x.st_uid, x.st_nlink, stat.S_IMODE(x.st_mode))
@@ -82,8 +88,10 @@ def operation_gate(state, instance, *, exclusive=False, timeout=3.0):
     if held is None:
         held = _local.held = {}
     if key in held:
-        if exclusive and not held[key]:
+        entry = held[key]
+        if exclusive and not entry[0]:
             raise UpdateAdmissionBusy("cannot upgrade a shared game update admission")
+        _verify(directory, *entry[2:])
         yield
         return
     parent, fd, name, before = _open(state, instance)
@@ -97,8 +105,15 @@ def operation_gate(state, instance, *, exclusive=False, timeout=3.0):
                 if time.monotonic() >= deadline:
                     raise UpdateAdmissionBusy("game update admission busy: " + str(instance)) from exc
                 time.sleep(0.05)
-        _verify(parent, fd, name, before)
-        held[key] = exclusive
+        _verify(directory, parent, fd, name, before)
+        token = None
+        if exclusive:
+            token = uuid.uuid4().hex
+            os.ftruncate(fd, 0)
+            if os.pwrite(fd, token.encode("ascii"), 0) != len(token):
+                raise OSError("incomplete update admission witness")
+            os.fsync(fd)
+        held[key] = (exclusive, token, parent, fd, name, before)
         try:
             yield
         finally:
@@ -116,15 +131,37 @@ def update_admission(state, instances, *, timeout=3.0):
         yield
 
 
-def require_delegated_update(state, instance):
-    """Require a live exclusive gate, using the Agent's existing read-only inode."""
+def admission_token(state, instance):
+    """Require this thread's exclusive admission and its still-pinned inode."""
+    directory, name = _key(state, instance)
+    entry = getattr(_local, "held", {}).get((os.getpid(), str(directory), name))
+    if not entry or not entry[0]:
+        raise UpdateAdmissionBusy("game update admission is not held by caller")
+    _verify(directory, *entry[2:])
+    if os.pread(entry[3], 33, 0) != entry[1].encode("ascii"):
+        raise UpdateAdmissionBusy("game update admission witness changed")
+    return entry[1]
+
+
+def require_admitted_instances(state, instances):
+    for instance in instances:
+        admission_token(state, instance)
+
+
+def require_delegated_update(state, instance, expected_token):
+    """Require the specific live exclusive admission on an existing read-only inode."""
+    if not isinstance(expected_token, str) or not re.fullmatch(r"[0-9a-f]{32}", expected_token):
+        raise UpdateAdmissionBusy("invalid delegated game update witness")
+    directory, _ = _key(state, instance)
     parent, fd, name, before = _open(state, instance, existing_only=True)
     try:
-        _verify(parent, fd, name, before)
+        _verify(directory, parent, fd, name, before)
         try:
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
-            return
+            if os.pread(fd, 33, 0) == expected_token.encode("ascii"):
+                return
+            raise UpdateAdmissionBusy("delegated game update witness changed")
         raise UpdateAdmissionBusy("delegated game update admission is not held")
     finally:
         os.close(fd)

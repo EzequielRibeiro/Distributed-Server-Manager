@@ -66,7 +66,7 @@ def _stopped_snapshot(instance_id: str) -> dict[str, str]:
 
 
 @contextmanager
-def _stopped_guard(config, instance_id, agent, group, source_root):
+def _stopped_guard(config, instance_id, agent, group, source_root, witness):
     """Pin the existing runtime lock without privileged metadata writes.
 
     The Agent provisions this inode before dispatch. The helper independently
@@ -93,12 +93,12 @@ def _stopped_guard(config, instance_id, agent, group, source_root):
                 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_dev != directory.st_dev):
             raise PermissionError("unsafe game-update instance lock")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        require_delegated_update(STATE, instance_id)
+        require_delegated_update(STATE, instance_id, witness)
         source = source_root.stat()
         baseline = _stopped_snapshot(instance_id)
 
         def check():
-            require_delegated_update(STATE, instance_id)
+            require_delegated_update(STATE, instance_id, witness)
             current_dir = os.stat(STATE / "instance-locks", follow_symlinks=False)
             current_lock = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
             current_source = source_root.lstat()
@@ -196,7 +196,8 @@ def run(command_id: str) -> dict[str, Any]:
         _write_result(result_path, result)
         return result
     if update:
-        with _stopped_guard(config, instance_id, agent, group, root) as stopped_check:
+        witness = request.get("admission_token")
+        with _stopped_guard(config, instance_id, agent, group, root, witness) as stopped_check:
             operation = backup_client._create(config, command,
                 privileged_lock_identity=identity, stopped_check=stopped_check)
     else:
@@ -220,7 +221,8 @@ def run(command_id: str) -> dict[str, Any]:
         "operation": operation,
     }
     if update:
-        result.update(purpose="game-update", policy=policy)
+        require_delegated_update(STATE, instance_id, witness)
+        result.update(purpose="game-update", policy=policy, admission_token=witness)
     _write_result(result_path, result)
     return result
 

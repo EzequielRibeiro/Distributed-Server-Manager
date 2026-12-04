@@ -23,7 +23,7 @@ from server_update_transaction import ProviderSnapshot, validate_provider_snapsh
 from game_data_update_lock import game_data_update_lock
 from permission_policy import require_content_replace_access, require_replacement_access
 from prepared_game_data_guard import reject_prepared_dayz_transaction
-from game_update_admission import update_admission
+from game_update_admission import update_admission, require_admitted_instances
 
 STATE_ROOT = Path(os.environ.get("CAPIVARA_AGENT_STATE_DIR", "/var/lib/capivara-agent"))
 TRANSACTION_ROOT = STATE_ROOT / "server-update-maintenance"
@@ -165,7 +165,7 @@ def _load(selection: dict[str, Any], transaction_id: str) -> tuple[dict[str, Any
 
 
 def _prepare_locked(selection:dict[str,Any],target:Path,installer:Callable[[Path],None],steamcmd:str|None=None)->dict[str,Any]:
-    instance_id,record,meta=_context(selection);config=_local_agent_config(record);game=str(record.get("game_id") or "");target=Path(target).resolve();affected=_affected(config,game,target,instance_id);_all_stopped(config,affected);reject_prepared_dayz_transaction(target,transaction_root=TRANSACTION_ROOT) if game=="dayz" else None;before=detect_update(selection,target,steamcmd)
+    instance_id,record,meta=_context(selection);config=_local_agent_config(record);game=str(record.get("game_id") or "");target=Path(target).resolve();affected=_affected(config,game,target,instance_id);require_admitted_instances(STATE_ROOT,affected);_all_stopped(config,affected);reject_prepared_dayz_transaction(target,transaction_root=TRANSACTION_ROOT) if game=="dayz" else None;before=detect_update(selection,target,steamcmd)
     if before.get("state")=="up_to_date":return {"changed":False,"transaction_id":None,"affected_instances":affected,"update_status_before":before,"update_status_after":before}
     require_content_replace_access(target, reject_pending_content=True)
     backup_enabled = game == "dayz" or bool(meta.get("backup_before_update", True))
@@ -183,6 +183,8 @@ def _prepare_locked(selection:dict[str,Any],target:Path,installer:Callable[[Path
                 detail=create_backup(config,{"instance_id":current,"policy":{"mode":"full","compression":"gzip","retention_count":7,"consistency":"stopped"}});backups.append({"instance_id":current,"backup_id":detail.get("backup_id"),"sha256":detail.get("sha256"),"size_bytes":detail.get("size_bytes")})
         require_replacement_access(target, staging)
         _all_stopped(config, affected)
+        if set(_affected(config,game,target,instance_id))!=set(affected):raise MaintenanceGameUpdateError("affected instance set changed before activation")
+        require_admitted_instances(STATE_ROOT,affected)
         previous=activate(target,staging);staging=None;activated=True;after=detect_update(selection,target,steamcmd,force_refresh=True)
         if after.get("detector_supported") and after.get("state")!="up_to_date":raise MaintenanceGameUpdateError("activated server version validation failed")
         transaction_id="game-update-"+uuid.uuid4().hex;checkpoint={"schema_version":2,"kind":"CapivaraMaintenanceGameUpdateTransaction","transaction_id":transaction_id,"state":"prepared","instance_id":instance_id,"agent_id":str(record.get("agent_id") or ""),"game_id":game,"target":str(target),"previous":str(previous) if previous is not None else None,"provider_snapshot":_encode_snapshot(provider_snapshot),"affected_instances":affected};_write(_path(transaction_id),checkpoint)
@@ -192,6 +194,8 @@ def _prepare_locked(selection:dict[str,Any],target:Path,installer:Callable[[Path
         # not restore the previous tree. Retain trees for manual recovery.
         if activated:
             try:
+                if set(_affected(config,game,target,instance_id))!=set(affected):raise MaintenanceGameUpdateError("affected instance set changed before rollback")
+                require_admitted_instances(STATE_ROOT,affected)
                 restored = rollback(target,previous)
             except Exception as rollback_exc:
                 raise MaintenanceGameUpdateError(
@@ -224,6 +228,8 @@ def _rollback_transaction_locked(selection:dict[str,Any],transaction_id:str)->di
     if str(checkpoint.get("state") or "")!="prepared":raise MaintenanceGameUpdateError("maintenance transaction is not prepared")
     instance_id,record,_=_context(selection);config=_local_agent_config(record);affected=[str(value) for value in checkpoint.get("affected_instances") or []];_all_stopped(config,affected);target=Path(str(checkpoint.get("target") or "")).resolve();previous=Path(str(checkpoint["previous"])).resolve() if checkpoint.get("previous") else None
     provider_snapshot = _decode_snapshot(checkpoint.get("provider_snapshot"))
+    if set(_affected(config,str(record.get("game_id") or ""),target,instance_id))!=set(affected):raise MaintenanceGameUpdateError("affected instance set changed before rollback")
+    require_admitted_instances(STATE_ROOT,affected)
     if not rollback(target,previous):raise MaintenanceGameUpdateError("maintenance rollback tree is unavailable")
     restore_files(provider_snapshot);checkpoint["state"]="rolled_back";_write(path,checkpoint);path.unlink(missing_ok=True);return {"transaction_id":transaction_id,"state":"rolled_back","changed":True,"instance_id":instance_id}
 

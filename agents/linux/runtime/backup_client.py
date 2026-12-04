@@ -15,7 +15,7 @@ import tempfile
 import uuid
 from datetime import datetime, timezone
 from contextlib import nullcontext
-from game_update_admission import operation_gate, require_delegated_update
+from game_update_admission import operation_gate, admission_token
 from pathlib import Path
 from typing import Any
 
@@ -280,7 +280,7 @@ def _create(config, command, *, privileged_lock_identity=None, stopped_check=Non
     _owned(config, instance_id)
     delegated = privileged_lock_identity is not None and stopped_check is not None
     if delegated:
-        require_delegated_update(STATE_ROOT, instance_id)
+        stopped_check()
     with (nullcontext() if delegated else operation_gate(STATE_ROOT, instance_id)):
         return _create_admitted(config, command, privileged_lock_identity=privileged_lock_identity,
                                 stopped_check=stopped_check)
@@ -662,6 +662,8 @@ def _create_via_privileged_helper_admitted(config, command, unit_template, *, up
     }
     if update_action is not None:
         request["purpose"] = "game-update"
+    if update_action == "create":
+        request["admission_token"] = admission_token(STATE_ROOT, instance_id)
     _write(request_path, request)
 
     try:
@@ -697,6 +699,10 @@ def _create_via_privileged_helper_admitted(config, command, unit_template, *, up
     if update_action is not None:
         if result.get("purpose") != "game-update" or result.get("policy") != policy:
             raise RuntimeError("game-update backup receipt policy mismatch")
+        if update_action == "create":
+            if (result.get("admission_token") != request["admission_token"]
+                    or admission_token(STATE_ROOT, instance_id) != request["admission_token"]):
+                raise RuntimeError("game-update backup admission receipt mismatch")
         if update_action == "preflight":
             if operation != {"preflight": True}:
                 raise RuntimeError("invalid game-update backup preflight receipt")

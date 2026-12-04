@@ -19,7 +19,7 @@ from server_update_provider import _manifest_candidates, detect_update
 from server_update_transaction import ProviderSnapshot, activate, cleanup_staging, commit, prepare_staging, restore_files, rollback, snapshot_files
 from permission_policy import require_content_replace_access, require_replacement_access
 from prepared_game_data_guard import reject_prepared_dayz_transaction
-from game_update_admission import update_admission
+from game_update_admission import update_admission, require_admitted_instances
 
 
 class ServerUpdateError(RuntimeError):
@@ -210,6 +210,7 @@ def _perform_update_locked(
     backup_enabled = game == "dayz" or bool(meta.get("backup_before_update", True))
     target = Path(target).resolve()
     affected = _affected(config, game, target, str(meta.get('instance_id') or ''))
+    require_admitted_instances(instance_runtime.STATE_DIR, affected)
     running: list[str] = []
     backups: list[dict[str, Any]] = []
     restarted: list[str] = []
@@ -318,6 +319,9 @@ def _perform_update_locked(
                     "instance became active before game-data activation: " + current + " (" + str(observed) + ")"
                 )
 
+        if set(_affected(config, game, target, str(meta.get("instance_id") or ""))) != set(affected):
+            raise ServerUpdateError("affected instance set changed before activation")
+        require_admitted_instances(instance_runtime.STATE_DIR, affected)
         previous = activate(target, staging)
         staging = None
         activated = True
@@ -354,6 +358,9 @@ def _perform_update_locked(
                         raise RollbackError(
                             "instance not stopped before rollback: " + current + " (" + str(observed) + ")"
                         )
+                if set(_affected(config, game, target, str(meta.get("instance_id") or ""))) != set(affected):
+                    raise RollbackError("affected instance set changed before rollback")
+                require_admitted_instances(instance_runtime.STATE_DIR, affected)
                 if not rollback(target, previous):
                     raise RollbackError("previous game-data tree is unavailable")
                 previous = None
