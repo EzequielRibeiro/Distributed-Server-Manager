@@ -121,7 +121,10 @@ jobs:
         run: python3 -m pytest tests/dayz_customer_file_isolation_test.py tests/dayz_namalsk_content_projection_test.py tests/dayz_keyring_mode_reconciliation_test.py tests/dayz_keyring_privileged_materialization_policy_test.py -q
 
       - name: Verify real legacy DayZ bind placeholder ownership in disposable CI
-        run: sudo env PYTHONDONTWRITEBYTECODE=1 "$(command -v python3)" -m pytest -q -p no:cacheprovider tests/dayz_keyring_privileged_materialization_policy_test.py -k legacy_empty_root_placeholder
+        run: |
+          python_bin="$(python3 -c 'import sys; print(sys.executable)')"
+          pytest_site="$(python3 -c 'import pathlib, pytest; print(pathlib.Path(pytest.__file__).resolve().parent.parent)')"
+          sudo env "PYTHONPATH=$pytest_site" PYTHONDONTWRITEBYTECODE=1 "$python_bin" -m pytest -q -p no:cacheprovider tests/dayz_keyring_privileged_materialization_policy_test.py -k legacy_empty_root_placeholder
 
       - name: Validate conservative shared Workshop backup accounting
         run: python3 -m unittest tests/backup_storage_accounting_1066_test.py
