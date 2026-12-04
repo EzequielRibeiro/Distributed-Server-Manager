@@ -165,6 +165,7 @@ jobs:
           python3 -m unittest tests/storage_pool_source_cleanup_controller_test.py
       - name: Check lifecycle policy boundary
         run: |
+          node tests/agent_instance_polkit_policy_test.cjs
           grep -F 'capivara-instance-' agents/linux/policy/49-capivara-agent-instance-units.rules
           ! grep -F 'ssh.service' agents/linux/policy/49-capivara-agent-instance-units.rules
       - name: Check B8 materialization boundary

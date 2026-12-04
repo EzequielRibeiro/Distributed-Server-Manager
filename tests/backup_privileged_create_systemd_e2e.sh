@@ -160,3 +160,21 @@ PY
 systemctl is-active --quiet "$(basename "$GAME_UNIT")"
 [[ "$(stat -c %a "$INSTANCE")" == 710 ]]
 echo "PASS: real systemd helper, full archive, game PID preserved, 0710 intact"
+
+# Reproduce the Stop authorization regression using only the disposable game.
+# First prove the previous backup did not restart the running fixture (above).
+systemctl stop "$(basename "$GAME_UNIT")"
+sed -i 's|^ExecStart=/usr/bin/sleep 300$|ExecStart=/usr/bin/false|' "$GAME_UNIT"
+systemctl daemon-reload
+systemctl start "$(basename "$GAME_UNIT")" || true
+for attempt in $(seq 1 50); do
+  [[ "$(systemctl show --value -p ActiveState "$(basename "$GAME_UNIT")")" == failed ]] && break
+  sleep 0.1
+done
+[[ "$(systemctl show --value -p ActiveState "$(basename "$GAME_UNIT")")" == failed ]]
+[[ "$(systemctl show --value -p MainPID "$(basename "$GAME_UNIT")")" == 0 ]]
+runuser -u "$AGENT" -- systemctl --no-ask-password reset-failed "$(basename "$GAME_UNIT")"
+[[ "$(systemctl show --value -p ActiveState "$(basename "$GAME_UNIT")")" == inactive ]]
+[[ "$(systemctl show --value -p MainPID "$(basename "$GAME_UNIT")")" == 0 ]]
+[[ "$(stat -c %a "$INSTANCE")" == 710 ]]
+echo "PASS: real Polkit reset-failed authorization for disposable Capivara instance"
