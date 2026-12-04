@@ -123,6 +123,14 @@ def project_runtime_spec(spec:dict[str,Any],snapshot:dict[str,Any])->dict[str,An
  result["content_activation_checksum"]=str(snapshot.get("checksum") or "")
  return result
 
+def requires_privileged_runtime_projection(spec:dict[str,Any])->bool:
+ from dayz_mod_projection import is_dayz
+ return is_dayz(spec)
+
+def runtime_projection_requires_inactive(spec:dict[str,Any])->bool:
+ from dayz_mod_projection import workshop_aliases
+ return bool(workshop_aliases(spec))
+
 def _configuration_root(spec:dict[str,Any])->Path:
  raw=spec.get("instance_state_root") or spec.get("configuration_root") or spec.get("working_directory") or spec.get("path")
  if not raw:raise ContentRuntimeActivationError("content activation has no configuration root")

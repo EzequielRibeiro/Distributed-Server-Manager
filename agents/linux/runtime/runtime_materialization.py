@@ -6,9 +6,8 @@ from typing import Any
 import instance_runtime
 import privileged_materialization
 from adapters import resolve_adapter
-from dayz_mod_projection import is_dayz, workshop_aliases
 from content_activation_projection import activation_snapshot,runtime_projection_inputs
-from content_activation_runtime import materialize_content_activation,project_runtime_spec
+from content_activation_runtime import materialize_content_activation,project_runtime_spec,requires_privileged_runtime_projection,runtime_projection_requires_inactive
 from materializers import resolve_materializer
 from runtime_events import emit_runtime_event
 from runtime_spec import validate_runtime_spec
@@ -24,7 +23,7 @@ def _project(spec:dict[str,Any])->dict[str,Any]:
 def materialize(config:dict[str,Any],spec:dict[str,Any])->dict[str,Any]:
  agent_id=str(config.get("agent_id") or "").strip();projected=_project(spec);normalized=validate_runtime_spec(projected,expected_agent_id=agent_id);emit_runtime_event(_state_dir(),"INSTANCE_RUNTIME_MATERIALIZING",instance_id=normalized["instance_id"],agent_id=agent_id);materializer=resolve_materializer(normalized)
  try:
-  content_files=materialize_content_activation(normalized);operation=(privileged_materialization.materialize(config,normalized)["operation"] if workshop_aliases(normalized) else materializer.apply(normalized));record=instance_runtime.register_instance({**normalized,"observed_state":"unknown","materialized":True});event=emit_runtime_event(_state_dir(),"INSTANCE_RUNTIME_READY",instance_id=normalized["instance_id"],agent_id=agent_id,data={"adapter":normalized["adapter"],"changed":bool(operation.get("changed")),"content_files":content_files});return {"spec":normalized,"instance":record,"operation":operation,"content_files":content_files,"event":event}
+  content_files=materialize_content_activation(normalized);operation=(privileged_materialization.materialize(config,normalized)["operation"] if runtime_projection_requires_inactive(normalized) else materializer.apply(normalized));record=instance_runtime.register_instance({**normalized,"observed_state":"unknown","materialized":True});event=emit_runtime_event(_state_dir(),"INSTANCE_RUNTIME_READY",instance_id=normalized["instance_id"],agent_id=agent_id,data={"adapter":normalized["adapter"],"changed":bool(operation.get("changed")),"content_files":content_files});return {"spec":normalized,"instance":record,"operation":operation,"content_files":content_files,"event":event}
  except Exception as exc:
   emit_runtime_event(_state_dir(),"INSTANCE_RUNTIME_FAILED",instance_id=normalized["instance_id"],agent_id=agent_id,data={"phase":"materialize","error":str(exc)[:2000]});raise
 
@@ -35,13 +34,13 @@ def reconcile(config:dict[str,Any],instance_id:str)->dict[str,Any]:
  if not materialized.get("exists") or not materialized.get("owned"):raise RuntimeError("instance runtime is not safely materialized")
  private_content=("content_projection" in normalized)
  if not materialized.get("matches"):
-  if is_dayz(normalized) and workshop_aliases(normalized):
+  if runtime_projection_requires_inactive(normalized):
    state=resolve_adapter(normalized).status(normalized)
    if state.get("running") and normalized["desired_state"]=="stopped":
     resolve_adapter(normalized).stop(normalized)
    elif state.get("active_state") not in {"inactive","failed"} or state.get("main_pid"):
-    return {"instance_id":instance_id,"desired_state":normalized["desired_state"],"observed_state":instance_runtime._observed_state(state,record.get("observed_state")),"changed":False,"deferred":True,"reason":"dayz_projection_requires_stop","instance":record}
-  if private_content or is_dayz(normalized):privileged_materialization.materialize(config,normalized)
+    return {"instance_id":instance_id,"desired_state":normalized["desired_state"],"observed_state":instance_runtime._observed_state(state,record.get("observed_state")),"changed":False,"deferred":True,"reason":"content_projection_requires_stop","instance":record}
+  if private_content or requires_privileged_runtime_projection(normalized):privileged_materialization.materialize(config,normalized)
   else:materializer.apply(normalized)
  content_files=(privileged_materialization.sync_private_content(config,normalized) if private_content else materialize_content_activation(normalized))
  adapter=resolve_adapter(normalized);before=adapter.status(normalized);desired=normalized["desired_state"];running=bool(before.get("running"));operation=None
