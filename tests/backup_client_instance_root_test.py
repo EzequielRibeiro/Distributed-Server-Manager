@@ -246,7 +246,10 @@ class BackupClientInstanceRootTest(unittest.TestCase):
         command["policy"]["keep_single_operational"] = False
         command["policy"]["retention_count"] = 1
         command["policy"]["retention_days"] = 14
-        with patch.object(backup_client, "get_instance", return_value=self.record):
+        with (
+            patch.object(backup_client, "get_instance", return_value=self.record),
+            patch.object(backup_client.shutil, "disk_usage", return_value=type("Disk", (), {"free": 64 * 1024**3})()),
+        ):
             first = backup_client._create(self.config, command)
             second = backup_client._create(self.config, command)
         self.assertTrue(Path(first["artifact_path"]).exists())

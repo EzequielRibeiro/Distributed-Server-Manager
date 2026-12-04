@@ -15,6 +15,9 @@ import backup_client
 
 
 class RestoreRollbackSafetyTest(unittest.TestCase):
+    def setUp(self):
+        state = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(backup_client, "STATE_ROOT", Path(state)))
     @staticmethod
     def _valid_archive(path):
         with tarfile.open(path, "w") as archive:

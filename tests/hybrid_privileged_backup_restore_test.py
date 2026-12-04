@@ -23,10 +23,14 @@ import restore_instance_backup
 
 
 class HybridPrivilegedBackupRestoreTest(unittest.TestCase):
+    def setUp(self):
+        state = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(backup_client, "STATE_ROOT", Path(state)))
     def test_non_hybrid_restore_keeps_direct_path(self):
         direct = Mock(return_value={"backup_id": "backup-1"})
         privileged = Mock()
         with (
+            patch.object(backup_client, "_owned", return_value=({}, backup_client.STATE_ROOT)),
             patch.object(backup_client, "_restore_direct", direct),
             patch.object(
                 backup_client,
@@ -56,6 +60,7 @@ class HybridPrivilegedBackupRestoreTest(unittest.TestCase):
         privileged = Mock(return_value={"backup_id": "backup-1"})
         template = "dsm-hybrid-agent-backup-restore@{command_id}.service"
         with (
+            patch.object(backup_client, "_owned", return_value=({}, backup_client.STATE_ROOT)),
             patch.object(backup_client, "_restore_direct", direct),
             patch.object(
                 backup_client,
