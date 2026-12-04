@@ -5,7 +5,7 @@ import hashlib, json, os, pwd, re, stat, subprocess
 from pathlib import Path
 from typing import Any,Callable
 from adapters.systemd import unit_for_instance
-from dayz_mod_projection import ProjectionUnavailable, mount_entries
+from runtime_content_projection import ProjectionUnavailable, mount_entries
 from runtime_secret_store import RuntimeSecretError,credential_path
 from .base import InstanceRuntimeMaterializer,MaterializerError
 from .instance_state_access import reconcile_instance_root_traversal
