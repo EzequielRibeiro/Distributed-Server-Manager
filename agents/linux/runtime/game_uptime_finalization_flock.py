@@ -14,6 +14,7 @@ import grp
 import os
 from pathlib import Path
 import stat
+import signal
 import threading
 from typing import Iterator
 
@@ -126,20 +127,32 @@ def tracked_agent_operation() -> Iterator[bool]:
     Agent; no positive acknowledgement or update authorization is implied.
     """
     from game_uptime_maintenance_hold import observe
-    with ExitStack() as stack:
+    # A denied caller may sleep inside its context. Never lend it a
+    # shared inode, and avoid acquiring one at all while admission is closed.
+    stack = ExitStack()
+    try:
         try:
-            stack.enter_context(shared_finalization_lock())
-            snapshot = observe()
+            first = observe()
+            if not isinstance(first, dict) or first.get("active") is not False:
+                admitted = False
+            else:
+                stack.enter_context(shared_finalization_lock())
+                snapshot = observe()
+                admitted = isinstance(snapshot, dict) and snapshot.get("active") is False
         except (FinalizationFenceUnavailable, OSError, RuntimeError, ValueError):
-            yield False
-            return
-        yield isinstance(snapshot, dict) and snapshot.get("active") is False
+            admitted = False
+        if not admitted:
+            stack.close()
+        yield admitted
+    finally:
+        stack.close()
 
 
 @contextmanager
 def exclusive_finalization_lock(*, path: Path = LOCK_PATH,
                                 trusted_uid: int | None = None,
-                                group_gid: int | None = None
+                                group_gid: int | None = None,
+                                wait_seconds: float = 0
                                 ) -> Iterator[dict[str, object]]:
     """Root coordinator's local EX witness; never a release authorization."""
     path = Path(path)
@@ -149,7 +162,25 @@ def exclusive_finalization_lock(*, path: Path = LOCK_PATH,
     fd = _open_inode(path, owner_uid, agent_gid)
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if wait_seconds:
+                # The standalone legacy Agent may briefly reacquire SH even
+                # under a hold. Queue an EX waiter in the kernel instead of
+                # polling past its short release windows. Never force release.
+                if (not 0 < wait_seconds <= 45
+                        or threading.current_thread() is not threading.main_thread()
+                        or signal.getitimer(signal.ITIMER_REAL) != (0.0, 0.0)):
+                    raise FinalizationFenceUnavailable("unsafe_finalization_wait")
+                def expired(signum, frame):
+                    raise FinalizationFenceUnavailable("finalization_lock_busy")
+                previous = signal.signal(signal.SIGALRM, expired)
+                try:
+                    signal.setitimer(signal.ITIMER_REAL, wait_seconds)
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                finally:
+                    signal.setitimer(signal.ITIMER_REAL, 0)
+                    signal.signal(signal.SIGALRM, previous)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             raise FinalizationFenceUnavailable("finalization_lock_busy") from exc
         try:

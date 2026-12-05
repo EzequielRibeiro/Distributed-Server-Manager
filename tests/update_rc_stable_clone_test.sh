@@ -34,7 +34,7 @@ ACTIVE_GAME_UNITS=()
 DISCOVERED_SERVICES=()
 RESTORE_SERVICES=()
 STOP_SERVICES=()
-systemctl() { :; }
+update_systemctl() { :; }
 stop_services() { :; }
 restart_services() { :; }
 stop_game_instances() { :; }

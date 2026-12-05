@@ -145,8 +145,9 @@ class UpdatePreflightTest(unittest.TestCase):
         # Pure orchestration fixture: no installed admission, systemd, or game
         # operation is exercised by these mocked callbacks.
         engine = Mock()
-        scope = {"all_mutators_fenced": False, "external_jobs_acked": False,
-                 "checkpoint": Mock()}
+        tx = "a" * 32
+        scope = {"transaction_id": tx, "all_mutators_fenced": False,
+                 "external_jobs_acked": False, "checkpoint": Mock()}
         with self.assertRaises(owner.InstalledTransactionBlocked):
             owner._execute_file_transaction(engine, scope, restart_required=True)
         engine.apply.assert_not_called()
@@ -156,6 +157,8 @@ class UpdatePreflightTest(unittest.TestCase):
             return {"status": "restart_transition_recorded", "sequence": count[0],
                     "live_no_drain_authorized": False}
         scope.update(all_mutators_fenced=True, external_jobs_acked=True,
+                     mark_apply_started=lambda: {"status": "distributed_apply_phase_durable",
+                                                 "transaction_id": tx},
                      restart_receipt_count=lambda: count[0],
                      restart_control_plane=restart_once)
         self.assertEqual(owner._execute_file_transaction(engine, scope, restart_required=True),
@@ -279,7 +282,9 @@ class UpdatePreflightTest(unittest.TestCase):
             owner._require_retained_admission({**scope, "expires_at": 1700001000}, options)
         checkpoint.assert_not_called()
         retained = {
-            **scope, "all_mutators_fenced": True, "external_jobs_acked": True,
+            **scope, "all_mutators_fenced": True, "remote_agents_acked": True,
+            "external_jobs_acked": True,
+            "durable_transaction_acknowledgements_verified": True,
         }
         with self.assertRaisesRegex(owner.InstalledTransactionBlocked,
                                     "managed_local_mutator_coverage_unverified"):
@@ -359,6 +364,24 @@ class UpdatePreflightTest(unittest.TestCase):
             with self.assertRaisesRegex(lease.LocalScopeLeaseBlocked, "source_changed"):
                 lease._check_hybrid_mutators(installed, snapshot, units,
                                              systemctl=systemctl, identity=identity)
+
+    def test_read_only_lock_witness_ignores_occupancy_but_rejects_inode_drift(self):
+        review = module._load("dsm928_lock_snapshot_test",
+                              "game-uptime-operational-release-review.py")
+        witness = {
+            "status": "incomplete_live_admission_evidence",
+            "controller_agent_http": {"path": "/controller", "status": "lock_free_not_ack",
+                                     "inode_identity": (1, 42)},
+            "workers": {"worker": {"path": "/worker", "status": "in_flight_or_fenced",
+                                   "inode_identity": (1, 43)}},
+        }
+        original = review._local_fence_identities(witness)
+        witness["controller_agent_http"]["status"] = "in_flight_or_fenced"
+        self.assertEqual(review._local_fence_identities(witness), original)
+        witness["workers"]["worker"]["inode_identity"] = (1, 44)
+        self.assertNotEqual(review._local_fence_identities(witness), original)
+        witness["workers"]["worker"]["status"] = "unverified"
+        self.assertIsNone(review._local_fence_identities(witness))
 
     def test_root_reviewed_inputs_bind_inventory_and_contracts_to_archive(self):
         import hashlib

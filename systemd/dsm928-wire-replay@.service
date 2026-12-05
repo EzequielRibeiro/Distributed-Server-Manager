@@ -12,7 +12,7 @@ Group=root
 WorkingDirectory=/usr/local/libexec/capivara-dsm-928
 # Root-only audited snapshot, NEVER the writable /opt/dsm application tree.
 # Python isolated mode ignores user site and injected PYTHONPATH.
-ExecStart=/usr/bin/python3 -I -S /usr/local/libexec/capivara-dsm-928/game_uptime_wire_replay_service.py --expected-dashboard-user {{DSM_USER}}
+ExecStart=/usr/bin/python3 -I -S -B /usr/local/libexec/capivara-dsm-928/game_uptime_wire_replay_service.py --expected-dashboard-user {{DSM_USER}}
 StandardInput=socket
 StandardOutput=journal
 StandardError=journal

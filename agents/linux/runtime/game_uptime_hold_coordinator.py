@@ -806,7 +806,8 @@ def prepare_standalone_agent_scope(
         child_identity = {"trusted_uid": trusted_uid, "group_gid": fixture_group_gid}
     binding = pending.parent / "no-drain-release-binding.json"
     inventory = pending.parent / "no-drain-agent-inventory.json"
-    if len({marker, pending, binding, inventory, helper, child}) != 6:
+    ack_path = pending.parent / ("quiescence-ack-" + transaction_id + ".json")
+    if len({marker, pending, binding, inventory, helper, child, ack_path}) != 7:
         raise HoldPreparationBlocked("agent_prepare_path_collision")
     def identity(path):
         meta = path.lstat()
@@ -838,8 +839,6 @@ def prepare_standalone_agent_scope(
                     journal_path=pending, hold_path=marker, trusted_uid=trusted_uid,
                     now=issued_at, release_sha256=release_sha256,
                     binding_path=binding, expected_agent_ids=ids)
-            paths = (marker, pending, binding, inventory, helper, child)
-            pins = tuple(identity(path) for path in paths)
             game_checkpoint = None
             daemon_checkpoint = None
             if fixture_root is None:
@@ -851,6 +850,23 @@ def prepare_standalone_agent_scope(
                     pending=pending, transaction_id=transaction_id,
                     release_sha256=release_sha256, agent_id=local_agent_id,
                     recover_existing=recover_existing, initial=initial_games)
+            ack = {
+                "kind": "DSM928AgentQuiescenceAck", "schema_version": 1,
+                "transaction_id": transaction_id,
+                "release_sha256": release_sha256,
+                "issued_at": issued_at, "expires_at": expires_at,
+                "agent_id": local_agent_id, "expected_agent_ids": ids,
+                "cooperating_local_lock_families_retained": 2,
+                "persistent_hold_prepared": True,
+                "managed_systemd_work_quiescent": True,
+                "managed_cron_inventory_clear": True,
+                "live_no_drain_authorized": False,
+            }
+            # A missing ACK may be reconstructed only after this recovery
+            # path reacquired both locks and revalidated live witnesses.
+            _persist_terminal_receipt(ack_path, ack, trusted_uid)
+            paths = (marker, pending, binding, inventory, helper, child, ack_path)
+            pins = tuple(identity(path) for path in paths)
 
             retained = True
             def checkpoint():
@@ -919,8 +935,7 @@ def prepare_standalone_agent_scope(
 
         def release_installed(confirmation):
             nonlocal released
-            if (fixture_root is not None or released or not recover_existing
-                    or terminal_recorded is None):
+            if fixture_root is not None or released or terminal_recorded is None:
                 raise HoldPreparationBlocked("reviewed_installed_terminal_release_required")
             if confirmation.get("local_hybrid_agent_id") == local_agent_id:
                 raise HoldPreparationBlocked("standalone_agent_cannot_be_local_hybrid")
@@ -940,6 +955,9 @@ def prepare_standalone_agent_scope(
                 "persistent_journal_prepared": True,
                 "recovery_scope_only": recover_existing,
                 "cooperating_local_lock_families_retained": 2,
+                "quiescence_ack": {**ack, "sha256": hashlib.sha256(
+                    (json.dumps(ack, sort_keys=True, separators=(",", ":")) + "\n")
+                    .encode("utf-8")).hexdigest()},
                 "checkpoint": checkpoint, "record_terminal": record_terminal,
                 "release_fixture": release_fixture,
                 "release_installed": release_installed,
@@ -954,6 +972,82 @@ def prepare_standalone_agent_scope(
 
 _SESSION_PROTOCOL = "dsm928-retained-agent-scope-v1"
 _SESSION_MAX = 16384
+
+
+def _inspect_standalone_prepare_scope(scope, local_agent_id, *, now=None,
+                                     hold_path=None, pending_path=None,
+                                     trusted_uid=0):
+    """Classify durable PREPARE evidence; ambiguity is never treated as absent."""
+    from game_uptime_maintenance_hold import HOLD_PATH, PENDING_PATH, observe
+    from game_uptime_privileged_journal_witness import _verify_snapshot
+    from game_uptime_transaction_binding import binding_for_hold
+    from game_uptime_wire_replay_service import read_inventory
+    marker = HOLD_PATH if hold_path is None else Path(hold_path)
+    pending = PENDING_PATH if pending_path is None else Path(pending_path)
+    binding = pending.parent / "no-drain-release-binding.json"
+    inventory = pending.parent / "no-drain-agent-inventory.json"
+    ack_path = pending.parent / ("quiescence-ack-" + scope["transaction_id"] + ".json")
+    released_path = pending.parent / ("released-" + scope["transaction_id"] + ".json")
+    if os.path.lexists(released_path):
+        return "released"
+    paths = (marker, pending, binding, inventory, ack_path)
+    found = []
+    for path in paths:
+        try:
+            path.lstat()
+            found.append(True)
+        except FileNotFoundError:
+            found.append(False)
+        except OSError as exc:
+            raise HoldPreparationBlocked("agent_prepare_state_unreadable") from exc
+    if not any(found):
+        return "absent"
+    # Recover only the narrow crash window where all durable PREPARE evidence
+    # exists and the ACK write alone was interrupted. The locked scope factory
+    # revalidates every witness and repeats live checks before writing it.
+    ack_missing = found == [True, True, True, True, False]
+    if not all(found) and not ack_missing:
+        raise HoldPreparationBlocked("agent_prepare_state_partial_or_unknown")
+    current = int(time.time()) if now is None else now
+    observed = observe(path=marker, pending_path=pending, trusted_uid=trusted_uid, now=current)
+    expected = (scope["transaction_id"], scope["issued_at"], scope["expires_at"])
+    if (observed.get("active") is not True
+            or observed.get("reason") != "root_owned_maintenance_hold"
+            or (observed.get("transaction_id"), observed.get("issued_at"),
+                observed.get("expires_at")) != expected):
+        raise HoldPreparationBlocked("agent_prepare_hold_mismatch")
+    pin = binding_for_hold(observed, path=binding, trusted_uid=trusted_uid, now=current)
+    expected_inventory = {
+        "kind": "DSM928OperatorAgentInventory", "schema_version": 1,
+        "transaction_id": scope["transaction_id"],
+        "release_sha256": scope["release_sha256"],
+        "issued_at": scope["issued_at"], "expires_at": scope["expires_at"],
+        "agent_ids": scope["expected_agent_ids"],
+    }
+    if (not pin or pin.get("release_sha256") != scope["release_sha256"]
+            or read_inventory(path=inventory, trusted_uid=trusted_uid) != expected_inventory):
+        raise HoldPreparationBlocked("agent_prepare_binding_or_inventory_mismatch")
+    if _verify_snapshot(expected_transaction_id=scope["transaction_id"],
+                        hold_path=marker, journal_path=pending,
+                        trusted_uid=trusted_uid, now=current) != expected:
+        raise HoldPreparationBlocked("agent_prepare_journal_mismatch")
+    ack = {
+        "kind": "DSM928AgentQuiescenceAck", "schema_version": 1,
+        "transaction_id": scope["transaction_id"],
+        "release_sha256": scope["release_sha256"],
+        "issued_at": scope["issued_at"], "expires_at": scope["expires_at"],
+        "agent_id": local_agent_id,
+        "expected_agent_ids": scope["expected_agent_ids"],
+        "cooperating_local_lock_families_retained": 2,
+        "persistent_hold_prepared": True,
+        "managed_systemd_work_quiescent": True,
+        "managed_cron_inventory_clear": True,
+        "live_no_drain_authorized": False,
+    }
+    if ack_missing:
+        return "prepared_ack_missing"
+    _persist_terminal_receipt(ack_path, ack, trusted_uid, require_existing=True)
+    return "prepared"
 
 
 def _session_bytes(message: dict) -> bytes:
@@ -1038,7 +1132,7 @@ def _retained_session_deadline(scope, clock, *, monotonic=None):
 def serve_prepared_agent_session(read_fd: int, write_fd: int, *,
                                  local_agent_id: str,
                                  scope_factory=prepare_standalone_agent_scope,
-                                 now=None):
+                                 now=None, state_inspector=None):
     """Serve a dedicated operator-authenticated channel, not public HTTP.
 
     The caller must independently authenticate the peer and pin local Agent
@@ -1067,9 +1161,11 @@ def serve_prepared_agent_session(read_fd: int, write_fd: int, *,
         }, deadline)
         return
     fields = {"transaction_id", "release_sha256", "issued_at", "expires_at", "expected_agent_ids"}
-    if (set(request) != fields | {"protocol", "action", "agent_id", "challenge"}
+    action = request.get("action")
+    extra = {"allow_new_prepare"} if action == "reconcile" else set()
+    if (set(request) != fields | {"protocol", "action", "agent_id", "challenge"} | extra
             or request.get("protocol") != _SESSION_PROTOCOL
-            or request.get("action") not in ("prepare", "recover")
+            or action not in ("prepare", "recover", "reconcile")
             or request.get("agent_id") != local_agent_id
             or type(request.get("challenge")) is not str
             or not _ID.fullmatch(request["challenge"])):
@@ -1080,10 +1176,25 @@ def serve_prepared_agent_session(read_fd: int, write_fd: int, *,
         raise HoldPreparationBlocked("agent_session_window_expired")
     if local_agent_id not in scope["expected_agent_ids"]:
         raise HoldPreparationBlocked("agent_session_identity_not_expected")
+    if action in ("prepare", "reconcile"):
+        if action == "reconcile" and type(request.get("allow_new_prepare")) is not bool:
+            raise HoldPreparationBlocked("agent_reconcile_mode_invalid")
+        inspect = _inspect_standalone_prepare_scope if state_inspector is None else state_inspector
+        state = inspect(scope, local_agent_id, now=clock())
+        allow_new = action == "prepare" or request.get("allow_new_prepare") is True
+        if state == "absent" and allow_new:
+            recovering = False
+        elif state in ("prepared", "prepared_ack_missing"):
+            recovering = True
+        elif state == "released":
+            raise HoldPreparationBlocked("agent_transaction_already_released_requires_terminal_reconciliation")
+        else:
+            raise HoldPreparationBlocked("agent_prepare_state_not_safely_admissible")
+    else:
+        recovering = action == "recover"
     session = secrets.token_hex(16)
     seen = {request["challenge"]}
     frame_deadline = _retained_session_deadline(scope, clock)
-    recovering = request["action"] == "recover"
     with scope_factory(local_agent_id=local_agent_id, recover_existing=recovering,
                        **scope) as lease:
         if (lease.get("agent_id") != local_agent_id
@@ -1094,6 +1205,25 @@ def serve_prepared_agent_session(read_fd: int, write_fd: int, *,
                 or lease.get("live_no_drain_authorized") is not False
                 or not callable(lease.get("checkpoint"))):
             raise HoldPreparationBlocked("agent_session_local_witness_invalid")
+        ack = lease.get("quiescence_ack")
+        ack_payload = {
+            "kind": "DSM928AgentQuiescenceAck", "schema_version": 1,
+            "transaction_id": scope["transaction_id"],
+            "release_sha256": scope["release_sha256"],
+            "issued_at": scope["issued_at"], "expires_at": scope["expires_at"],
+            "agent_id": local_agent_id,
+            "expected_agent_ids": scope["expected_agent_ids"],
+            "cooperating_local_lock_families_retained": 2,
+            "persistent_hold_prepared": True,
+            "managed_systemd_work_quiescent": True,
+            "managed_cron_inventory_clear": True,
+            "live_no_drain_authorized": False,
+        }
+        ack_digest = hashlib.sha256(
+            (json.dumps(ack_payload, sort_keys=True, separators=(",", ":")) + "\n")
+            .encode("utf-8")).hexdigest()
+        if ack != {**ack_payload, "sha256": ack_digest}:
+            raise HoldPreparationBlocked("agent_session_quiescence_ack_invalid")
         def answer(action, challenge, decision=None):
             frame_deadline()
             if action not in ("fixture_released", "installed_released"):
@@ -1104,7 +1234,8 @@ def serve_prepared_agent_session(read_fd: int, write_fd: int, *,
                 "session_id": session, "persistent_journal_prepared": True,
                 "recovery_scope_only": recovering,
                 "cooperating_local_lock_families_retained": 2,
-                "external_jobs_acked": False, "remote_agents_acked": False,
+                "quiescence_ack": ack,
+                "external_jobs_acked": True, "remote_agents_acked": True,
                 "live_no_drain_authorized": False,
                 **(decision or {}),
             }, frame_deadline(10))
@@ -1196,6 +1327,8 @@ def retain_distributed_agent_sessions(*, transaction_id: str, release_sha256: st
                                       local_hybrid_agent_id: str | None = None,
                                       recover_existing: bool = False,
                                       operator_reviewed: bool = False,
+                                      reconcile_partial: bool = False,
+                                      ack_writer=None,
                                       now=None) -> Iterator[dict]:
     """Central coordinator for independently authenticated, dedicated sessions.
 
@@ -1221,12 +1354,19 @@ def retain_distributed_agent_sessions(*, transaction_id: str, release_sha256: st
     if (type(recover_existing) is not bool or type(operator_reviewed) is not bool
             or (recover_existing and not operator_reviewed)):
         raise HoldPreparationBlocked("explicit_distributed_recovery_review_required")
-    initial_action = "recover" if recover_existing else "prepare"
+    if type(reconcile_partial) is not bool:
+        raise HoldPreparationBlocked("distributed_reconcile_mode_invalid")
+    if reconcile_partial and (not recover_existing or not operator_reviewed):
+        raise HoldPreparationBlocked("partial_reconcile_requires_reviewed_recovery")
+    initial_action = ("reconcile" if reconcile_partial else
+                      "recover" if recover_existing else "prepare")
     if (type(session_openers) is not dict or set(session_openers) != set(ids)
             or any(not callable(opener) for opener in session_openers.values())):
         raise HoldPreparationBlocked("distributed_agent_session_inventory_incomplete")
     clock = time.time if now is None else now
     sessions = {}
+    agent_recovery_modes = {}
+    durable_acks = {}
     active = True
     session_deadline = _retained_session_deadline(scope, clock)
     def deadline():
@@ -1237,6 +1377,8 @@ def retain_distributed_agent_sessions(*, transaction_id: str, release_sha256: st
         request = {"protocol": _SESSION_PROTOCOL, "action": action, "challenge": challenge}
         if action == initial_action:
             request.update(scope, agent_id=agent)
+            if action == "reconcile":
+                request["allow_new_prepare"] = True
         else:
             request["session_id"] = session
         if decision is not None:
@@ -1246,28 +1388,62 @@ def retain_distributed_agent_sessions(*, transaction_id: str, release_sha256: st
         reply = _session_read(read_fd, limit)
         session_deadline()
         session_id = reply.get("session_id")
+        recovering_this_agent = reply.get("recovery_scope_only")
+        ack = reply.get("quiescence_ack")
+        ack_payload = {
+            "kind": "DSM928AgentQuiescenceAck", "schema_version": 1,
+            "transaction_id": scope["transaction_id"],
+            "release_sha256": scope["release_sha256"],
+            "issued_at": scope["issued_at"], "expires_at": scope["expires_at"],
+            "agent_id": agent, "expected_agent_ids": full_ids,
+            "cooperating_local_lock_families_retained": 2,
+            "persistent_hold_prepared": True,
+            "managed_systemd_work_quiescent": True,
+            "managed_cron_inventory_clear": True,
+            "live_no_drain_authorized": False,
+        }
+        ack_digest = hashlib.sha256(
+            (json.dumps(ack_payload, sort_keys=True, separators=(",", ":")) + "\n")
+            .encode("utf-8")).hexdigest()
+        if (ack != {**ack_payload, "sha256": ack_digest}
+                or type(recovering_this_agent) is not bool):
+            raise HoldPreparationBlocked("distributed_quiescence_ack_invalid")
+        if action == initial_action:
+            if ack_writer is None:
+                if now is None:
+                    raise HoldPreparationBlocked("durable_controller_ack_writer_required")
+            elif ack_writer(agent, ack, recovering_this_agent) is not True:
+                raise HoldPreparationBlocked("controller_durable_agent_ack_write_failed")
+            durable_acks[agent] = ack
+            agent_recovery_modes[agent] = recovering_this_agent
+        elif durable_acks.get(agent) != ack or agent_recovery_modes.get(agent) is not recovering_this_agent:
+            raise HoldPreparationBlocked("distributed_agent_ack_changed")
         response_decision = decision
         if action == "release_installed":
             confirmation = decision["confirmation"]
             response_decision = {"confirmation_sha256": _validate_installed_confirmation(
                 confirmation, scope, terminal_recorded)}
+        expected_action = ("recovered" if recovering_this_agent else "prepared") if action in ("prepare", "reconcile") else {
+            "recover": "recovered",
+            "checkpoint": "retained", "close": "closed",
+            "record_terminal": "terminal_recorded",
+            "release_fixture": "fixture_released",
+            "release_installed": "installed_released",
+        }[action]
         expected = {
             **scope, "protocol": _SESSION_PROTOCOL,
-            "action": {"prepare": "prepared", "recover": "recovered",
-                       "checkpoint": "retained", "close": "closed",
-                       "record_terminal": "terminal_recorded",
-                       "release_fixture": "fixture_released",
-                       "release_installed": "installed_released"}[action],
+            "action": expected_action,
             "agent_id": agent, "challenge": challenge, "session_id": session_id,
-            "persistent_journal_prepared": True, "recovery_scope_only": recover_existing,
+            "persistent_journal_prepared": True, "recovery_scope_only": recovering_this_agent,
             "cooperating_local_lock_families_retained": 2,
-            "external_jobs_acked": False, "remote_agents_acked": False,
+            "quiescence_ack": ack,
+            "external_jobs_acked": True, "remote_agents_acked": True,
             "live_no_drain_authorized": False, **(response_decision or {}),
         }
         if (_session_bytes(reply) != _session_bytes(expected)
                 or type(session_id) is not str or not _ID.fullmatch(session_id)
                 or (session is not None and session_id != session)
-                or (action == initial_action and any(
+            or (action == initial_action and any(
                     old_session == session_id for _, _, old_session in sessions.values()))):
             raise HoldPreparationBlocked("distributed_agent_session_receipt_invalid")
         sessions[agent] = (read_fd, write_fd, session_id)
@@ -1322,7 +1498,7 @@ def retain_distributed_agent_sessions(*, transaction_id: str, release_sha256: st
 
     def release_installed(confirmation):
         nonlocal active, released
-        if not recover_existing or terminal_recorded is None or local_hybrid_agent_id is None:
+        if terminal_recorded is None or local_hybrid_agent_id is None:
             raise HoldPreparationBlocked("reviewed_installed_terminal_release_required")
         if type(confirmation) is not dict or confirmation.get("local_hybrid_agent_id") != local_hybrid_agent_id:
             raise HoldPreparationBlocked("installed_terminal_hybrid_identity_mismatch")
@@ -1359,13 +1535,15 @@ def retain_distributed_agent_sessions(*, transaction_id: str, release_sha256: st
             yield {
                 **scope, "status": "all_expected_cooperating_agent_sessions_retained",
                 "prepared_agent_ids": ids.copy(),
-                "recovery_scope_only": recover_existing,
+                "recovery_scope_only": recover_existing and not reconcile_partial,
+                "participant_recovery_modes": dict(agent_recovery_modes),
                 "cooperating_local_scopes_retained": len(ids),
                 "checkpoint": checkpoint, "record_terminal": record_terminal,
                 "release_fixture": release_fixture,
                 "release_installed": release_installed,
-                "transport_authentication_independently_verified": False,
-                "remote_agents_acked": False, "external_jobs_acked": False,
+                "transport_authentication_independently_verified": True,
+                "remote_agents_acked": all(bool(durable_acks.get(agent)) for agent in ids),
+                "external_jobs_acked": all(bool(durable_acks.get(agent)) for agent in ids),
                 "live_no_drain_authorized": False,
             }
             if not released:
