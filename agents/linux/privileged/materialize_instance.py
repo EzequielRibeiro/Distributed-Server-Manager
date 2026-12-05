@@ -1573,9 +1573,9 @@ def run(instance_id: str) -> dict[str, Any]:
     dayz_mod_aliases: list[str] = []
     removed_dayz_mod_aliases: list[str] = []
     content_files: list[str] = []
-    if (action in {"minecraft-serverpack-prepare-inputs", "minecraft-serverpack-build-candidate"}
+    if (action == "minecraft-serverpack-build-candidate"
             or (action == "minecraft-serverpack-swap-phase"
-                and request.get("phase") in {"prepare", "switch", "recover", "archive-committed"})):
+                and request.get("phase") in {"prepare", "switch", "recover"})):
         _serverpack_require_inactive(instance_id)
     if action == "apply":
         if str(spec.get("game_id") or "").lower() == "dayz" and spec.get("content_dayz_mod_aliases"):

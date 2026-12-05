@@ -1123,7 +1123,8 @@ def _delete(config, command):
         raise ValueError("automatic backup deletion is disabled")
     instance_id = _safe(command["instance_id"])
     _owned(config, instance_id)
-    with operation_gate(STATE_ROOT, instance_id):
+    replacement = (command.get("policy") or {}).get("retention_replacement")
+    with operation_gate(STATE_ROOT, instance_id, exclusive=replacement is not None):
         return _delete_admitted(config, command)
 
 
@@ -1141,6 +1142,16 @@ def _delete_admitted(config, command):
             "artifact_path": None,
             "already_absent": True,
         }
+    replacement = (command.get("policy") or {}).get("retention_replacement")
+    if replacement is not None:
+        if not isinstance(replacement, dict) or replacement.get("backup_id") == backup_id:
+            raise PermissionError("backup retention replacement identity invalid")
+        successor = _artifact(instance_id, replacement.get("backup_id"))
+        size = replacement.get("size_bytes")
+        if (type(size) is not int or size <= 0 or successor.stat().st_size != size
+                or _digest(successor) != replacement.get("sha256")):
+            raise PermissionError("backup retention replacement integrity mismatch")
+        _validate_archive_payload(successor)
     artifact.unlink()
     return {
         "backup_id": backup_id,

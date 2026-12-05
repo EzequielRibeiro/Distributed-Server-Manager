@@ -8,8 +8,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
+import shutil
+import stat
+import tempfile
 from pathlib import Path
 from typing import Any
+
+from permission_policy import _open_directory
+
+_RECEIPT = "minecraft-serverpack-finalization-receipt.json"
+_ROLLBACK = "runtime.migration-rollback"
 
 
 class CheckpointVerificationError(RuntimeError):
@@ -31,6 +41,7 @@ def _json_file(path: Path) -> tuple[dict[str, Any], bytes]:
 
 def discover_committed_checkpoint(
     root: Path, *, plan_sha256: str, loader_version: str,
+    instance_id: str | None = None, agent_id: str | None = None,
 ) -> dict[str, Any]:
     """Identify active or archived committed journal, without modifying files.
 
@@ -76,14 +87,115 @@ def discover_committed_checkpoint(
         journal, raw = _json_file(archive / "minecraft-serverpack-migration.json")
         if hashlib.sha256(raw).hexdigest() != digest:
             raise CheckpointVerificationError("archived journal SHA mismatch")
-        if (root / "runtime.migration-rollback").exists():
+        live_rollback = root / _ROLLBACK
+        if live_rollback.exists() or live_rollback.is_symlink():
             raise CheckpointVerificationError("rollback remains outside archive")
         rollback = archive / "runtime.migration-rollback"
-        if rollback.is_symlink() or not rollback.is_dir():
-            raise CheckpointVerificationError("archived rollback missing")
+        if rollback.is_symlink() or (rollback.exists() and not rollback.is_dir()):
+            raise CheckpointVerificationError("unsafe archived rollback")
+        if not rollback.exists():
+            _validate_receipt(archive / _RECEIPT, instance_id=instance_id, agent_id=agent_id,
+                              digest=digest, plan=plan_sha256, loader=loader_version)
         location = "archived"
     if (journal.get("phase") != "committed"
             or journal.get("migration_plan_sha256") != plan_sha256
             or journal.get("target_loader_version") != loader_version):
         raise CheckpointVerificationError("committed journal identity mismatch")
     return {"status": location, "sha256": digest, "journal": journal}
+
+
+
+def _validate_receipt(path, *, instance_id, agent_id, digest, plan, loader):
+    if not instance_id or not agent_id:
+        raise CheckpointVerificationError("archived rollback missing and completion identity unavailable")
+    receipt, _ = _json_file(path)
+    info = path.lstat()
+    if (info.st_nlink != 1 or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600
+            or receipt.get("schema_version") != 1
+            or receipt.get("instance_id") != instance_id or receipt.get("agent_id") != agent_id
+            or receipt.get("journal_sha256") != digest or receipt.get("migration_plan_sha256") != plan
+            or receipt.get("target_loader_version") != loader
+            or not receipt.get("provisioning_id")
+            or receipt.get("observed_state") not in {"running", "stopped"}
+            or not re.fullmatch(r"[a-f0-9]{64}", str(receipt.get("backup_sha256") or ""))):
+        raise CheckpointVerificationError("invalid durable finalization receipt")
+    return receipt
+
+
+def cleanup_finalized_rollback(root, *, operation, provisioning):
+    """Only for newly attested completions, while holding the instance lock.
+
+    Persist the receipt before the first unlink. A retry can finish a partial
+    tree removal without treating missing files as evidence of success.
+    """
+    detail = provisioning.get("minecraft_serverpack_migration") or {}
+    final = detail.get("finalization") or {}
+    backup = detail.get("backup") or {}
+    instance_id = operation.get("instance_id")
+    agent_id = operation.get("agent_id")
+    plan = operation.get("migration_plan_sha256")
+    loader = detail.get("target_loader_version")
+    digest = final.get("sha256")
+    observed = final.get("observed_state")
+    if (operation.get("operation") != "minecraft_serverpack_migration"
+            or operation.get("status") != "completed" or provisioning.get("status") != "completed"
+            or not instance_id or not agent_id or provisioning.get("instance_id") != instance_id
+            or not provisioning.get("provisioning_id") or detail.get("status") != "completed"
+            or detail.get("migration_plan_sha256") != plan
+            or final.get("cleanup_attested") is not True
+            or final.get("status") not in {"archived", "already_archived"}
+            or observed not in {"running", "stopped"}
+            or observed != provisioning.get("observed_state")
+            or not re.fullmatch(r"[a-f0-9]{64}", str(backup.get("sha256") or ""))):
+        raise CheckpointVerificationError("cleanup requires durable completion with backup attestation")
+    checkpoint = discover_committed_checkpoint(
+        root, plan_sha256=plan, loader_version=loader, instance_id=instance_id, agent_id=agent_id,
+    )
+    if (checkpoint["status"] != "archived" or checkpoint["sha256"] != digest
+            or checkpoint["journal"].get("backup", {}).get("sha256") != backup["sha256"]):
+        raise CheckpointVerificationError("cleanup checkpoint does not match the completed operation")
+    archive = Path(root) / ".dsm" / "migration-history" / digest[:24]
+    path = archive / _RECEIPT
+    data = {"schema_version": 1, "instance_id": instance_id, "agent_id": agent_id,
+            "provisioning_id": provisioning["provisioning_id"], "journal_sha256": digest,
+            "migration_plan_sha256": plan, "target_loader_version": loader,
+            "observed_state": observed, "backup_sha256": backup["sha256"]}
+    with _open_directory(archive) as parent:
+        owner = os.fstat(parent)
+        if owner.st_uid != os.geteuid() or owner.st_mode & 0o022:
+            raise CheckpointVerificationError("migration archive is outside Agent write custody")
+        if path.exists() or path.is_symlink():
+            prior = _validate_receipt(path, instance_id=instance_id, agent_id=agent_id,
+                                      digest=digest, plan=plan, loader=loader)
+            if prior != data:
+                raise CheckpointVerificationError("cleanup receipt refers to another completion")
+        else:
+            fd, temp = tempfile.mkstemp(prefix=".finalization-receipt-", dir=archive)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    json.dump(data, stream, sort_keys=True)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(Path(temp).name, _RECEIPT, src_dir_fd=parent, dst_dir_fd=parent)
+                os.fsync(parent)
+            finally:
+                Path(temp).unlink(missing_ok=True)
+        if not shutil.rmtree.avoids_symlink_attacks:
+            raise CheckpointVerificationError("safe filesystem cleanup unavailable")
+        try:
+            os.stat(_ROLLBACK, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        rollback_path = archive / _ROLLBACK
+        # Refuse mountpoints, including same-device bind mounts.
+        try:
+            with open("/proc/self/mountinfo", encoding="utf-8") as mounts:
+                for line in mounts:
+                    field = line.split()[4]
+                    mounted = Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), field))
+                    if mounted.is_relative_to(rollback_path):
+                        raise CheckpointVerificationError("mounted path in archived rollback")
+        except (OSError, IndexError) as exc:
+            raise CheckpointVerificationError("rollback mount inventory unavailable") from exc
+        shutil.rmtree(_ROLLBACK, dir_fd=parent)
+        os.fsync(parent)

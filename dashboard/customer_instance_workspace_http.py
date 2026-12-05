@@ -656,6 +656,7 @@ def install_customer_instance_workspace(legacy, authenticate):
                         "enabled": bool(body.get("enabled", True)),
                         "schedule_time": body.get("schedule_time"),
                         "schedule_timezone": body.get("schedule_timezone"),
+                        "retention_mode": data.get("retention_mode"),
                     },
                     result="success",
                 )

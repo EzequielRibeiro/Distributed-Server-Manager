@@ -87,6 +87,28 @@ class SingleOperationalRetentionTest(unittest.TestCase):
         self.assertEqual([], self.repo._single_operational_cleanup("instance", "new"))
         self.repo.request.assert_not_called()
 
+    def test_protected_mode_keeps_anchor_and_latest_and_preserves_manual(self):
+        now = datetime.now(timezone.utc)
+        jobs = [{**self._jobs()[0], "backup_id": backup_id, "completed_at": (now - timedelta(days=age)).isoformat()}
+                for backup_id, age in (("new", 0), ("intermediate", 4), ("protected", 13), ("expired", 15))]
+        jobs.append({**jobs[2], "backup_id": "manual", "reason": "customer"})
+        self.repo.list_jobs = Mock(return_value=jobs)
+        self.repo._workspace_schedule.return_value = {"retention_mode": "protected"}
+        self.assertEqual(["intermediate", "expired"], [
+            job["backup_id"] for job in self.repo._single_operational_cleanup("instance", "new")
+        ])
+
+    def test_simple_mode_transition_preserves_young_protected_backup(self):
+        now = datetime.now(timezone.utc)
+        jobs = self._jobs()
+        jobs[0]["completed_at"] = now.isoformat()
+        jobs[1]["completed_at"] = (now - timedelta(days=7)).isoformat()
+        self.repo.list_jobs = Mock(return_value=jobs)
+        self.repo._workspace_schedule.return_value = {
+            "retention_mode": "simple", "retention_changed_at": (now - timedelta(days=1)).isoformat(),
+        }
+        self.assertEqual([], self.repo._single_operational_cleanup("instance", "new"))
+
     def test_14_day_policy_retains_all_current_and_last_valid(self):
         now = datetime.now(timezone.utc)
         jobs = [

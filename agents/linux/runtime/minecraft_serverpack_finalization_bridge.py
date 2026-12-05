@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from minecraft_serverpack_finalization_checkpoint import CheckpointVerificationError, cleanup_finalized_rollback
 from minecraft_serverpack_finalization_coordinator import reconcile_finalization
 
 
@@ -122,7 +123,7 @@ def reconcile_published_migration(
         written["finalization_reconciled"] = True
         _durable_completed_operation(operation_path, written)
 
-    return reconcile_finalization(
+    outcome = reconcile_finalization(
         operation=operation,
         result=result,
         instance_id=instance_id,
@@ -131,3 +132,11 @@ def reconcile_published_migration(
         run_recovery=lambda: (_ for _ in ()).throw(FinalizationBridgeError("recovery not allowed by this bridge")),
         complete_provisioning=lambda _: (_ for _ in ()).throw(FinalizationBridgeError("provisioning is not completed")),
     )
+    if final.get("cleanup_attested") is True:
+        try:
+            cleanup_finalized_rollback(root.parent.parent, operation=_safe_file(operation_path),
+                                       provisioning=result)
+        except (OSError, CheckpointVerificationError, ValueError) as exc:
+            return {**outcome, "cleanup": "pending", "cleanup_error": str(exc)[:500]}
+        return {**outcome, "cleanup": "completed"}
+    return outcome

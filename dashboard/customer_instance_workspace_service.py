@@ -324,8 +324,11 @@ class CustomerInstanceWorkspaceService:
   self.require(user,instance_id,"files.read");state=self.files.snapshot(str(command_id or ""))
   if str(state.get("instance_id") or "")!=str(instance_id):raise PermissionError("file command belongs to another instance")
   return state
- def backup_policy(self,user,instance_id):self.require(user,instance_id,"backup.read");return self.repo.backup_policy(instance_id)
- def save_backup_policy(self,user,instance_id,body):self.require(user,instance_id,"backup.create");return self.repo.save_backup_policy(instance_id,enabled=bool(body.get("enabled",True)),schedule_time=body.get("schedule_time") or "04:00",schedule_timezone=body.get("schedule_timezone") or "UTC",healthy_only=True)
+ def backup_policy(self,user,instance_id):
+  self.require(user,instance_id,"backup.read")
+  policy=self.repo.backup_policy(instance_id)
+  return {**policy,"retention_status":self.backups.retention_status(instance_id,policy.get("retention_mode"))}
+ def save_backup_policy(self,user,instance_id,body):self.require(user,instance_id,"backup.create");return self.repo.save_backup_policy(instance_id,enabled=bool(body.get("enabled",True)),schedule_time=body.get("schedule_time") or "04:00",schedule_timezone=body.get("schedule_timezone") or "UTC",healthy_only=True,retention_mode=body.get("retention_mode"))
  def backup_jobs(self,user,instance_id):self.require(user,instance_id,"backup.read");self.backups.initialize();return annotate_backup_jobs(self.backups.list_effective_jobs(instance_id=instance_id,limit=100))
  def backup_catalog(self,user,instance_id):
   """Per-instance physical inventory from the authenticated owning Agent.

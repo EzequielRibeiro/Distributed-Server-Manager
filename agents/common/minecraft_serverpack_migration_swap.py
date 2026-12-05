@@ -272,7 +272,7 @@ def _archive_checkpoint(paths: dict[str, Path], digest: str) -> None:
 def archive_committed(instance_state_root: Path) -> dict[str, Any]:
     """Idempotently finalize a committed transaction; preserve prior rollback.
 
-    Caller holds the per-instance lock and proves the instance is stopped.
+    Caller holds the per-instance lock. The active runtime is only inspected.
     Checkpoint is durably written before moving rollback or journal; a crash
     after either rename can be resumed safely without guessing an archive ID.
     """

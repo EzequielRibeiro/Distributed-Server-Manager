@@ -361,9 +361,18 @@ async function loadBackups(){
  fillTimeSelects("backup-hour","backup-minute",policy.schedule_time||"04:00");
  $("backup-zone").value=policy.schedule_timezone||"UTC";
  $("backup-enabled").checked=policy.enabled!==false;
+ if($("backup-retention"))$("backup-retention").value=policy.retention_mode||"";
  $("backup-save").disabled=!can("backup.create");
  $("backup-create").disabled=!can("backup.create");
  const list=$("backup-list");list.replaceChildren();
+ const retention=policy.retention_status||{};
+ if(retention.last_completed_at||retention.protected_until){
+  const timing=document.createElement("p");timing.className="muted";
+  const last=retention.last_completed_at?new Date(retention.last_completed_at).toLocaleString("pt-BR"):"indisponível";
+  const until=retention.protected_until?new Date(retention.protected_until).toLocaleString("pt-BR"):null;
+  timing.textContent=`Último backup automático registrado: ${last}${until?` · Protegido até ${until}`:""}`;
+  list.append(timing);
+ }
  const jobs=response.jobs||[];
  const physical=response.physical_catalog||{};
  const catalogReady=physical.status==="ok"&&Array.isArray(physical.files);
@@ -394,7 +403,11 @@ async function loadBackups(){
    const meta=document.createElement("span");
    const id=String(file.backup_id||"");
    const job=byId.get(id);
-   const state=job?.history_role==="operational_reference"
+   const protectedBackup=id&&id===String(retention.protected_backup_id||"");
+   const operationalBackup=id&&id===String(retention.operational_backup_id||"");
+   const state=protectedBackup
+    ?`Backup protegido${operationalBackup?" e operacional":""}; integridade física não verificada`
+    :operationalBackup||job?.history_role==="operational_reference"
     ?"Referência operacional registrada; integridade física não verificada"
     :job?"Histórico registrado; integridade física não verificada"
     :"Arquivo físico sem operação de criação registrada";
@@ -458,7 +471,7 @@ async function loadBackups(){
   d.append(meta,actions);list.append(d);
  }
 }
-async function backupAction(action,backup_id=null){await request(`${api}/backups`,{method:"POST",body:JSON.stringify({instance_id:iid,action,backup_id})});toast(`Backup: ${action} solicitado.`);setTimeout(loadBackups,1000)}async function saveBackupPolicy(){await request(`${api}/backup-policy`,{method:"PATCH",body:JSON.stringify({instance_id:iid,enabled:$("backup-enabled").checked,schedule_time:selectedTime("backup-hour","backup-minute"),schedule_timezone:$("backup-zone").value})});toast("Agenda de backup atualizada.")}
+async function backupAction(action,backup_id=null){await request(`${api}/backups`,{method:"POST",body:JSON.stringify({instance_id:iid,action,backup_id})});toast(`Backup: ${action} solicitado.`);setTimeout(loadBackups,1000)}async function saveBackupPolicy(){await request(`${api}/backup-policy`,{method:"PATCH",body:JSON.stringify({instance_id:iid,enabled:$("backup-enabled").checked,schedule_time:selectedTime("backup-hour","backup-minute"),schedule_timezone:$("backup-zone").value,retention_mode:$("backup-retention")?.value||undefined})});toast("Agenda de backup atualizada.")}
 const permissionLabels={"instance.view":"Visualizar servidor","instance.start":"Start","instance.stop":"Stop","instance.restart":"Restart","instance.delete":"Excluir servidor","instance.update":"Atualizar servidor","console.read":"Visualizar console","console.execute":"Enviar comandos no console","files.read":"Visualizar arquivos","files.download":"Download de arquivos","files.upload":"Enviar/criar arquivos","files.edit":"Editar arquivos","files.delete":"Excluir arquivos","files.move":"Mover/renomear arquivos","files.extract":"Descompactar arquivos","backup.read":"Visualizar backups","backup.create":"Criar backup","backup.download":"Baixar backup","backup.restore":"Restaurar backup","backup.delete":"Excluir backup","startup.read":"Visualizar inicialização","startup.write":"Alterar inicialização","settings.read":"Visualizar configuração","settings.write":"Alterar configuração","content.read":"Visualizar conteúdo","content.install":"Instalar mods/plugins","content.remove":"Remover mods/plugins","team.read":"Visualizar equipe","team.manage":"Administrar equipe","contract.read":"Visualizar plano","contract.upgrade":"Solicitar upgrade"};
 function permissionForm(container,grants={}){container.replaceChildren();Object.keys(permissionLabels).forEach(p=>{const l=document.createElement("label"),c=document.createElement("input");c.type="checkbox";c.dataset.permission=p;c.checked=!!grants[p];l.append(c,document.createTextNode(permissionLabels[p]));container.append(l)})}
 async function loadTeam(){if(!can("team.read"))return;const d=await request(`/api/customer/instance/workspace/team?instance_id=${encodeURIComponent(iid)}`),list=$("team-list");list.replaceChildren();(d.members||[]).forEach(m=>{const row=document.createElement("div");row.className="row";const t=document.createElement("span");t.textContent=`${m.email||m.username} · ${m.account_role}`;const edit=document.createElement("button");edit.className="btn";edit.textContent="Permissões";edit.onclick=()=>openGrants(m);row.append(t,edit);list.append(row)});$("team-invite-card").classList.toggle("hidden",!can("team.manage"))}
