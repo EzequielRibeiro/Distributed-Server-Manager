@@ -2452,6 +2452,12 @@ rollback() {
             return 1
         fi
     fi
+    # Revoke the new private helper before a restored installer can run.
+    # An older package does not know these files; the new package may
+    # recreate them only after matching its independently admitted snapshot.
+    if [[ "${SYSTEMD_ENABLED}" -eq 1 ]]; then
+        rm -f /etc/systemd/system/dsm-hybrid-agent-backup-create@.service               /etc/systemd/system/dsm-dashboard-worker.service.d/41-hybrid-backup-create.conf               /etc/polkit-1/rules.d/49-capivara-hybrid-private-backup.rules || return 1
+    fi
     # Reconcile privileged Hybrid substrate from the restored package.
     if [[ "${SYSTEMD_ENABLED}" -eq 1 ]]
     then

@@ -53,30 +53,35 @@ def _is_workshop_addons_alias(path: Path, root: Path) -> bool:
 
 def _physical_files(root: Path, *, missing_ok: bool = False,
                     allow_shared_hardlinks: bool = False,
-                    alias_root: Path | None = None, aliases: list[str] | None = None):
-    if not root.exists():
-        if missing_ok and not root.is_symlink():
-            return
-        raise OSError("storage directory unavailable")
-    _folder(root)
+                    alias_root: Path | None = None, aliases: list[str] | None = None,
+                    directory_fd: int | None = None):
     seen: set[tuple[int, int]] = set()
     count = 0
 
-    def walk(path: Path):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+    def walk(path: Path, parent: int):
         nonlocal count
-        with os.scandir(path) as entries:
+        with os.scandir(parent) as entries:
             for entry in entries:
+                child = path / entry.name
                 info = entry.stat(follow_symlinks=False)
                 if stat.S_ISLNK(info.st_mode):
-                    if alias_root is not None and _is_workshop_addons_alias(Path(entry.path), alias_root):
+                    if alias_root is not None and _is_workshop_addons_alias(child, alias_root):
                         # The real sibling Addons tree is counted once. Never
                         # traverse the alias, even when its target is internal.
                         if aliases is not None:
-                            aliases.append(Path(entry.path).relative_to(alias_root).as_posix())
+                            aliases.append(child.relative_to(alias_root).as_posix())
                         continue
                     raise OSError("symlink in managed storage tree")
                 if stat.S_ISDIR(info.st_mode):
-                    yield from walk(Path(entry.path))
+                    fd = os.open(entry.name, flags, dir_fd=parent)
+                    try:
+                        if not os.path.samestat(info, os.fstat(fd)):
+                            raise OSError("storage directory changed during inventory")
+                        yield from walk(child, fd)
+                    finally:
+                        os.close(fd)
                 elif stat.S_ISREG(info.st_mode):
                     count += 1
                     if count > MAX_FILES:
@@ -92,10 +97,22 @@ def _physical_files(root: Path, *, missing_ok: bool = False,
                     # Deduplicate only within the inventory we are walking.
                     if identity not in seen:
                         seen.add(identity)
-                        yield Path(entry.path), info
+                        yield child, info
                 else:
                     raise OSError("unsupported entry in storage tree")
-    yield from walk(root)
+    if directory_fd is not None:
+        yield from walk(root, directory_fd)
+        return
+    try:
+        fd = os.open(root, flags)
+    except FileNotFoundError:
+        if missing_ok:
+            return
+        raise
+    try:
+        yield from walk(root, fd)
+    finally:
+        os.close(fd)
 
 
 def _archive_type(path: Path, size: int) -> str:
@@ -113,7 +130,8 @@ def _archive_type(path: Path, size: int) -> str:
         return "invalid"
 
 
-def backup_inventory(backup_root: Path, instance_id: str, *, classify: bool = True) -> dict[str, Any]:
+def backup_inventory(backup_root: Path, instance_id: str, *, classify: bool = True,
+                     directory_fd: int | None = None) -> dict[str, Any]:
     """Inventory every file under one instance backup directory (incl. history).
 
     A deleted/missing backup directory is zero, but inaccessible or unsafe
@@ -132,7 +150,7 @@ def backup_inventory(backup_root: Path, instance_id: str, *, classify: bool = Tr
         raise ValueError("invalid instance ID for backup accounting")
     directory = root / instance_id
     total = files = unverified = invalid = manifest_only = 0
-    for path, info in _physical_files(directory, missing_ok=True):
+    for path, info in _physical_files(directory, missing_ok=True, directory_fd=directory_fd):
         total += info.st_size
         files += 1
         if classify:
@@ -228,10 +246,12 @@ def physical_backup_catalog(backup_root: Path, instance_id: str,
 
 
 def quota_snapshot(record: dict[str, Any], backup_root: Path, *,
-                   classify: bool = False, aliases: list[str] | None = None) -> dict[str, Any]:
+                   classify: bool = False, aliases: list[str] | None = None,
+                   backup_directory_fd: int | None = None) -> dict[str, Any]:
     """Snapshot private instance bytes + physical archives with overlap handled."""
     iid = str(record.get("instance_id") or "")
-    archives = backup_inventory(backup_root, iid, classify=classify)
+    archives = backup_inventory(backup_root, iid, classify=classify,
+                                directory_fd=backup_directory_fd)
     instance_raw = (record.get("instance_state_root") or record.get("files_root")
                     or record.get("configuration_root"))
     if not isinstance(instance_raw, str) or not instance_raw.startswith("/"):

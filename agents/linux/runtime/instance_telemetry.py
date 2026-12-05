@@ -528,6 +528,9 @@ def collect_instance_telemetry(config: dict[str, Any]) -> list[dict[str, Any]]:
                 and state_root == files_root == f"/var/lib/capivara-instances/{instance_id}"
                 and os.environ.get("CAPIVARA_AGENT_MODE") != "hybrid"):
             state_usage = _protected_storage_used(instance_id)
+        if state_usage is None and os.environ.get("CAPIVARA_AGENT_MODE") == "hybrid":
+            from hybrid_private_storage import request_storage_usage
+            state_usage = request_storage_usage(config, record, STATE_DIR)
         files_usage = _storage_used(files_root) if files_root else None
         if state_usage is not None:
             storage_used = state_usage

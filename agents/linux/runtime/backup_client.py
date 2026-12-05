@@ -22,8 +22,9 @@ from pathlib import Path
 from typing import Any
 
 from instance_runtime import get_instance, lifecycle, status
+from hybrid_private_storage import canonical_record, service_directory, targets_private_storage
 from backup_storage_accounting import quota_snapshot, source_size, workshop_alias_path
-from permission_policy import (backup_create_lock, require_backup_lock_access,
+from permission_policy import (_open_directory, backup_create_lock, require_backup_lock_access,
                                require_directory_access, require_replacement_access)
 
 STATE_ROOT = Path(
@@ -143,16 +144,48 @@ def _manifest(record, backup_id):
     }
 
 
+def _add_private_archive_path(archive, parent, name, arcname):
+    # Pin each entry before opening a readable descriptor. A live game can
+    # replace entries during backup, including swapping a directory for a link.
+    pin = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+    try:
+        info = os.fstat(pin)
+        mode = info.st_mode
+        if stat.S_ISLNK(mode):
+            return
+        if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+            raise OSError("unsupported entry in Hybrid backup source")
+        if stat.S_ISREG(mode) and info.st_nlink > 1 and not mode & stat.S_IROTH:
+            raise PermissionError("nonpublic hard link in Hybrid backup source")
+        fd = os.open(f"/proc/self/fd/{pin}", os.O_RDONLY | os.O_CLOEXEC)
+        if stat.S_ISDIR(mode):
+            try:
+                item = archive.gettarinfo(f"/proc/self/fd/{fd}/.", arcname)
+                archive.addfile(item)
+                for child in sorted(os.listdir(fd)):
+                    _add_private_archive_path(archive, fd, child, f"{arcname}/{child}")
+            finally:
+                os.close(fd)
+        else:
+            with os.fdopen(fd, "rb") as stream:
+                item = archive.gettarinfo(arcname=arcname, fileobj=stream)
+                if item.isfile():
+                    archive.addfile(item, stream)
+    finally:
+        os.close(pin)
+
+
 def _create_archive(root, paths, destination, compression, manifest):
-    mode = "w:gz" if compression == "gzip" else "w"
     destination.parent.mkdir(parents=True, exist_ok=True)
-    # O_EXCL + O_NOFOLLOW prevents an untrusted backup-directory symlink
-    # from redirecting a privileged creator to an arbitrary file.
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
     fd = os.open(destination, flags, 0o600)
-    with os.fdopen(fd, "wb") as output, tarfile.open(
-        fileobj=output, mode=mode, dereference=False
-    ) as archive:
+    with os.fdopen(fd, "wb") as output:
+        _write_archive(root, paths, output, compression, manifest)
+
+
+def _write_archive(root, paths, output, compression, manifest, *, private_source=False):
+    mode = "w:gz" if compression == "gzip" else "w"
+    with tarfile.open(fileobj=output, mode=mode, dereference=False) as archive:
         encoded = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
         info = tarfile.TarInfo(MANIFEST_NAME)
         info.size = len(encoded)
@@ -160,6 +193,10 @@ def _create_archive(root, paths, destination, compression, manifest):
         archive.addfile(info, __import__("io").BytesIO(encoded))
         for path in paths:
             arcname = "." if path == root else path.relative_to(root).as_posix()
+            if private_source:
+                with _open_directory(path.parent) as parent:
+                    _add_private_archive_path(archive, parent, path.name, arcname)
+                continue
             archive.add(
                 path,
                 arcname=arcname,
@@ -246,7 +283,7 @@ def _retained_backup_capacity(instance_dir, policy):
     )
     expected_bytes = previous[0].stat().st_size if previous else 0
     required_free = max(8 * 1024 ** 3, expected_bytes * 2 + 4 * 1024 ** 3)
-    disk_root = instance_dir.parent
+    disk_root = instance_dir
     while not disk_root.exists() and disk_root != disk_root.parent:
         disk_root = disk_root.parent
     available_free = shutil.disk_usage(disk_root).free
@@ -327,13 +364,89 @@ def _create(config, command, *, privileged_lock_identity=None, stopped_check=Non
 def _create_admitted(config, command, *, privileged_lock_identity=None, stopped_check=None):
     """Serialize creates using the administratively selected permission contract."""
     instance_id = _safe(command["instance_id"])
-    record, root = _owned(config, instance_id)
+    _, root = _owned(config, instance_id)
     _selected(root, dict(command.get("policy") or {}))
     with backup_create_lock(STATE_ROOT, instance_id,
                             existing_identity=privileged_lock_identity):
         if stopped_check is not None:
             return _create_unlocked(config, command, stopped_check=stopped_check)
         return _create_unlocked(config, command)
+
+
+def create_hybrid_live_archive(record, root, policy, identity):
+    """Create and verify a live archive inside a pinned service-owned directory."""
+    if str(policy.get("consistency") or "live") != "live":
+        raise ValueError("Hybrid privileged backup requires live consistency")
+    # Match the existing Hybrid restore payload boundary (files_root).
+    # The full private state tree still counts toward the contractual quota.
+    source = Path(str(record.get("files_root") or ""))
+    if not source.is_absolute() or ".." in source.parts or not source.is_relative_to(root):
+        raise PermissionError("unsafe Hybrid backup payload boundary")
+    with _open_directory(source):
+        pass
+    instance_id = record["instance_id"]
+    directory = BACKUP_ROOT / instance_id
+    with backup_create_lock(STATE_ROOT, instance_id, existing_identity=identity):
+        with service_directory(BACKUP_ROOT, identity), service_directory(directory, identity) as parent:
+            pinned_directory = Path(f"/proc/self/fd/{parent}/.")
+            _retained_backup_capacity(pinned_directory, policy)
+            paths = _selected(source, policy)
+            limit = _backup_quota(record, policy)
+            aliases = []
+            snapshot = quota_snapshot(record, BACKUP_ROOT, aliases=aliases,
+                                      backup_directory_fd=parent)
+            if snapshot["instance_used_bytes"] > limit:
+                raise OSError("backup denied: instance data exceeds storage quota")
+            estimate = source_size(paths, source)
+            reserve = estimate + max(2 * 1024 * 1024, estimate // 100)
+            if shutil.disk_usage(pinned_directory).free < reserve + 64 * 1024 * 1024:
+                raise OSError("backup denied: insufficient disk space to preserve existing archives")
+            backup_id = str(uuid.uuid4())
+            compression = str(policy.get("compression") or "gzip")
+            name = backup_id + (".tar.gz" if compression == "gzip" else ".tar")
+            manifest = _manifest(record, backup_id)
+            if record.get("game_id") == "dayz":
+                manifest["dayz_workshop_addons_aliases"] = sorted(
+                    alias for alias in aliases
+                    if any((root / alias).with_name("Addons").is_relative_to(path) for path in paths)
+                )
+            flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
+            fd = os.open(name, flags, 0o600, dir_fd=parent)
+            with os.fdopen(fd, "w+b") as stream:
+                inode = os.fstat(fd)
+                try:
+                    _write_archive(source, paths, stream, compression, manifest, private_source=True)
+                    stream.flush()
+                    after = quota_snapshot(record, BACKUP_ROOT, backup_directory_fd=parent)
+                    if after["instance_used_bytes"] > limit:
+                        raise OSError("backup denied: instance data exceeds storage quota after archive creation")
+                    artifact = Path(f"/proc/self/fd/{fd}")
+                    _validate_archive_payload(artifact)
+                    sha256 = _digest(artifact)
+                    with service_directory(directory, identity) as current:
+                        named = os.stat(name, dir_fd=current, follow_symlinks=False)
+                        if (not os.path.samestat(os.fstat(current), os.fstat(parent))
+                                or not os.path.samestat(named, inode)
+                                or named.st_nlink != 1):
+                            raise PermissionError("Hybrid archive destination changed")
+                        os.fchmod(fd, 0o600)
+                        os.fchown(fd, *identity)
+                except BaseException:
+                    try:
+                        named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                        if os.path.samestat(named, inode):
+                            os.unlink(name, dir_fd=parent)
+                    except FileNotFoundError:
+                        pass
+                    raise
+            manifest["files_checksum"] = sha256
+            return {
+                "backup_id": backup_id, "artifact_path": str(directory / name),
+                "size_bytes": named.st_size, "sha256": sha256, "manifest": manifest,
+                "quota_limit_bytes": limit,
+                "quota_total_used_bytes": after["instance_used_bytes"],
+                "quota_backup_used_bytes": after["backup_used_bytes"],
+            }
 
 
 def _create_unlocked(config, command, *, stopped_check=None):
@@ -689,7 +802,7 @@ def _create_via_privileged_helper_admitted(config, command, unit_template, *, up
     request_dir = STATE_ROOT / "privileged-backup-create"
     request_dir.mkdir(parents=True, exist_ok=True)
     instance_dir = BACKUP_ROOT / instance_id
-    instance_dir.mkdir(parents=True, exist_ok=True)
+    instance_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     if request_dir.is_symlink() or instance_dir.is_symlink():
         raise PermissionError("unsafe privileged backup create directory")
     request_path = request_dir / f"{command_id}.request.json"
@@ -728,7 +841,8 @@ def _create_via_privileged_helper_admitted(config, command, unit_template, *, up
         unit = unit_template.format(command_id=command_id, instance_id=instance_id)
     except (ValueError, KeyError) as exc:
         raise RuntimeError("invalid privileged backup create unit template") from exc
-    if unit != f"capivara-agent-backup-create@{command_id}.service":
+    prefix = "dsm-hybrid-agent" if os.environ.get("CAPIVARA_AGENT_MODE") == "hybrid" else "capivara-agent"
+    if unit != f"{prefix}-backup-create@{command_id}.service":
         raise PermissionError("unapproved privileged backup create unit")
 
     completed = None
@@ -1049,12 +1163,20 @@ def apply_backup_commands(
             action = str(command.get("action") or "create")
             if action == "create":
                 unit_template = str(os.environ.get("CAPIVARA_BACKUP_CREATE_UNIT_TEMPLATE") or "").strip()
-                if unit_template:
+                if os.environ.get("CAPIVARA_AGENT_MODE") == "hybrid":
+                    instance_id = _safe(command["instance_id"])
+                    record, selected_root = _owned(config, instance_id)
+                    protected_external = targets_private_storage(record, selected_root, instance_id)
+                    if protected_external:
+                        if not canonical_record(record, instance_id):
+                            raise PermissionError("invalid Hybrid private storage record")
+                        if not unit_template:
+                            raise PermissionError("Hybrid backup create helper is unavailable")
+                elif unit_template:
                     record, selected_root = _owned(config, command["instance_id"])
                     canonical_root = Path("/var/lib/capivara-instances") / _safe(command["instance_id"])
                     protected_external = (
-                        os.environ.get("CAPIVARA_AGENT_MODE") != "hybrid"
-                        and selected_root == canonical_root
+                        selected_root == canonical_root
                         and str(record.get("files_root") or "") == str(canonical_root)
                         and str(record.get("instance_state_root") or "") == str(canonical_root)
                         and str((command.get("policy") or {}).get("consistency") or "live") == "live"
