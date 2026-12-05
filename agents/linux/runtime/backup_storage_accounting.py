@@ -1,6 +1,6 @@
 """Issue #1066: account for existing Agent backup bytes without deleting archives.
 
-Unindexed, invalid and manifest-only TARs consume quota just like restorable
+Unindexed, invalid and manifest-only TARs consume physical space just like restorable
 archives. This module never follows symlinks, deletes files, or trusts a DB
 row in place of an on-disk file. Failed scans are unknown, never zero.
 """
@@ -267,7 +267,7 @@ def _managed_directory_kind(root, path):
 _MARKER = ".capivara-managed-storage-"
 
 
-def stamp_managed_storage(root, path):
+def stamp_managed_storage(root, path, *, transaction=None):
     from permission_policy import _open_directory
 
     root, path = Path(root), Path(path)
@@ -278,7 +278,8 @@ def stamp_managed_storage(root, path):
           _open_directory(path) as tree_fd):
         root_info, info = os.fstat(root_fd), os.fstat(tree_fd)
         receipt = {"kind": kind, "path": path.relative_to(root).as_posix(),
-                   "root": [root_info.st_dev, root_info.st_ino], "tree": [info.st_dev, info.st_ino]}
+                   "root": [root_info.st_dev, root_info.st_ino], "tree": [info.st_dev, info.st_ino],
+                   "issued_ns": time.time_ns(), "transaction": transaction}
         scratch_fd, scratch = tempfile.mkstemp(prefix=".managed-storage-", dir=f"/proc/self/fd/{fd}")
         try:
             with os.fdopen(scratch_fd, "w", encoding="utf-8") as output:
@@ -290,6 +291,31 @@ def stamp_managed_storage(root, path):
             os.fsync(fd)
         finally:
             Path(scratch).unlink(missing_ok=True)
+
+
+def managed_storage_receipt(parent_fd, root, path, root_info, tree, *, allow_partial=False, transaction=None):
+    """Read a root-issued receipt bound to this exact directory and role."""
+    marker = os.open(_MARKER + path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     dir_fd=parent_fd)
+    with os.fdopen(marker, "rb") as stream:
+        meta = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_nlink != 1
+                or stat.S_IMODE(meta.st_mode) != 0o644 or not 0 < meta.st_size <= 1024):
+            return None
+        receipt = json.loads(stream.read(1025))
+    if not isinstance(receipt, dict):
+        return None
+    issued = receipt.pop("issued_ns", None)
+    owner_transaction = receipt.pop("transaction", None)
+    if transaction is not None and owner_transaction != transaction:
+        return None
+    if (type(issued) is not int or not 0 < issued <= time.time_ns()
+            or (not allow_partial and tree.st_ctime_ns > issued)):
+        return None
+    if receipt == {"kind": _managed_directory_kind(root, path), "path": path.relative_to(root).as_posix(),
+                   "root": [root_info.st_dev, root_info.st_ino], "tree": [tree.st_dev, tree.st_ino]}:
+        return issued
+    return None
 
 
 def measure_instance_storage(root, *, aliases=None, deadline=None, max_entries=MAX_FILES):
@@ -316,20 +342,10 @@ def measure_instance_storage(root, *, aliases=None, deadline=None, max_entries=M
                     try:
                         with (_open_directory(candidate.parent) as fd, _open_directory(candidate) as tree_fd):
                             tree = os.fstat(tree_fd)
-                            marker = os.open(_MARKER + candidate.name,
-                                             os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-                            with os.fdopen(marker, "rb") as stream:
-                                meta = os.fstat(stream.fileno())
-                                if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0
-                                        or meta.st_nlink != 1 or stat.S_IMODE(meta.st_mode) != 0o644
-                                        or meta.st_size > 1024):
-                                    continue
-                                receipt = json.loads(stream.read(1025))
-                            if receipt == {"kind": kind, "path": candidate.relative_to(root).as_posix(),
-                                           "root": [root_info.st_dev, root_info.st_ino],
-                                           "tree": [tree.st_dev, tree.st_ino]}:
+                            issued = managed_storage_receipt(fd, root, candidate, root_info, tree)
+                            if issued is not None:
                                 managed[candidate] = kind
-                                witnessed[candidate] = (tree, meta.st_ctime_ns)
+                                witnessed[candidate] = (tree, issued)
                     except (OSError, ValueError):
                         pass
                 stamp = witnessed.get(candidate)

@@ -20,9 +20,23 @@ from instance_file_repository import InstanceFileRepository
 from configuration_repository import ConfigurationRepository
 from runtime_secret_repository import RuntimeSecretOutbox
 from instance_workspace_policy import INSTANCE_PERMISSIONS,content_ui_sections,effective_content_policy,enforce_managed_content_mutation,require_permission,validate_server_settings,validate_startup_values
+from instance_activity_repository import InstanceActivityRepository
 from instance_workspace_repository import InstanceWorkspaceRepository
 from runtime_instance_projection import project_runtime_state
 from runtime_workspace_catalog import allowed_runtimes,contract_entitlements,runtime_workspace_capabilities
+
+def confirm_customer_risk(backend, user, context, instance_id, payload, action, target=None):
+    if payload.get("confirm_risk") is not True:
+        raise ValueError("Confirme a responsabilidade pelo backup antes de prosseguir.")
+    InstanceActivityRepository(backend).record(
+        instance_id=instance_id, customer_id=context.get("customer_id"),
+        username=str(user.get("username") or user.get("id") or ""),
+        role=str(user.get("role") or ""), activity="BACKUP_RESPONSIBILITY_CONFIRMED",
+        category="operation", result="confirmed", target_type=action, target_name=target,
+        details={"summary": f"{user.get('username') or 'Usuário'} confirmou a responsabilidade pelo backup para {action}.",
+                 "changes": {"operation": action, "backup_responsibility_confirmed": True}},
+    )
+
 
 def _json(value,default):
  if isinstance(value,(dict,list)):return value

@@ -279,7 +279,7 @@ def _serverpack_prepare_inputs(
         archive=archive, stage_root=stage,
         migration=migration, selection=selection,
     )
-    stamp_managed_storage(paths["root"], stage)
+    stamp_managed_storage(paths["root"], stage, transaction=migration["migration_plan_sha256"])
     return prepared
 
 
@@ -330,7 +330,7 @@ def _serverpack_swap_phase(
     paths = _serverpack_migration_paths(spec, config, allow_missing_active=(operation == "recover"))
     if operation == "cleanup-finalized":
         from hybrid_private_storage import read_service_json
-        from minecraft_serverpack_finalization_checkpoint import cleanup_finalized_rollback
+        from minecraft_serverpack_finalization_checkpoint import cleanup_finalized_rollback, cleanup_finalized_staging
         from minecraft_serverpack_migration_provisioning import _attest_retained_backup
         from provisioning_state import paths as provisioning_paths
         from runtime_operations import _path as operation_path
@@ -348,7 +348,8 @@ def _serverpack_swap_phase(
         actual = _attest_retained_backup(backup.get("backup_id"), instance_id)
         if any(actual.get(key) != backup.get(key) for key in ("backup_id", "sha256", "size_bytes")):
             raise PermissionError("Server Pack cleanup backup identity mismatch")
-        cleanup_finalized_rollback(paths["root"], operation=outer, provisioning=published)
+        archive = cleanup_finalized_rollback(paths["root"], operation=outer, provisioning=published)
+        cleanup_finalized_staging(paths["root"], archive, transaction=outer["migration_plan_sha256"])
         return {"status": "cleaned", "provisioning_id": pid}
     if operation == "archive-committed":
         from backup_storage_accounting import stamp_managed_storage

@@ -191,22 +191,60 @@ def cleanup_finalized_rollback(root, *, operation, provisioning):
                 os.fsync(parent)
             finally:
                 Path(temp).unlink(missing_ok=True)
-        if not shutil.rmtree.avoids_symlink_attacks:
-            raise CheckpointVerificationError("safe filesystem cleanup unavailable")
         try:
             os.stat(_ROLLBACK, dir_fd=parent, follow_symlinks=False)
         except FileNotFoundError:
-            return
-        rollback_path = archive / _ROLLBACK
-        # Refuse mountpoints, including same-device bind mounts.
+            return archive
+        _remove_managed_tree(parent, archive / _ROLLBACK)
+    return archive
+
+
+def _remove_managed_tree(parent, path):
+    if not shutil.rmtree.avoids_symlink_attacks:
+        raise CheckpointVerificationError("safe filesystem cleanup unavailable")
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8") as mounts:
+            for line in mounts:
+                field = line.split()[4]
+                mounted = Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), field))
+                if mounted.is_relative_to(path):
+                    raise CheckpointVerificationError("mounted path in migration tree")
+    except (OSError, IndexError) as exc:
+        raise CheckpointVerificationError("migration mount inventory unavailable") from exc
+    shutil.rmtree(path.name, dir_fd=parent)
+    os.fsync(parent)
+
+
+def cleanup_finalized_staging(root, archive, *, transaction):
+    """Move the attested input stage into root custody before removing it."""
+    from backup_storage_accounting import managed_storage_receipt
+
+    root = Path(root)
+    stage = root / ".dsm" / "pr855-serverpack-stage"
+    retired = archive / ".completed-serverpack-stage"
+    with (_open_directory(root) as root_fd, _open_directory(stage.parent) as parent,
+          _open_directory(archive) as custody):
+        guard = os.fstat(custody)
+        if os.geteuid() != 0 or guard.st_uid != 0 or guard.st_mode & 0o022:
+            raise CheckpointVerificationError("unsafe staging removal custody")
         try:
-            with open("/proc/self/mountinfo", encoding="utf-8") as mounts:
-                for line in mounts:
-                    field = line.split()[4]
-                    mounted = Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), field))
-                    if mounted.is_relative_to(rollback_path):
-                        raise CheckpointVerificationError("mounted path in archived rollback")
-        except (OSError, IndexError) as exc:
-            raise CheckpointVerificationError("rollback mount inventory unavailable") from exc
-        shutil.rmtree(_ROLLBACK, dir_fd=parent)
-        os.fsync(parent)
+            info = os.stat(retired.name, dir_fd=custody, follow_symlinks=False)
+            moved = True
+        except FileNotFoundError:
+            try:
+                info = os.stat(stage.name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                return
+            moved = False
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022
+                or managed_storage_receipt(parent, root, stage, os.fstat(root_fd), info,
+                                           allow_partial=moved, transaction=transaction) is None):
+            raise CheckpointVerificationError("staging tree lacks trusted transaction custody")
+        if not moved:
+            os.rename(stage.name, retired.name, src_dir_fd=parent, dst_dir_fd=custody)
+            actual = os.stat(retired.name, dir_fd=custody, follow_symlinks=False)
+            if not os.path.samestat(info, actual):
+                raise CheckpointVerificationError("staging identity changed during retirement")
+            os.fsync(parent)
+            os.fsync(custody)
+        _remove_managed_tree(custody, retired)

@@ -122,7 +122,15 @@ class BackupStorageAccounting1066(unittest.TestCase):
             usage = measure_instance_storage(root)
             self.assertEqual(usage["staging"], len(b"candidate"))
             self.assertGreaterEqual(usage["operational"], len(b"world"))
+            marker = root / ".capivara-managed-storage-runtime.migration-stage"
+            (stage / "candidate").write_bytes(b"changed after attestation")
+            moved = root / "marker"
+            marker.rename(moved)
+            moved.rename(marker)
+            self.assertEqual(measure_instance_storage(root)["staging"], 0)
             stage.rename(root / "ordinary")
+            stage.mkdir()
+            (stage / "replacement").write_bytes(b"replacement")
             self.assertEqual(measure_instance_storage(root)["staging"], 0)
 
     def test_nested_backup_root_is_not_double_charged(self):

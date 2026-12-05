@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """HTTP integration for Customer Instance Workspace v2."""
 from __future__ import annotations
+from customer_instance_workspace_service import confirm_customer_risk
 
 import hashlib
 import json
@@ -470,6 +471,8 @@ def install_customer_instance_workspace(legacy, authenticate):
                     result="success",
                 )
             elif path == PREFIX + "/minecraft-runtime":
+                context = api.require(user, instance_id, "instance.update")
+                confirm_customer_risk(backend(), user, context, instance_id, body, "minecraft_runtime", body.get("runtime_id"))
                 data = MinecraftRuntimeMigrationService(backend(), legacy.DSM_ROOT).request(
                     user,
                     instance_id,
@@ -518,6 +521,8 @@ def install_customer_instance_workspace(legacy, authenticate):
                     result="success",
                 )
             elif path == PREFIX + "/minecraft-update":
+                context = api.require(user, instance_id, "instance.update")
+                confirm_customer_risk(backend(), user, context, instance_id, body, "minecraft_version", body.get("version"))
                 data = MinecraftVersionUpdateService(backend(), legacy.DSM_ROOT).request(
                     user,
                     instance_id,
