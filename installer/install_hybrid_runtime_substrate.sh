@@ -81,6 +81,50 @@ for x in (*reversed(p.parents),p):
     if s.st_uid!=0 or s.st_mode&0o022 or not (stat.S_ISREG(s.st_mode) and s.st_nlink==1 if x==p else stat.S_ISDIR(s.st_mode)): raise SystemExit(1)
 ' "${hybrid_private_snapshot}/admission.py" 2>/dev/null &&
    /usr/bin/python3 -I -B "${hybrid_private_snapshot}/admission.py" check "${DSM_ROOT}"; then
+  # Protect the root-owned pool from rename by the service which previously
+  # owned runtime/. Preserve its write access to its own top-level entries.
+  # The admission window is conventional/quiesced; never recursively chown.
+  /usr/bin/python3 -I -B - "${DSM_ROOT}" "${DSM_USER}" "${DSM_GROUP}" <<'PY_CUSTODY'
+import os, stat, sys, pwd, grp
+from pathlib import Path
+
+root = Path(sys.argv[1])
+if root.anchor != "/" or ".." in root.parts:
+    raise PermissionError("noncanonical Hybrid installation root")
+uid = pwd.getpwnam(sys.argv[2]).pw_uid
+gid = grp.getgrnam(sys.argv[3]).gr_gid
+if not uid or not gid:
+    raise PermissionError("unsafe Hybrid service identity")
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+fd = os.open("/", flags)
+try:
+    for name in ("", *root.parts[1:]):
+        if name:
+            child = os.open(name, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        info = os.fstat(fd)
+        if info.st_uid != 0 or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
+            raise PermissionError("unsafe Hybrid installation ancestor")
+    runtime = os.open("runtime", flags, dir_fd=fd)
+    try:
+        info = os.fstat(runtime)
+        if info.st_uid not in (0, uid) or info.st_mode & 0o002:
+            raise PermissionError("unsafe Hybrid runtime custody")
+        pool = os.stat("hybrid-instance-storage", dir_fd=runtime, follow_symlinks=False)
+        if not stat.S_ISDIR(pool.st_mode) or pool.st_uid != 0 or pool.st_mode & 0o022:
+            raise PermissionError("unsafe Hybrid private pool")
+        os.fchown(runtime, 0, gid)
+        os.fchmod(runtime, 0o1775)
+        current = os.stat("hybrid-instance-storage", dir_fd=runtime, follow_symlinks=False)
+        if not os.path.samestat(pool, current) or current.st_uid != 0 or current.st_mode & 0o022:
+            raise PermissionError("Hybrid private pool changed during custody transition")
+        os.fsync(runtime)
+    finally:
+        os.close(runtime)
+finally:
+    os.close(fd)
+PY_CUSTODY
   hybrid_private_enabled=1
   sed -e "s|@DSM_ROOT@|${DSM_ROOT}|g" -e "s|@DSM_USER@|${DSM_USER}|g"   "${hybrid_private_snapshot}/systemd/dsm-hybrid-agent-backup-create@.service.in" > /etc/systemd/system/dsm-hybrid-agent-backup-create@.service
   chmod 0644 /etc/systemd/system/dsm-hybrid-agent-backup-create@.service

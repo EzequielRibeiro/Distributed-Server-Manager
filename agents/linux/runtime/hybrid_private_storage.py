@@ -76,6 +76,33 @@ def service_identity(state, config_path):
     return identity
 
 
+def verify_private_pool_custody(pool):
+    """Every ancestor must be root-owned; writable ancestors must be sticky.
+
+    Sticky root-owned directories preserve writes to service-owned entries
+    but forbid the service from replacing the root-owned next component.
+    The pool itself must not be writable by the service.
+    """
+    pool = Path(pool)
+    if pool.anchor != "/" or ".." in pool.parts:
+        raise PermissionError("noncanonical Hybrid private pool")
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open("/", flags)
+    try:
+        for index, part in enumerate(("", *pool.parts[1:])):
+            if part:
+                child = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+            info = os.fstat(fd)
+            if (info.st_uid != 0
+                    or (info.st_mode & 0o022 and
+                        (index == len(pool.parts) - 1 or not info.st_mode & stat.S_ISVTX))):
+                raise PermissionError("unsafe Hybrid private storage ancestor")
+    finally:
+        os.close(fd)
+
+
 def validate_source(config, record, instance_id):
     root = private_root(instance_id)
     if (not config.get("agent_id") or record.get("agent_id") != config["agent_id"]
@@ -84,6 +111,7 @@ def validate_source(config, record, instance_id):
         raise PermissionError("instance is outside the canonical Hybrid private storage boundary")
     owner = pwd.getpwnam("capivara-instance")
     group = grp.getgrnam("capivara-agent")
+    verify_private_pool_custody(root.parent)
     with _open_directory(root.parent) as parent:
         info = os.fstat(parent)
         if info.st_uid != 0 or info.st_mode & 0o022:

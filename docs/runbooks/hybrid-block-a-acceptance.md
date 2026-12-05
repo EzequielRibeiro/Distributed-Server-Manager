@@ -45,3 +45,13 @@ Anexe os IDs, hashes, saídas e estados redigidos à evidência da PR #1181.
 A homologação depende de um pacote privado assinado para o SHA em revisão e de
 uma VM com systemd funcional. O resultado da CI registra a validação de
 desenvolvimento.
+
+## Custódia do pool privado
+
+Na ativação do helper autenticado, a instalação deve proteger o ancestral
+runtime/ com proprietário root, grupo do serviço e sticky bit (1775).
+A conta do serviço continua criando e renomeando suas próprias entradas,
+mas não pode renomear o pool filho pertencente ao root. O helper recusa
+ancestrais não pertencentes ao root ou graváveis sem sticky bit e exige
+pool não gravável por terceiros. Confirmar essa propriedade no pacote
+instalado, inclusive após atualização e rollback, sem chown recursivo.

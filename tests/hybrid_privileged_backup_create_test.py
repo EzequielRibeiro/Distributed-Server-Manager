@@ -212,3 +212,48 @@ def test_snapshot_activation_and_rollback_are_fail_closed():
     for name in ("dsm-hybrid-agent-backup-create@.service",
                  "41-hybrid-backup-create.conf", "49-capivara-hybrid-private-backup.rules"):
         assert name in rollback[:rollback.index("# Reconcile privileged Hybrid substrate")]
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="requires disposable UID 0 fixture")
+def test_root_owned_sticky_ancestor_protects_pool_without_disabling_service_writes():
+    import pwd
+    import subprocess
+    import tempfile
+    from hybrid_private_storage import verify_private_pool_custody
+
+    account = pwd.getpwnam("nobody")
+    with tempfile.TemporaryDirectory(prefix="hybrid-custody-") as name:
+        fixture_root = Path(name)
+        fixture_root.chmod(0o755)
+        parent = fixture_root / "runtime"
+        parent.mkdir(mode=0o755)
+        os.chown(parent, account.pw_uid, account.pw_gid)
+        pool = parent / "hybrid-instance-storage"
+        pool.mkdir(mode=0o711)
+        with pytest.raises(PermissionError, match="unsafe Hybrid private storage ancestor"):
+            verify_private_pool_custody(pool)
+        # Execute the exact embedded installer custody step, without running
+        # systemctl or modifying the installed DSM.
+        import grp
+        installer = (ROOT / "installer/install_hybrid_runtime_substrate.sh").read_text()
+        code = installer.split("<<'PY_CUSTODY'\n", 1)[1].split("\nPY_CUSTODY", 1)[0]
+        subprocess.run([sys.executable, "-I", "-B", "-c", code, str(fixture_root),
+                        account.pw_name, grp.getgrgid(account.pw_gid).gr_name], check=True)
+        assert parent.stat().st_uid == 0
+        assert parent.stat().st_gid == account.pw_gid
+        assert parent.stat().st_mode & 0o7777 == 0o1775
+        verify_private_pool_custody(pool)
+        identity = dict(user=account.pw_uid, group=account.pw_gid, extra_groups=[])
+        code = ("from pathlib import Path; import sys; "
+                "p=Path(sys.argv[1]); (p/'service-entry').write_text('ok'); "
+                "(p/'service-entry').rename(p/'service-renamed')")
+        subprocess.run([sys.executable, "-I", "-B", "-c", code, str(parent)],
+                       check=True, **identity)
+        assert (parent / "service-renamed").read_text() == "ok"
+        prior = pool.stat()
+        denied = subprocess.run(["mv", str(pool), str(parent / "replaced")],
+                                capture_output=True, **identity)
+        assert denied.returncode != 0
+        assert os.path.samestat(prior, pool.stat())
+        parent.chmod(0o0775)
+        with pytest.raises(PermissionError, match="unsafe Hybrid private storage ancestor"):
+            verify_private_pool_custody(pool)
