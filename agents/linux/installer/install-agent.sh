@@ -220,6 +220,7 @@ mapfile -t PROFILE_FILES < <(
 for required in manifest.json VERSION agent/common/identity.py agent/privileged/materialize_instance.py agent/privileged/reconcile_firewall.py agent/privileged/reconcile_runtime_identity.py agent/privileged/uninstall_agent.py agent/privileged/console_journal_reader.py agent/privileged/prepare_customer_files.py agent/privileged/restore_instance_backup.py agent/privileged/create_instance_backup.py agent/policy/49-capivara-agent-instance-units.rules agent/updater/updater.py services/capivara-agent.service services/capivara-agent-console-reader.service services/capivara-agent-update.service services/capivara-agent-update.path services/capivara-agent-materialize@.service services/capivara-agent-firewall@.service services/capivara-agent-backup-restore@.service services/capivara-agent-backup-create@.service services/capivara-agent-runtime-identity.service services/capivara-agent-uninstall.service services/capivara-agent-uninstall.path; do [[ -f "${PACKAGE_DIR}/${required}" ]] || fail "arquivo obrigatório ausente: ${required}"; done
 for file in "${RUNTIME_FILES[@]}"; do [[ -f "${PACKAGE_DIR}/agent/runtime/${file}" ]] || fail "arquivo obrigatório ausente: agent/runtime/${file}"; done
 for sub in adapters materializers; do for file in __init__.py base.py registry.py systemd.py; do [[ -f "${PACKAGE_DIR}/agent/runtime/${sub}/${file}" ]] || fail "arquivo obrigatório ausente: agent/runtime/${sub}/${file}"; done; done
+[[ -f "${PACKAGE_DIR}/agent/runtime/materializers/instance_state_access.py" ]] || fail "arquivo obrigatório ausente: agent/runtime/materializers/instance_state_access.py"
 for file in "${PROFILE_FILES[@]}"; do [[ -f "${PACKAGE_DIR}/agent/runtime/profiles/${file}" ]] || fail "arquivo obrigatório ausente: agent/runtime/profiles/${file}"; done
 python3 - "${PACKAGE_DIR}" <<'PY'
 import hashlib,json,pathlib,sys
@@ -262,6 +263,7 @@ if [[ "${BACKUP_LOCK_NAMESPACE}" == legacy ]]; then
 fi
 for file in "${RUNTIME_FILES[@]}"; do mode=0644; case "$file" in agent.py|local_cli.py|cap_dispatch.py|controller_cli.py|game_data_executor.py|provisioning_executor.py|storage_pool_migration_executor.py) mode=0755;; esac; install -m "$mode" "${PACKAGE_DIR}/agent/runtime/${file}" "${INSTALL_ROOT}/runtime/${file}"; done
 for sub in adapters materializers; do for file in __init__.py base.py registry.py systemd.py; do install -m 0644 "${PACKAGE_DIR}/agent/runtime/${sub}/${file}" "${INSTALL_ROOT}/runtime/${sub}/${file}"; done; done
+install -m 0644 "${PACKAGE_DIR}/agent/runtime/materializers/instance_state_access.py" "${INSTALL_ROOT}/runtime/materializers/instance_state_access.py"
 for file in "${PROFILE_FILES[@]}"; do install -m 0644 "${PACKAGE_DIR}/agent/runtime/profiles/${file}" "${INSTALL_ROOT}/runtime/profiles/${file}"; done
 install -m 0755 "${PACKAGE_DIR}/agent/privileged/materialize_instance.py" "${INSTALL_ROOT}/privileged/materialize_instance.py"
 install -m 0755 "${PACKAGE_DIR}/agent/privileged/reconcile_firewall.py" "${INSTALL_ROOT}/privileged/reconcile_firewall.py"
