@@ -45,7 +45,7 @@ function runFixture(request,loadContent) {
     "content-upload-button":upload,"content-upload-url-button":importUrl,
     "content-type":type,"content-query":query,"content-upload-file":file,
     "content-upload-url":preDisabled};
-  const context = {request,loadContent,api:"/api/test",iid:"minecraft-003",
+  const context = {request,loadContent,confirm:()=>true,api:"/api/test",iid:"minecraft-003",
     $:id=>elements[id],contentInstallLock:null,contentSearchResults:[{}],contentUploadActive:false,contentUploadTransferId:null,can:()=>true,setManagedUploadUi:()=>{},toast:text=>notices.push(text)};
   const install = vm.runInNewContext(helpers+source.slice(start,end)+
     "\ninstallDiscoveredContent",context);
@@ -61,6 +61,7 @@ async function main(){
     requests++;
     assert.equal(url,"/api/test/content");
     assert.equal(JSON.parse(options.body).artifact.project_id,"123");
+    assert.equal(JSON.parse(options.body).confirm_risk,true);
     return pending;
   },async()=>{});
   const first=fixture.install(item,fixture.button,fixture.feedback);
