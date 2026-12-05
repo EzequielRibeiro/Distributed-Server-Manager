@@ -213,6 +213,7 @@ class ControllerServerPackFlowTest(unittest.TestCase):
         body={
             "instance_id":"pr855-controller-e2e",
             "transfer_id":"transfer-e2e",
+            "confirm_risk":True,
             "content_id":"atm11",
             "content_type":"modpack",
             "metadata":{"serverpack":{"format":"official-serverpack-v1"}},

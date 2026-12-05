@@ -152,7 +152,15 @@ class BackupRepository:
         instance=self._instance(instance_id)
         if instance is None:raise BackupValidationError("instance does not exist")
         if str(action).strip().lower()=="delete":
-            self._protect_age_retention_delete(instance_id, backup_id)
+            schedule = self._workspace_schedule(instance_id) or {}
+            if schedule.get("retention_mode") is None:
+                self._protect_age_retention_delete(instance_id, backup_id)
+            elif schedule.get("retention_mode") == "protected":
+                recent = self._protected_backup(self._scheduled_backups(
+                    self.list_jobs(instance_id=instance_id, limit=2000)
+                ), datetime.now(timezone.utc))
+                if recent and str(recent["backup_id"]) == str(backup_id):
+                    raise BackupValidationError("backup is protected by the retention window")
         aid=str(dict(instance).get("agent_id") or "");policy=self.get_policy(instance_id);command_id=str(uuid.uuid4());now=utc_now()
         if scheduled_day is not None:
             command_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"capivara:backup:{instance_id}:{scheduled_day}"))
@@ -269,7 +277,7 @@ class BackupRepository:
         with self.backend.connect() as connection:
             session=AlertSession(self.backend,connection)
             try:
-                try:row=session.execute(f"SELECT enabled,schedule_time,schedule_timezone,healthy_only,keep_single_operational FROM instance_backup_policy WHERE instance_id={self.ph}",(instance_id,)).fetchone()
+                try:row=session.execute(f"SELECT * FROM instance_backup_policy WHERE instance_id={self.ph}",(instance_id,)).fetchone()
                 except Exception:return None
                 return dict(row) if row else None
             finally:session.close()
@@ -382,9 +390,9 @@ class BackupRepository:
                                 "INSERT INTO instance_backup_policy("
                                 "instance_id,enabled,schedule_time,"
                                 "schedule_timezone,healthy_only,"
-                                "keep_single_operational"
+                                "keep_single_operational,retention_mode"
                                 ") VALUES ("
-                                + ",".join([self.ph] * 6)
+                                + ",".join([self.ph] * 7)
                                 + ")",
                                 (
                                     default["instance_id"],
@@ -395,6 +403,7 @@ class BackupRepository:
                                     default[
                                         "keep_single_operational"
                                     ],
+                                    default["retention_mode"],
                                 ),
                             )
                         finally:
@@ -479,6 +488,37 @@ class BackupRepository:
             raise ValueError("invalid backup retention instance allowlist")
         return days if instance_id in instance_ids else None
 
+    def _scheduled_backups(self, jobs):
+        return [
+            job for job in self.effective_jobs(jobs)
+            if job.get("action") == "create" and job.get("reason") == "schedule"
+            and job.get("status") == "completed" and job.get("backup_id")
+            and type(job.get("size_bytes")) is int and job["size_bytes"] > 0
+            and re.fullmatch(r"[a-fA-F0-9]{64}", str(job.get("sha256") or ""))
+            and job.get("artifact_path")
+        ]
+
+    @staticmethod
+    def _protected_backup(completed, now):
+        cutoff = now - timedelta(days=14)
+        recent = ((stamp, str(job["backup_id"]), job) for job in completed
+                  if (stamp := _datetime(job.get("completed_at"))) is not None and cutoff < stamp <= now)
+        selected = min(recent, key=lambda item: item[:2], default=None)
+        return selected[2] if selected else None
+
+    def retention_status(self, instance_id, mode):
+        if mode not in ("simple", "protected"):
+            return {}
+        completed = self._scheduled_backups(self.list_jobs(instance_id=instance_id, limit=2000))
+        last = completed[0] if completed else None
+        protected = self._protected_backup(completed, datetime.now(timezone.utc)) if mode == "protected" else None
+        return {
+            "operational_backup_id": last["backup_id"] if last else None,
+            "protected_backup_id": protected["backup_id"] if protected else None,
+            "protected_until": (_datetime(protected["completed_at"]) + timedelta(days=14)).isoformat() if protected else None,
+            "last_completed_at": last.get("completed_at") if last else None,
+        }
+
     def _single_operational_cleanup(self, instance_id, completed_backup_id):
         """Queue deletions only after a replacement backup is persisted.
 
@@ -490,13 +530,16 @@ class BackupRepository:
         if os.environ.get("DSM_BACKUP_ALLOW_AUTOMATIC_DELETION", "").strip() != "1":
             return []
         schedule = self._workspace_schedule(instance_id)
-        if not schedule or not bool(schedule.get("keep_single_operational")):
+        if not schedule:
             return []
-        days = self._age_retention_days(instance_id)
+        mode = schedule.get("retention_mode")
+        if mode not in {"simple", "protected", None}:
+            return []
+        if mode is None and not bool(schedule.get("keep_single_operational")):
+            return []
+        days = self._age_retention_days(instance_id) if mode is None else None
         jobs = self.list_jobs(instance_id=instance_id, limit=2000)
-        completed = [job for job in jobs if job.get("action") == "create"
-                     and job.get("status") == "completed" and job.get("backup_id")
-                     and job.get("sha256") and job.get("artifact_path")]
+        completed = self._scheduled_backups(jobs)
         if not completed or str(completed[0]["backup_id"]) != str(completed_backup_id):
             return []  # fail closed if a newer completed backup exists
         # A 14-day policy keeps EVERY completed backup in the window; an
@@ -507,6 +550,29 @@ class BackupRepository:
                     if job.get("action") == "delete"
                     and job.get("status") in {"pending", "running", "completed"}
                     and job.get("backup_id")}
+        # A queued or active restore owns its source until it terminates.
+        excluded.update(str(job["backup_id"]) for job in jobs
+                        if job.get("action") == "restore"
+                        and job.get("status") in {"pending", "running"}
+                        and job.get("backup_id"))
+        # An artifact shared with a manual create is outside automatic retention.
+        excluded.update(str(job["backup_id"]) for job in jobs
+                        if job.get("action") == "create"
+                        and job.get("reason") != "schedule"
+                        and job.get("backup_id"))
+        if mode:
+            now = datetime.now(timezone.utc)
+            window = now - timedelta(days=14)
+            known = [(job, _datetime(job.get("completed_at"))) for job in completed]
+            if any(stamp is None or stamp > now for _, stamp in known):
+                return []
+            if mode == "protected":
+                protected = self._protected_backup(completed, now)
+                if protected:
+                    excluded.add(str(protected["backup_id"]))
+            changed = _datetime(schedule.get("retention_changed_at"))
+            if changed is not None and changed > window:
+                excluded.update(str(job["backup_id"]) for job, stamp in known if stamp < changed and stamp > window)
         queued = []
         for job in completed[1:]:
             old_id = str(job["backup_id"])
@@ -551,7 +617,29 @@ class BackupRepository:
             schedule=self._workspace_schedule(job["instance_id"])
             if schedule is not None:
                 policy["keep_single_operational"] = bool(schedule.get("keep_single_operational"))
-            days = self._age_retention_days(job["instance_id"])
+            if (job["action"] == "delete" and job.get("reason") == "operational_retention"
+                    and (schedule or {}).get("retention_mode") in {"simple", "protected"}):
+                history = self.list_jobs(instance_id=job["instance_id"], limit=2000)
+                completed = self._scheduled_backups(history)
+                target = str(job.get("backup_id") or "")
+                now = datetime.now(timezone.utc)
+                protected = self._protected_backup(completed, now) if schedule["retention_mode"] == "protected" else None
+                source = next((item for item in completed if str(item["backup_id"]) == target), None)
+                changed = _datetime(schedule.get("retention_changed_at"))
+                stamp = _datetime(source.get("completed_at")) if source else None
+                if (not completed or not stamp or stamp > now
+                        or str(completed[0]["backup_id"]) == target
+                        or (protected and str(protected["backup_id"]) == target)
+                        or (changed and now - timedelta(days=14) < stamp < changed)
+                        or any(str(item.get("backup_id") or "") == target and (
+                            item.get("action") == "restore" and item.get("status") in {"pending", "running"}
+                            or item.get("action") == "create" and item.get("reason") != "schedule"
+                        ) for item in history)):
+                    continue
+                policy["retention_replacement"] = {
+                    key: completed[0][key] for key in ("backup_id", "size_bytes", "sha256")
+                }
+            days = self._age_retention_days(job["instance_id"]) if not (schedule or {}).get("retention_mode") else None
             if days is not None:
                 policy["retention_days"] = days  # explicit no-count-prune contract to Agent
             output.append({"schema_version":1,"kind":"CapivaraBackupCommand","command_id":job["command_id"],"action":job["action"],"instance_id":job["instance_id"],"agent_id":agent_id,"backup_id":job.get("backup_id"),"reason":job.get("reason"),"policy":policy,"requested_by":job.get("requested_by")})
@@ -576,7 +664,7 @@ class BackupRepository:
             if str(report.get("status") or "").lower() != "completed":
                 continue
             job = self.get_job(str(report.get("command_id") or ""))
-            if (not job or job.get("agent_id") != agent_id or job.get("action") != "create"
+            if (not job or job.get("agent_id") != agent_id or job.get("action") != "create" or job.get("reason") != "schedule"
                 or job.get("status") != "completed" or not job.get("backup_id")
                 or not job.get("sha256") or not job.get("artifact_path")):
                 continue

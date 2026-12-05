@@ -20,9 +20,28 @@ def _verified_backup_fixture(target):
 class UniversalServerUpdateTest(unittest.TestCase):
  def setUp(self):
   # Transaction tests exercise mocked update flows; dedicated ACL tests cover setfacl.
+  temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup)
+  state_patcher=patch("server_update_agent.instance_runtime.STATE_DIR",Path(temp.name));state_patcher.start();self.addCleanup(state_patcher.stop)
   patcher=patch('server_update_agent._ensure_dayz_staging_root_access')
   patcher.start()
   self.addCleanup(patcher.stop)
+  lock_patcher=patch('server_update_agent.preflight_create_lock')
+  lock_patcher.start()
+  self.addCleanup(lock_patcher.stop)
+  storage_patcher=patch('server_update_agent.preflight_create_storage')
+  storage_patcher.start()
+  self.addCleanup(storage_patcher.stop)
+ def test_permission_denial_blocks_before_staging_or_stop(self):
+  from server_update_agent import perform_update
+  with tempfile.TemporaryDirectory() as td:
+   target=Path(td)/'server';target.mkdir()
+   record={'game_id':'dayz','agent_id':'agent-local'}
+   selection={'_server_update':{'instance_id':'dayz-001'}}
+   with patch('server_update_agent._context',return_value=('dayz-001',record)),patch('server_update_agent._local_agent_config',return_value={'agent_id':'agent-local'}),patch('server_update_agent._affected',return_value=['dayz-001']),patch('server_update_agent.detect_update',return_value={'detector_supported':True,'state':'update_available'}),patch('server_update_agent.preflight_create_lock',side_effect=PermissionError('backup_lock_access_denied')),patch('server_update_agent.instance_runtime.lifecycle') as lifecycle,patch('server_update_agent.prepare_staging') as stage:
+    with self.assertRaisesRegex(PermissionError,'backup_lock_access_denied'):
+     perform_update(selection,target,lambda _:self.fail('installer must not run'))
+    lifecycle.assert_not_called()
+    stage.assert_not_called()
  def test_policy_modes_and_window(self):
   p=normalize_policy({'mode':'maintenance','timezone':'UTC','weekdays':[3],'start_time':'18:00','duration_minutes':90,'check_interval_seconds':900})
   self.assertTrue(maintenance_window_open(p,datetime(2026,9,3,18,30,tzinfo=timezone.utc)))
@@ -79,7 +98,7 @@ class UniversalServerUpdateTest(unittest.TestCase):
   from server_update_provider import upstream_steam_build
   with tempfile.TemporaryDirectory() as td:
    state=Path(td)/'state';state.mkdir()
-   private=state/'steam-anonymous-metadata-home';private.mkdir(mode=0o755)
+   private=state/'steam-anonymous-metadata-home';private.mkdir(mode=0o755);private.chmod(0o755)
    with patch.dict(os.environ,{'CAPIVARA_AGENT_STATE_DIR':str(state)}):
     with self.assertRaises(RuntimeError):
      upstream_steam_build('223350','public','steamcmd',runner=lambda *a,**kw:None,force_refresh=True)

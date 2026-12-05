@@ -30,6 +30,9 @@ def scenario(root: Path, *, outcome=False, failure=None, stage_failure=False, ba
         raise RuntimeError("post-activation version detection failed")
     patches = {
         "_context": (("instance-one", record, {"backup_before_update": False}), {}),
+        "STATE_ROOT": (root, {}),
+        "preflight_create_lock": (None, {}),
+        "preflight_update_backup_storage": (None, {}),
         "_local_agent_config": ({}, {}),
         "_affected": (["instance-one"], {}),
         "_all_stopped": (None, {}),
@@ -47,8 +50,9 @@ def scenario(root: Path, *, outcome=False, failure=None, stage_failure=False, ba
     with ExitStack() as stack:
         mocks = {}
         for name, (value, kw) in patches.items():
-            settings = kw if kw else {"return_value": value}
+            settings = {"new": value} if name == "STATE_ROOT" else kw or {"return_value": value}
             mocks[name] = stack.enter_context(patch.object(maintenance, name, **settings))
+        stack.enter_context(maintenance.update_admission(root, ["instance-one"]))
         try:
             maintenance._prepare_locked(selection, target, lambda _: (_ for _ in ()).throw(
                 RuntimeError("staging validation failed")) if stage_failure else None)

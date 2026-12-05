@@ -128,14 +128,21 @@ class PrivilegedRealSystemdE2E(unittest.TestCase):
         self.assertEqual((history/"runtime.migration-rollback/world/level.dat").read_bytes(),b"ORIGINAL")
         self.assertEqual((self.instance/"runtime/world/level.dat").read_bytes(),b"NEW")
 
-    def test_real_helper_rejects_active_unit_without_archiving(self):
+    def test_real_helper_archives_committed_swap_with_active_unit(self):
         self.commit_fixture()
-        subprocess.run(["systemctl","start",self.unit],check=True,timeout=10)
-        with self.assertRaisesRegex(RuntimeError,"inactive loaded"):
-            self.request_archive()
-        self.assertTrue((self.instance/".dsm/minecraft-serverpack-migration.json").is_file())
-        self.assertTrue((self.instance/"runtime.migration-rollback").is_dir())
-        self.assertEqual((self.instance/"runtime/world/level.dat").read_bytes(),b"NEW")
+        subprocess.run(["systemctl", "start", self.unit], check=True, timeout=10)
+        def main_pid():
+            return int(subprocess.check_output(
+                ["systemctl", "show", self.unit, "--property=MainPID", "--value"], timeout=10,
+            ))
+        before = main_pid()
+        self.assertGreater(before, 0)
+        archived = self.request_archive()["operation"]
+        self.assertEqual(archived["status"], "archived")
+        self.assertEqual(main_pid(), before)
+        self.assertFalse((self.instance / "runtime.migration-rollback").exists())
+        self.assertEqual((Path(archived["history"]) / "runtime.migration-rollback/world/level.dat").read_bytes(), b"ORIGINAL")
+        self.assertEqual((self.instance / "runtime/world/level.dat").read_bytes(), b"NEW")
 
     def test_real_helper_rejects_tampered_rollback(self):
         self.commit_fixture()

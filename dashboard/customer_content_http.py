@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Customer Workspace HTTP surface for Universal Content."""
 from __future__ import annotations
+from customer_instance_workspace_service import confirm_customer_risk
 import hashlib
 import json
 import shutil
@@ -256,6 +257,10 @@ def install_customer_content_http(legacy,authenticate):
     transfer_id=str(body.get("transfer_id") or "")
     fingerprint=str(body.get("migration_plan_sha256") or "")
     preview_body={key:body.get(key) for key in ("instance_id","transfer_id","content_id","content_type","metadata") if key in body}
+    instance_id=iid(parsed,body)
+    if body.get("confirm_risk") is not True:
+     raise ValueError("Confirme a responsabilidade pelo backup antes de migrar.")
+    preview_body["confirm_risk"]=True
     result=MinecraftServerPackMigrationService(
      backend(),legacy.DSM_ROOT
     ).request(user,transfer_id,preview_body,fingerprint)
@@ -265,7 +270,9 @@ def install_customer_content_http(legacy,authenticate):
    user=require_user(self)
    if user is None:return
    try:
-    body=self.read_json_body();api=CustomerContentUploadService(backend(),legacy.DSM_ROOT);result=api.finalize(user,str(body.get("transfer_id") or ""),body);assignment=result.get("assignment") or {};record(user,str(assignment.get("instance_id") or body.get("instance_id") or ""),"upload",str(assignment.get("content_id") or body.get("content_id") or ""),result);return send(self,202,result)
+    body=self.read_json_body();instance_id=iid(parsed,body);api=policy_api(user,instance_id,"content.install")
+    confirm_customer_risk(backend(),user,api.workspace.repo.instance_context(instance_id),instance_id,body,"content_upload",body.get("content_id"))
+    api=CustomerContentUploadService(backend(),legacy.DSM_ROOT);result=api.finalize(user,str(body.get("transfer_id") or ""),body);assignment=result.get("assignment") or {};record(user,str(assignment.get("instance_id") or body.get("instance_id") or ""),"upload",str(assignment.get("content_id") or body.get("content_id") or ""),result);return send(self,202,result)
    except Exception as exc:return error(self,exc)
   if parsed.path==UPLOAD_CANCEL:
    user=require_user(self)
@@ -286,7 +293,7 @@ def install_customer_content_http(legacy,authenticate):
    if user is None:return
    try:
     body=self.read_json_body();instance_id=iid(parsed,body)
-    policy_api(user,instance_id,"instance.update")
+    api=policy_api(user,instance_id,"instance.update")
     action=str(body.get("action") or "").strip().lower()
     if action not in {"check","update"}:raise ValueError("action must be check or update")
     repo=ServerUpdateRepository(backend());repo.initialize()
@@ -294,6 +301,9 @@ def install_customer_content_http(legacy,authenticate):
     if state.get("active_job_id"):return send(self,409,{"error":"update_busy","message":"Já existe uma operação de atualização em andamento."})
     if action=="update" and state.get("state")!="update_available":raise ValueError("A atualização precisa estar disponível e confirmada antes da execução.")
     actor=str(user.get("username") or user.get("id") or "customer")
+    if action=="update":
+     confirm_customer_risk(backend(),user,api.workspace.repo.instance_context(instance_id),
+                           instance_id,body,"game_update",state.get("available_version"))
     result=repo.queue_customer_operation(instance_id,action=action,requested_by=actor)
     record_policy(user,instance_id,"GAME_UPDATE_"+action.upper()+"_REQUESTED",instance_id,{"action":action})
     return send(self,202,{"operation":result,"action":action})
@@ -311,6 +321,10 @@ def install_customer_content_http(legacy,authenticate):
   if user is None:return
   try:
    body=self.read_json_body();instance_id=iid(parsed,body);action=str(body.get("action") or "install").strip().lower();api=CustomerContentWorkspaceService(backend(),legacy.DSM_ROOT)
+   if action in {"install","prepare-clean","remove","update","rollback","enable","disable","configure-activation","reorder"}:
+    permission="content.remove" if action in {"remove","prepare-clean"} else "content.install"
+    context=api.workspace.require(user,instance_id,permission)
+    confirm_customer_risk(backend(),user,context,instance_id,body,"content_"+action,body.get("content_id"))
    if action=="install":result=api.install(user,instance_id,body)
    elif action=="prepare-clean":result=api.prepare_clean_for_version_change(user,instance_id)
    else:

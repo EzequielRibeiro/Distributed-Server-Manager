@@ -20,7 +20,8 @@ class CheckpointTest(unittest.TestCase):
   self.root=Path(self.t.name)/"instance"
   self.control=self.root/".dsm"
   self.control.mkdir(parents=True)
-  self.journal={"phase":"committed","migration_plan_sha256":PLAN,"target_loader_version":LOADER}
+  self.journal={"phase":"committed","migration_plan_sha256":PLAN,"target_loader_version":LOADER,
+                "backup":{"sha256":"b"*64}}
   self.raw=(json.dumps(self.journal,sort_keys=True)+"\n").encode()
   self.digest=hashlib.sha256(self.raw).hexdigest()
   self.live=self.control/"minecraft-serverpack-migration.json"
@@ -78,6 +79,31 @@ class CheckpointTest(unittest.TestCase):
  def test_missing_root_rejected(self):
   with self.assertRaises(checkpoint.CheckpointVerificationError):
    checkpoint.discover_committed_checkpoint(self.root/"missing",plan_sha256=PLAN,loader_version=LOADER)
+ def test_cleanup_persists_identity_and_is_restartable(self):
+  from unittest.mock import patch
+  archive=self.archived()
+  rollback=archive/"runtime.migration-rollback"
+  (rollback/"world").write_text("old world")
+  operation={"instance_id":"mc","agent_id":"agent","operation":"minecraft_serverpack_migration",
+             "status":"completed","migration_plan_sha256":PLAN}
+  provisioning={"instance_id":"mc","provisioning_id":"provision","status":"completed","observed_state":"running",
+                "minecraft_serverpack_migration":{"status":"completed","migration_plan_sha256":PLAN,
+                "target_loader_version":LOADER,"backup":{"sha256":"b"*64},"finalization":{
+                "sha256":self.digest,"cleanup_attested":True,"status":"archived","observed_state":"running"}}}
+  with patch.object(checkpoint.shutil,"rmtree",side_effect=OSError("interrupted")) as delete:
+   delete.avoids_symlink_attacks=True
+   with self.assertRaisesRegex(OSError,"interrupted"):
+    checkpoint.cleanup_finalized_rollback(self.root,operation=operation,provisioning=provisioning)
+  self.assertTrue(rollback.is_dir())
+  for _ in range(2):
+   checkpoint.cleanup_finalized_rollback(self.root,operation=operation,provisioning=provisioning)
+  self.assertFalse(rollback.exists())
+  self.assertEqual(checkpoint.discover_committed_checkpoint(
+      self.root,plan_sha256=PLAN,loader_version=LOADER,instance_id="mc",agent_id="agent")["sha256"],self.digest)
+  with self.assertRaises(checkpoint.CheckpointVerificationError):
+   checkpoint.discover_committed_checkpoint(
+      self.root,plan_sha256=PLAN,loader_version=LOADER,instance_id="mc",agent_id="other")
+
  def test_missing_archived_rollback_rejected(self):
   archive=self.archived()
   (archive/"runtime.migration-rollback").rmdir()

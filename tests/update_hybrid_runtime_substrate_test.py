@@ -26,7 +26,7 @@ class UpdateHybridRuntimeSubstrateTest(unittest.TestCase):
             UPDATE,
         )
         self.assertIn(
-            'DSM_ROOT="${INSTALL_DIR}" bash "${INSTALLER}"',
+            'DSM_ROOT="${INSTALL_DIR}" timeout --kill-after=2s 90s bash "${INSTALLER}"',
             UPDATE,
         )
 
@@ -104,12 +104,12 @@ class UpdateHybridRuntimeSubstrateTest(unittest.TestCase):
             rollback,
         )
         self.assertIn(
-            'DSM_ROOT="${INSTALL_DIR}" bash "${RESTORED_HYBRID_INSTALLER}"',
+            'DSM_ROOT="${INSTALL_DIR}" timeout --kill-after=2s 90s bash "${RESTORED_HYBRID_INSTALLER}"',
             rollback,
         )
 
         reconcile = rollback.index(
-            'DSM_ROOT="${INSTALL_DIR}" bash "${RESTORED_HYBRID_INSTALLER}"'
+            'DSM_ROOT="${INSTALL_DIR}" timeout --kill-after=2s 90s bash "${RESTORED_HYBRID_INSTALLER}"'
         )
         daemon_reload = rollback.index(
             "systemctl daemon-reload",

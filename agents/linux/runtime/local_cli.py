@@ -27,6 +27,8 @@ from instance_runtime import doctor as instance_doctor
 from instance_runtime import list_instances as local_instances
 from instance_runtime import status as instance_status
 from network_inventory import collect_network_inventory
+from permission_policy import observe_permission_policy
+from permission_lock_migration import migration_preview
 from update_state import history as update_history, status as update_status
 from security_yarax import install as yarax_install, status as yarax_status
 from security_yarax_rules import install as yarax_rules_install, status as yarax_rules_status
@@ -329,6 +331,18 @@ def _doctor(config: dict[str, Any]) -> dict[str, Any]:
     if isinstance(last_update, dict) and last_update.get("status") == "failed":
         add("recent_update_failure", "warning", "The most recent Agent update failed.")
 
+    permission_integrity = observe_permission_policy()
+    if permission_integrity.get("scope") in (
+            "standalone-linux:legacy-backup-create-locks",
+            "hybrid-linux:legacy-backup-create-locks"):
+        permission_integrity["migration_preview"] = migration_preview(permission_integrity)
+    if permission_integrity["status"] == "divergent":
+        add("permission_policy_divergence", "warning",
+            "Agent backup lock metadata differs from the selected permission contract.")
+    elif permission_integrity["status"] == "unknown":
+        add("permission_policy_unverified", "warning",
+            "Agent permission observations are incomplete or unavailable.")
+
     severities = {item["severity"] for item in findings}
     status = "critical" if "critical" in severities else "degraded" if "warning" in severities else "healthy"
     return {
@@ -346,6 +360,7 @@ def _doctor(config: dict[str, Any]) -> dict[str, Any]:
         "game_data": game_data,
         "updates": updates,
         "security": {"content": content_security},
+        "permission_integrity": permission_integrity,
         "findings": findings,
     }
 
@@ -446,6 +461,16 @@ def _parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("status", "info", "health", "heartbeat", "capabilities", "network", "doctor"):
         item = sub.add_parser(name)
+        item.add_argument("--json", action="store_true", dest="as_json")
+
+    permissions = sub.add_parser("permissions")
+    permissions_sub = permissions.add_subparsers(dest="permissions_action", required=True)
+    for name in ("audit", "preview", "reconcile-resource", "reconcile-agent", "validate"):
+        item = permissions_sub.add_parser(name)
+        if name in {"preview", "reconcile-resource"}:
+            item.add_argument("instance_id")
+        if name == "reconcile-agent":
+            item.add_argument("--apply", action="store_true")
         item.add_argument("--json", action="store_true", dest="as_json")
 
     ports = sub.add_parser("ports")
@@ -577,6 +602,21 @@ def main(argv: list[str] | None = None) -> int:
             payload = _logs(args.lines)
         elif args.command == "doctor":
             payload = _doctor(config)
+        elif args.command == "permissions":
+            from permission_policy import backup_profile, reconcile_agent_locks, reconcile_legacy_lock
+            state = Path(os.environ.get("CAPIVARA_AGENT_STATE_DIR", "/var/lib/capivara-agent"))
+            action = args.permissions_action
+            if action in {"audit", "validate"}:
+                payload = observe_permission_policy()
+            elif action == "reconcile-agent":
+                owned = {row["instance_id"] for row in local_instances(config) if row.get("instance_id")}
+                payload = {"results": reconcile_agent_locks(observe_permission_policy(), owned,
+                                                            apply=args.apply)}
+            else:
+                from instance_runtime import _owned
+                _owned(config, args.instance_id)
+                payload = reconcile_legacy_lock(state, backup_profile(state), args.instance_id,
+                                                apply=action == "reconcile-resource")
         elif args.command == "instance":
             if args.instance_action == "list":
                 payload = {"instances": local_instances(config)}
@@ -605,6 +645,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             raise RuntimeError("unsupported command")
         _emit(payload, as_json=bool(getattr(args, "as_json", False)))
+        if args.command == "permissions" and args.permissions_action == "validate" and (
+                payload.get("status") != "consistent" or not payload.get("complete")):
+            return 1
         if args.command == "doctor" and payload.get("status") == "critical":
             return 1
         if args.command == "instance" and args.instance_action == "doctor" and payload.get("status") == "critical":
