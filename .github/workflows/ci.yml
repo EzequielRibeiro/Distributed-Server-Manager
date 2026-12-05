@@ -151,9 +151,6 @@ jobs:
       - name: Smoke test real Linux installation
         run: sudo --preserve-env=GITHUB_ACTIONS bash tests/linux_install_smoke_test.sh
 
-      - name: Validate and activate final Controller and Agent packages
-        run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash tests/private_linux_package_smoke_test.sh
-
       - name: Test updater recovery
         run: python3 -m unittest tests.postgresql_backend_test tests.database_restore_cli_test tests.update_game_uptime_rollback_failure_test
 
@@ -186,3 +183,6 @@ jobs:
 
       - name: Phase 22 final end-to-end gate
         run: bash tests/phase22_final_e2e.sh
+
+      - name: Validate and activate final Controller and Agent packages
+        run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash tests/private_linux_package_smoke_test.sh
