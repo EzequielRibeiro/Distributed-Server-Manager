@@ -373,10 +373,11 @@ def _create_admitted(config, command, *, privileged_lock_identity=None, stopped_
         return _create_unlocked(config, command)
 
 
-def create_hybrid_live_archive(record, root, policy, identity):
+def create_hybrid_live_archive(record, root, policy, identity, *, preflight=False, stopped_check=None):
     """Create and verify a live archive inside a pinned service-owned directory."""
-    if str(policy.get("consistency") or "live") != "live":
-        raise ValueError("Hybrid privileged backup requires live consistency")
+    required_consistency = "stopped" if preflight or stopped_check is not None else "live"
+    if str(policy.get("consistency") or "live") != required_consistency:
+        raise ValueError(f"Hybrid privileged backup requires {required_consistency} consistency")
     # Match the existing Hybrid restore payload boundary (files_root).
     # The full private state tree still counts toward the contractual quota.
     source = Path(str(record.get("files_root") or ""))
@@ -401,6 +402,10 @@ def create_hybrid_live_archive(record, root, policy, identity):
             reserve = estimate + max(2 * 1024 * 1024, estimate // 100)
             if shutil.disk_usage(pinned_directory).free < reserve + 64 * 1024 * 1024:
                 raise OSError("backup denied: insufficient disk space to preserve existing archives")
+            if preflight:
+                return {"preflight": True}
+            if stopped_check is not None:
+                stopped_check()
             backup_id = str(uuid.uuid4())
             compression = str(policy.get("compression") or "gzip")
             name = backup_id + (".tar.gz" if compression == "gzip" else ".tar")
@@ -417,6 +422,8 @@ def create_hybrid_live_archive(record, root, policy, identity):
                 try:
                     _write_archive(source, paths, stream, compression, manifest, private_source=True)
                     stream.flush()
+                    if stopped_check is not None:
+                        stopped_check()
                     after = quota_snapshot(record, BACKUP_ROOT, backup_directory_fd=parent)
                     if after["instance_used_bytes"] > limit:
                         raise OSError("backup denied: instance data exceeds storage quota after archive creation")
@@ -431,6 +438,8 @@ def create_hybrid_live_archive(record, root, policy, identity):
                             raise PermissionError("Hybrid archive destination changed")
                         os.fchmod(fd, 0o600)
                         os.fchown(fd, *identity)
+                        os.fsync(fd)
+                        os.fsync(parent)
                 except BaseException:
                     try:
                         named = os.stat(name, dir_fd=parent, follow_symlinks=False)
@@ -833,7 +842,8 @@ def _create_via_privileged_helper_admitted(config, command, unit_template, *, up
     }
     if update_action is not None:
         request["purpose"] = "game-update"
-    if update_action == "create":
+    if update_action == "create" or (update_action == "preflight"
+                                     and os.environ.get("CAPIVARA_AGENT_MODE") == "hybrid"):
         request["admission_token"] = admission_token(STATE_ROOT, instance_id)
     _write(request_path, request)
 
@@ -871,7 +881,7 @@ def _create_via_privileged_helper_admitted(config, command, unit_template, *, up
     if update_action is not None:
         if result.get("purpose") != "game-update" or result.get("policy") != policy:
             raise RuntimeError("game-update backup receipt policy mismatch")
-        if update_action == "create":
+        if "admission_token" in request:
             if (result.get("admission_token") != request["admission_token"]
                     or admission_token(STATE_ROOT, instance_id) != request["admission_token"]):
                 raise RuntimeError("game-update backup admission receipt mismatch")
@@ -881,10 +891,11 @@ def _create_via_privileged_helper_admitted(config, command, unit_template, *, up
             return operation
     if not isinstance(operation, dict) or not operation.get("artifact_path") or not operation.get("sha256"):
         raise RuntimeError("privileged backup create returned invalid operation")
-    if previous_result:
-        artifact = _artifact(instance_id, operation.get("backup_id"))
-        if str(artifact) != operation["artifact_path"] or _digest(artifact) != operation["sha256"]:
-            raise RuntimeError("privileged backup receipt does not match the stored archive")
+    artifact = _artifact(instance_id, operation.get("backup_id"))
+    size = operation.get("size_bytes")
+    if (type(size) is not int or size <= 0 or artifact.stat().st_size != size
+            or str(artifact) != operation["artifact_path"] or _digest(artifact) != operation["sha256"]):
+        raise RuntimeError("privileged backup receipt does not match the stored archive")
     return operation
 
 
@@ -893,11 +904,17 @@ def _update_backup_template(config, instance_id):
     """Select the existing confined helper for the default external root."""
     record, root = _owned(config, instance_id)
     canonical = Path("/var/lib/capivara-instances") / _safe(instance_id)
-    if os.environ.get("CAPIVARA_AGENT_MODE") == "hybrid" or root != canonical:
-        return None
-    if (str(record.get("files_root") or "") != str(canonical)
-            or str(record.get("instance_state_root") or "") != str(canonical)):
-        raise PermissionError("protected game-update backup root identity mismatch")
+    if os.environ.get("CAPIVARA_AGENT_MODE") == "hybrid":
+        if not targets_private_storage(record, root, instance_id):
+            return None
+        if not canonical_record(record, instance_id):
+            raise PermissionError("protected Hybrid game-update backup root identity mismatch")
+    else:
+        if root != canonical:
+            return None
+        if (str(record.get("files_root") or "") != str(canonical)
+                or str(record.get("instance_state_root") or "") != str(canonical)):
+            raise PermissionError("protected game-update backup root identity mismatch")
     template = str(os.environ.get("CAPIVARA_BACKUP_CREATE_UNIT_TEMPLATE") or "").strip()
     if not template:
         raise PermissionError("protected game-update backup helper unavailable")

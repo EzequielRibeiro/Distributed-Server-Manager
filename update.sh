@@ -2404,6 +2404,23 @@ rollback() {
         fi
     done
     stop_services || return 1
+    # Revoke future starts before restoring files, then prove no helper
+    # remains active or queued. Never interrupt an in-flight archive.
+    if [[ "${SYSTEMD_ENABLED}" -eq 1 ]] &&
+       [[ -e "${SYSTEMD_DIR}/dsm-hybrid-agent-backup-create@.service" ||
+          -e /etc/polkit-1/rules.d/49-capivara-hybrid-private-backup.rules ||
+          -d /usr/local/libexec/capivara-dsm-hybrid-private ]]; then
+        rm -f /etc/polkit-1/rules.d/49-capivara-hybrid-private-backup.rules \
+              "${SYSTEMD_DIR}/dsm-dashboard-worker.service.d/41-hybrid-backup-create.conf" \
+              "${SYSTEMD_DIR}/dsm-hybrid-agent-backup-create@.service" || return 1
+        update_systemctl daemon-reload || return 1
+        local hybrid_helpers hybrid_jobs
+        hybrid_helpers="$(update_systemctl list-units --all --full --plain --no-legend \
+            --state=activating,active,deactivating,reloading,refreshing,maintenance \
+            'dsm-hybrid-agent-backup-create@*.service')" || return 1
+        hybrid_jobs="$(update_systemctl list-jobs --no-legend 'dsm-hybrid-agent-backup-create@*.service')" || return 1
+        [[ -z "${hybrid_helpers}" && -z "${hybrid_jobs}" ]] || return 1
+    fi
     restore_database_backup || return 1
     park_preserved_data || return 1
     rm -rf "${INSTALL_DIR}" || return 1
@@ -2451,12 +2468,6 @@ rollback() {
             echo "[ERROR] Rollback left DSM placeholders in systemd units." >&2
             return 1
         fi
-    fi
-    # Revoke the new private helper before a restored installer can run.
-    # An older package does not know these files; the new package may
-    # recreate them only after matching its independently admitted snapshot.
-    if [[ "${SYSTEMD_ENABLED}" -eq 1 ]]; then
-        rm -f /etc/systemd/system/dsm-hybrid-agent-backup-create@.service               /etc/systemd/system/dsm-dashboard-worker.service.d/41-hybrid-backup-create.conf               /etc/polkit-1/rules.d/49-capivara-hybrid-private-backup.rules || return 1
     fi
     # Reconcile privileged Hybrid substrate from the restored package.
     if [[ "${SYSTEMD_ENABLED}" -eq 1 ]]

@@ -57,6 +57,28 @@ def test_archive_receipt_real_bytes_and_no_lifecycle(fixture):
         assert tar.extractfile(item).read() == b"live world fixture"
 
 
+def test_stopped_archive_checks_witness_before_and_after_writing(fixture):
+    record, root, policy, identity, directory = fixture
+    policy["consistency"] = "stopped"
+    calls = []
+
+    def witness():
+        calls.append(True)
+        if len(calls) == 2:
+            raise RuntimeError("stopped witness changed")
+
+    assert backup_client.create_hybrid_live_archive(
+        record, root, policy, identity, preflight=True,
+    ) == {"preflight": True}
+    assert not list(directory.iterdir())
+    with pytest.raises(RuntimeError, match="stopped witness changed"):
+        backup_client.create_hybrid_live_archive(
+            record, root, policy, identity, stopped_check=witness,
+        )
+    assert len(calls) == 2
+    assert not list(directory.iterdir())
+
+
 def test_overquota_preserves_existing_archive(fixture):
     record, root, policy, identity, directory = fixture
     previous = backup_client.create_hybrid_live_archive(record, root, policy, identity)
@@ -136,10 +158,12 @@ def test_private_measurement_counts_real_files_once_and_never_follows_link(tmp_p
     (root / "hardlink").hardlink_to(root / "world")
     outside = tmp_path / "outside"
     outside.write_bytes(b"outside")
-    (root / "alias").symlink_to(outside)
     assert measure_private_storage(root) == 5
-    with pytest.raises(OSError, match="incomplete"):
+    with pytest.raises(OSError, match="safe observation limit"):
         measure_private_storage(root, max_entries=1)
+    (root / "alias").symlink_to(outside)
+    with pytest.raises(OSError, match="symlink in managed storage"):
+        measure_private_storage(root)
 
 
 def test_private_measurement_receipt_binding(tmp_path, monkeypatch):

@@ -69,7 +69,7 @@ def _stopped_snapshot(instance_id: str) -> dict[str, str]:
 
 
 @contextmanager
-def _stopped_guard(config, instance_id, agent, group, source_root, witness):
+def _stopped_guard(config, instance_id, agent, group, source_root, witness, *, hybrid_identity=None):
     """Pin the existing runtime lock without privileged metadata writes.
 
     The Agent provisions this inode before dispatch. The helper independently
@@ -105,7 +105,11 @@ def _stopped_guard(config, instance_id, agent, group, source_root, witness):
             current_dir = os.stat(STATE / "instance-locks", follow_symlinks=False)
             current_lock = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
             current_source = source_root.lstat()
-            record, root = backup_client._owned(config, instance_id)
+            if hybrid_identity is None:
+                record, root = backup_client._owned(config, instance_id)
+            else:
+                record = read_service_json(STATE / "instances" / f"{instance_id}.json", hybrid_identity)
+                root = validate_source(config, record, instance_id)
             if ((current_dir.st_dev, current_dir.st_ino) != (directory.st_dev, directory.st_ino)
                     or (current_lock.st_dev, current_lock.st_ino) != (info.st_dev, info.st_ino)
                     or current_lock.st_nlink != 1
@@ -145,9 +149,9 @@ def run(command_id: str) -> dict[str, Any]:
         raise ValueError("invalid privileged backup create request")
     action = request.get("action")
     update = request.get("purpose") == "game-update"
-    if (hybrid and (update or request.get("schema_version") != 1)):
-        raise ValueError("invalid Hybrid live backup request")
-    allowed = {"create", "storage_usage"} if hybrid else ({"preflight", "create"} if update else {"create"})
+    if hybrid and request.get("schema_version") != 1:
+        raise ValueError("invalid Hybrid backup request")
+    allowed = {"preflight", "create"} if update else {"create", "storage_usage"} if hybrid else {"create"}
     if (request.get("command_id") != command_id
             or action not in allowed
             or (not update and request.get("purpose") is not None)):
@@ -205,17 +209,32 @@ def run(command_id: str) -> dict[str, Any]:
     if hybrid:
         if backup_client.STATE_ROOT != STATE:
             raise PermissionError("Hybrid backup state mismatch")
-        with operation_gate(STATE, instance_id):
-            record = read_service_json(STATE / "instances" / f"{instance_id}.json", identity)
-            root = validate_source(config, record, instance_id)
-            with service_directory(REQUEST_ROOT, identity) as parent:
-                result = {
-                    "status": "completed", "action": "create", "command_id": command_id,
-                    "instance_id": instance_id, "agent_id": agent_id,
-                    "operation": backup_client.create_hybrid_live_archive(record, root, policy, identity),
-                }
-                _write_hybrid_result(parent, result_path.name, result, identity)
-                return result
+        from contextlib import nullcontext
+
+        record = read_service_json(STATE / "instances" / f"{instance_id}.json", identity)
+        root = validate_source(config, record, instance_id)
+        witness = request.get("admission_token")
+        stopped = update and action == "create"
+        guard = (_stopped_guard(config, instance_id, pwd.getpwuid(identity[0]),
+                                grp.getgrgid(identity[1]), root, witness, hybrid_identity=identity)
+                 if stopped else nullcontext())
+        gate = nullcontext() if update else operation_gate(STATE, instance_id)
+        with gate, guard as stopped_check, service_directory(REQUEST_ROOT, identity) as parent:
+            if update:
+                require_delegated_update(STATE, instance_id, witness)
+            operation = backup_client.create_hybrid_live_archive(
+                record, root, policy, identity, preflight=action == "preflight",
+                stopped_check=stopped_check,
+            )
+            result = {"status": "completed", "action": action, "command_id": command_id,
+                      "instance_id": instance_id, "agent_id": agent_id, "operation": operation}
+            if update:
+                require_delegated_update(STATE, instance_id, witness)
+                result.update(purpose="game-update", policy=policy, admission_token=witness)
+            if stopped:
+                stopped_check()
+            _write_hybrid_result(parent, result_path.name, result, identity)
+            return result
 
     agent = pwd.getpwnam("capivara-agent")
     identity = (agent.pw_uid, group.gr_gid)

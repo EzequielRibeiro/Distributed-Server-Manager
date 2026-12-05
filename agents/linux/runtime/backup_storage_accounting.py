@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import stat
 import tarfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -54,18 +55,24 @@ def _is_workshop_addons_alias(path: Path, root: Path) -> bool:
 def _physical_files(root: Path, *, missing_ok: bool = False,
                     allow_shared_hardlinks: bool = False,
                     alias_root: Path | None = None, aliases: list[str] | None = None,
-                    directory_fd: int | None = None):
+                    directory_fd: int | None = None, max_entries: int = MAX_FILES,
+                    deadline: float | None = None):
     seen: set[tuple[int, int]] = set()
     count = 0
 
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
-    def walk(path: Path, parent: int):
+    def walk(path: Path, parent: int, device: int):
         nonlocal count
         with os.scandir(parent) as entries:
             for entry in entries:
+                count += 1
+                if count > max_entries or (deadline is not None and time.monotonic() >= deadline):
+                    raise OSError("storage inventory exceeds safe observation limit")
                 child = path / entry.name
                 info = entry.stat(follow_symlinks=False)
+                if info.st_dev != device:
+                    raise OSError("unexpected filesystem in storage inventory")
                 if stat.S_ISLNK(info.st_mode):
                     if alias_root is not None and _is_workshop_addons_alias(child, alias_root):
                         # The real sibling Addons tree is counted once. Never
@@ -79,13 +86,10 @@ def _physical_files(root: Path, *, missing_ok: bool = False,
                     try:
                         if not os.path.samestat(info, os.fstat(fd)):
                             raise OSError("storage directory changed during inventory")
-                        yield from walk(child, fd)
+                        yield from walk(child, fd, device)
                     finally:
                         os.close(fd)
                 elif stat.S_ISREG(info.st_mode):
-                    count += 1
-                    if count > MAX_FILES:
-                        raise OSError("storage inventory exceeds safe file limit")
                     identity = (info.st_dev, info.st_ino)
                     if info.st_nlink > 1 and not allow_shared_hardlinks:
                         # Backup archives must not be shared with other storage
@@ -101,7 +105,7 @@ def _physical_files(root: Path, *, missing_ok: bool = False,
                 else:
                     raise OSError("unsupported entry in storage tree")
     if directory_fd is not None:
-        yield from walk(root, directory_fd)
+        yield from walk(root, directory_fd, os.fstat(directory_fd).st_dev)
         return
     try:
         fd = os.open(root, flags)
@@ -110,7 +114,7 @@ def _physical_files(root: Path, *, missing_ok: bool = False,
             return
         raise
     try:
-        yield from walk(root, fd)
+        yield from walk(root, fd, os.fstat(fd).st_dev)
     finally:
         os.close(fd)
 

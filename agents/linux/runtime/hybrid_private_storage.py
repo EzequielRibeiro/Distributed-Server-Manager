@@ -108,32 +108,14 @@ def targets_private_storage(record, selected_root, instance_id):
 
 def measure_private_storage(root, *, max_entries=200000, timeout=2.0):
     """Bounded descriptor-based logical bytes, never follow links or mounts."""
+    from backup_storage_accounting import _physical_files
+
     deadline = time.monotonic() + timeout
-    total = entries = 0
-    seen = set()
     with _open_directory(root) as fd:
-        origin = os.fstat(fd)
-        def failed(error):
-            raise error
-        for _, dirs, files, parent in os.fwalk(".", dir_fd=fd, follow_symlinks=False, onerror=failed):
-            entries += len(dirs) + len(files)
-            if entries > max_entries or time.monotonic() >= deadline:
-                raise OSError("private storage measurement incomplete")
-            if os.fstat(parent).st_dev != origin.st_dev:
-                raise OSError("unexpected filesystem in private storage")
-            for name in files:
-                if time.monotonic() >= deadline:
-                    raise OSError("private storage measurement expired")
-                item = os.stat(name, dir_fd=parent, follow_symlinks=False)
-                if stat.S_ISLNK(item.st_mode):
-                    continue
-                if not stat.S_ISREG(item.st_mode) or item.st_dev != origin.st_dev:
-                    raise OSError("unsupported private storage entry")
-                key = (item.st_dev, item.st_ino)
-                if key not in seen:
-                    seen.add(key)
-                    total += item.st_size
-    return total
+        return sum(info.st_size for _, info in _physical_files(
+            root, allow_shared_hardlinks=True, alias_root=root, directory_fd=fd,
+            max_entries=max_entries, deadline=deadline,
+        ))
 
 
 def request_storage_usage(config, record, state):

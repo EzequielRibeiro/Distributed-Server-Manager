@@ -451,6 +451,7 @@ class BackupClientInstanceRootTest(unittest.TestCase):
 
     def test_privileged_create_dispatch_checks_result_identity(self):
         import json
+        import hashlib
         command = self.command()
         command["command_id"] = "backup-command-safe"
         template = "capivara-agent-backup-create@{command_id}.service"
@@ -467,6 +468,9 @@ class BackupClientInstanceRootTest(unittest.TestCase):
             payload = json.loads(request.read_text())
             self.assertEqual(payload["instance_id"], "instance-safe")
             self.assertEqual(payload["action"], "create")
+            artifact = backup_client.BACKUP_ROOT / "instance-safe/new-backup.tar.gz"
+            content = b"archive bytes from the service"
+            artifact.write_bytes(content)
             result = request.with_name(command["command_id"] + ".result.json")
             result.write_text(json.dumps({
                 "status": "completed", "action": "create",
@@ -474,8 +478,9 @@ class BackupClientInstanceRootTest(unittest.TestCase):
                 "instance_id": "instance-safe", "agent_id": "agent-safe",
                 "operation": {
                     "backup_id": "new-backup",
-                    "artifact_path": str(self.root / "backups" / "new.tar.gz"),
-                    "sha256": "abc",
+                    "artifact_path": str(artifact),
+                    "sha256": hashlib.sha256(content).hexdigest(),
+                    "size_bytes": len(content),
                 },
             }))
             return types.SimpleNamespace(returncode=0, stderr="", stdout="")
