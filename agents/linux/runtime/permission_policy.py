@@ -525,8 +525,7 @@ def backup_create_lock(state_root: Path, instance_id: str, *,
         if uid <= 0 or gid <= 0:
             raise PermissionError("invalid_backup_service_identity")
         if existing_identity is not None:
-            if (profile != "standalone-linux" or os.geteuid() != 0
-                    or existing_identity != (uid, gid)):
+            if os.geteuid() != 0 or existing_identity != (uid, gid):
                 raise PermissionError("backup_privileged_identity_mismatch")
         elif os.geteuid() != uid or os.getegid() != gid:
             raise PermissionError("backup_service_identity_mismatch")

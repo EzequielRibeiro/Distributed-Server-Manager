@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import fcntl
 import subprocess
+import uuid
 from contextlib import contextmanager
 import os
 import pwd
@@ -27,6 +28,8 @@ if str(INSTALL_ROOT / "privileged") not in sys.path:
     sys.path.insert(0, str(INSTALL_ROOT / "privileged"))
 
 import backup_client
+from hybrid_private_storage import measure_private_storage, read_service_json, service_directory, service_identity, validate_source
+from game_update_admission import operation_gate
 from game_update_admission import require_delegated_update
 from game_uptime_privileged_admission import (
     fence_privileged_helper_run, require_privileged_mutation_admission,
@@ -129,44 +132,61 @@ def run(command_id: str) -> dict[str, Any]:
     if os.geteuid() != 0:
         raise RuntimeError("privileged backup creator must run as root")
     require_privileged_mutation_admission()
-    if os.environ.get("CAPIVARA_AGENT_MODE") == "hybrid":
-        raise PermissionError("external backup creator does not support hybrid pools")
+    hybrid = os.environ.get("CAPIVARA_AGENT_MODE") == "hybrid"
+    identity = service_identity(STATE, CONFIG_PATH) if hybrid else None
     command_id = _token(command_id, "command_id")
     request_path = REQUEST_ROOT / f"{command_id}.request.json"
     result_path = REQUEST_ROOT / f"{command_id}.result.json"
     if request_path.is_symlink() or REQUEST_ROOT.is_symlink():
         raise PermissionError("unsafe privileged backup request")
-    request = json.loads(request_path.read_text(encoding="utf-8"))
+    request = (read_service_json(request_path, identity) if hybrid
+               else json.loads(request_path.read_text(encoding="utf-8")))
     if not isinstance(request, dict) or request.get("kind") != "CapivaraPrivilegedBackupCreateRequest":
         raise ValueError("invalid privileged backup create request")
     action = request.get("action")
     update = request.get("purpose") == "game-update"
+    if (hybrid and (update or request.get("schema_version") != 1)):
+        raise ValueError("invalid Hybrid live backup request")
+    allowed = {"create", "storage_usage"} if hybrid else ({"preflight", "create"} if update else {"create"})
     if (request.get("command_id") != command_id
-            or action not in ({"preflight", "create"} if update else {"create"})
+            or action not in allowed
             or (not update and request.get("purpose") is not None)):
         raise ValueError("privileged backup create command mismatch")
 
-    config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    config = (read_service_json(CONFIG_PATH, identity) if hybrid
+              else json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
     if not isinstance(config, dict):
         raise RuntimeError("invalid local Agent config")
     agent_id = _token(config.get("agent_id"), "agent_id")
     if str(request.get("agent_id") or "") != agent_id:
         raise PermissionError("privileged backup create belongs to another Agent")
     instance_id = _token(request.get("instance_id"), "instance_id")
-    _validate_external_target(config, instance_id)
-    record, root = backup_client._owned(config, instance_id)
-    expected = Path("/var/lib/capivara-instances") / instance_id
-    if root != expected or root.is_symlink():
-        raise PermissionError("unsafe backup source boundary")
-    owner = pwd.getpwnam("capivara-instance")
-    group = grp.getgrnam("capivara-agent")
-    st = root.stat()
-    if (st.st_uid != owner.pw_uid or st.st_gid != group.gr_gid
-            or stat.S_IMODE(st.st_mode) not in (0o700, 0o710)):
-        raise PermissionError("protected instance ownership or root permissions differ")
+    if action == "storage_usage":
+        if set(request) != {"schema_version", "kind", "action", "command_id", "agent_id", "instance_id"}:
+            raise ValueError("invalid storage measurement request")
+        record = read_service_json(STATE / "instances" / f"{instance_id}.json", identity)
+        root = validate_source(config, record, instance_id)
+        with service_directory(REQUEST_ROOT, identity) as parent:
+            result = {"status": "completed", "action": action, "command_id": command_id,
+                      "instance_id": instance_id, "agent_id": agent_id,
+                      "operation": {"used_bytes": measure_private_storage(root)}}
+            _write_hybrid_result(parent, result_path.name, result, identity)
+            return result
+    if not hybrid:
+        _validate_external_target(config, instance_id)
+        record, root = backup_client._owned(config, instance_id)
+        expected = Path("/var/lib/capivara-instances") / instance_id
+        if root != expected or root.is_symlink():
+            raise PermissionError("unsafe backup source boundary")
+        owner = pwd.getpwnam("capivara-instance")
+        group = grp.getgrnam("capivara-agent")
+        st = root.stat()
+        if (st.st_uid != owner.pw_uid or st.st_gid != group.gr_gid
+                or stat.S_IMODE(st.st_mode) not in (0o700, 0o710)):
+            raise PermissionError("protected instance ownership or root permissions differ")
     if backup_client.BACKUP_ROOT != EXPECTED_BACKUPS.resolve():
         raise PermissionError("noncanonical backup destination")
-    if EXPECTED_BACKUPS.is_symlink():
+    if EXPECTED_BACKUPS.is_symlink() or (hybrid and backup_client.BACKUP_ROOT != EXPECTED_BACKUPS):
         raise PermissionError("backup root is a symlink")
 
     policy = request.get("policy")
@@ -181,6 +201,21 @@ def run(command_id: str) -> dict[str, Any]:
             not isinstance(v, str) or len(v) > 1024 for v in values
         ):
             raise ValueError("invalid privileged backup path selection")
+
+    if hybrid:
+        if backup_client.STATE_ROOT != STATE:
+            raise PermissionError("Hybrid backup state mismatch")
+        with operation_gate(STATE, instance_id):
+            record = read_service_json(STATE / "instances" / f"{instance_id}.json", identity)
+            root = validate_source(config, record, instance_id)
+            with service_directory(REQUEST_ROOT, identity) as parent:
+                result = {
+                    "status": "completed", "action": "create", "command_id": command_id,
+                    "instance_id": instance_id, "agent_id": agent_id,
+                    "operation": backup_client.create_hybrid_live_archive(record, root, policy, identity),
+                }
+                _write_hybrid_result(parent, result_path.name, result, identity)
+                return result
 
     agent = pwd.getpwnam("capivara-agent")
     identity = (agent.pw_uid, group.gr_gid)
@@ -227,6 +262,23 @@ def run(command_id: str) -> dict[str, Any]:
     return result
 
 
+
+def _write_hybrid_result(parent, name, payload, identity):
+    temp = f".backup-result-{uuid.uuid4().hex}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(temp, flags, 0o600, dir_fd=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream)
+            stream.flush()
+            os.fchown(stream.fileno(), *identity)
+            os.replace(temp, name, src_dir_fd=parent, dst_dir_fd=parent)
+    finally:
+        try:
+            os.unlink(temp, dir_fd=parent)
+        except FileNotFoundError:
+            pass
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if len(args) != 1:
@@ -242,10 +294,11 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, sort_keys=True), flush=True)
         return 0
     except Exception as exc:
-        _write_result(REQUEST_ROOT / f"{command_id}.result.json", {
-            "status": "failed", "command_id": command_id,
-            "error": str(exc)[:2000],
-        })
+        if os.environ.get("CAPIVARA_AGENT_MODE") != "hybrid":
+            _write_result(REQUEST_ROOT / f"{command_id}.result.json", {
+                "status": "failed", "command_id": command_id,
+                "error": str(exc)[:2000],
+            })
         print(f"privileged backup create failed: {exc}", file=sys.stderr, flush=True)
         return 1
 

@@ -33,6 +33,7 @@ install -d -m 0700 -o "${DSM_USER}" -g "${DSM_GROUP}" \
   "${DSM_ROOT}/runtime/hybrid-agent-state/privileged-materialization" \
   "${DSM_ROOT}/runtime/hybrid-agent-state/privileged-firewall" \
   "${DSM_ROOT}/runtime/hybrid-agent-state/privileged-backup-restore" \
+  "${DSM_ROOT}/runtime/hybrid-agent-state/privileged-backup-create" \
   "${DSM_ROOT}/runtime/hybrid-agent-state/privileged-native-command" \
   "${DSM_ROOT}/runtime/hybrid-agent-state/backups" \
   "${DSM_ROOT}/runtime/hybrid-agent-state/backup-results"
@@ -42,11 +43,13 @@ install -d -m 0711 -o root -g root "${DSM_ROOT}/runtime/hybrid-instance-storage"
 materializer_template="${DSM_ROOT}/systemd/dsm-hybrid-agent-materialize@.service.in"
 files_access_template="${DSM_ROOT}/systemd/dsm-hybrid-agent-files-access@.service.in"
 backup_restore_template="${DSM_ROOT}/systemd/dsm-hybrid-agent-backup-restore@.service.in"
+backup_create_template="${DSM_ROOT}/systemd/dsm-hybrid-agent-backup-create@.service.in"
 firewall_template="${DSM_ROOT}/systemd/dsm-hybrid-agent-firewall@.service.in"
 native_command_template="${DSM_ROOT}/systemd/dsm-hybrid-agent-native-command@.service.in"
 [[ -f "${materializer_template}" ]] || { echo "[ERRO] template ausente: ${materializer_template}" >&2; exit 1; }
 [[ -f "${files_access_template}" ]] || { echo "[ERRO] template ausente: ${files_access_template}" >&2; exit 1; }
 [[ -f "${backup_restore_template}" ]] || { echo "[ERRO] template ausente: ${backup_restore_template}" >&2; exit 1; }
+[[ -f "${backup_create_template}" ]] || { echo "[ERRO] template ausente: ${backup_create_template}" >&2; exit 1; }
 [[ -f "${firewall_template}" ]] || { echo "[ERRO] template ausente: ${firewall_template}" >&2; exit 1; }
 [[ -f "${native_command_template}" ]] || { echo "[ERRO] template ausente: ${native_command_template}" >&2; exit 1; }
 
@@ -67,6 +70,24 @@ sed \
   "${backup_restore_template}" > /etc/systemd/system/dsm-hybrid-agent-backup-restore@.service
 chmod 0644 /etc/systemd/system/dsm-hybrid-agent-backup-restore@.service
 
+# The new helper must never execute from the mutable product tree.
+# Admission is provided separately from an independently authenticated release.
+hybrid_private_enabled=0
+hybrid_private_snapshot=/usr/local/libexec/capivara-dsm-hybrid-private
+if /usr/bin/python3 -I -B -c 'import os,stat,sys;from pathlib import Path
+p=Path(sys.argv[1])
+for x in (*reversed(p.parents),p):
+    s=x.lstat()
+    if s.st_uid!=0 or s.st_mode&0o022 or not (stat.S_ISREG(s.st_mode) and s.st_nlink==1 if x==p else stat.S_ISDIR(s.st_mode)): raise SystemExit(1)
+' "${hybrid_private_snapshot}/admission.py" 2>/dev/null &&
+   /usr/bin/python3 -I -B "${hybrid_private_snapshot}/admission.py" check "${DSM_ROOT}"; then
+  hybrid_private_enabled=1
+  sed -e "s|@DSM_ROOT@|${DSM_ROOT}|g" -e "s|@DSM_USER@|${DSM_USER}|g"   "${hybrid_private_snapshot}/systemd/dsm-hybrid-agent-backup-create@.service.in" > /etc/systemd/system/dsm-hybrid-agent-backup-create@.service
+  chmod 0644 /etc/systemd/system/dsm-hybrid-agent-backup-create@.service
+else
+  rm -f /etc/systemd/system/dsm-hybrid-agent-backup-create@.service
+fi
+
 sed \
   -e "s|@DSM_ROOT@|${DSM_ROOT}|g" \
   "${firewall_template}" > /etc/systemd/system/dsm-hybrid-agent-firewall@.service
@@ -84,6 +105,16 @@ cat > /etc/systemd/system/dsm-dashboard-worker.service.d/40-hybrid-backup-restor
 Environment=CAPIVARA_BACKUP_RESTORE_UNIT_TEMPLATE=dsm-hybrid-agent-backup-restore@{command_id}.service
 EOF
 chmod 0644 /etc/systemd/system/dsm-dashboard-worker.service.d/40-hybrid-backup-restore.conf
+
+if [[ ${hybrid_private_enabled} -eq 1 ]]; then
+cat > /etc/systemd/system/dsm-dashboard-worker.service.d/41-hybrid-backup-create.conf <<EOF
+[Service]
+Environment=CAPIVARA_BACKUP_CREATE_UNIT_TEMPLATE=dsm-hybrid-agent-backup-create@{command_id}.service
+EOF
+chmod 0644 /etc/systemd/system/dsm-dashboard-worker.service.d/41-hybrid-backup-create.conf
+else
+  rm -f /etc/systemd/system/dsm-dashboard-worker.service.d/41-hybrid-backup-create.conf
+fi
 
 cat > /etc/systemd/system/dsm-dashboard-worker.service.d/45-hybrid-native-command.conf <<EOF
 [Service]
@@ -119,6 +150,25 @@ polkit.addRule(function(action, subject) {
 });
 EOF
   chmod 0644 /etc/polkit-1/rules.d/49-capivara-hybrid-materializer.rules
+  if [[ ${hybrid_private_enabled} -eq 1 ]]; then
+    cat > /etc/polkit-1/rules.d/49-capivara-hybrid-private-backup.rules <<EOF
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        subject.user == "${DSM_USER}") {
+        var unit = action.lookup("unit");
+        var verb = action.lookup("verb");
+        var backupCreateUnit = /^dsm-hybrid-agent-backup-create@[A-Za-z0-9][A-Za-z0-9._-]{0,190}\\.service$/;
+        if (unit && backupCreateUnit.test(unit) && verb == "start") {
+            return polkit.Result.YES;
+        }
+
+    }
+});
+EOF
+    chmod 0644 /etc/polkit-1/rules.d/49-capivara-hybrid-private-backup.rules
+  else
+    rm -f /etc/polkit-1/rules.d/49-capivara-hybrid-private-backup.rules
+  fi
 fi
 
 systemctl daemon-reload
