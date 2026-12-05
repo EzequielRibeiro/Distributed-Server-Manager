@@ -118,7 +118,7 @@ def measure_private_storage(root, *, max_entries=200000, timeout=2.0):
         ))
 
 
-def request_storage_usage(config, record, state):
+def request_storage_usage(config, record, state, *, breakdown=False):
     """Use the existing fenced one-shot helper; unknown on any failed receipt."""
     instance_id = str(record.get("instance_id") or "")
     agent_id = str(config.get("agent_id") or "")
@@ -151,8 +151,18 @@ def request_storage_usage(config, record, state):
         receipt = read_service_json(result, (os.geteuid(), os.getegid()))
         if any(receipt.get(key) != payload[key] for key in ("command_id", "instance_id", "agent_id", "action")):
             return None
-        used = receipt.get("operation", {}).get("used_bytes")
-        return used if receipt.get("status") == "completed" and type(used) is int and used >= 0 else None
+        data = receipt.get("operation", {})
+        used = data.get("used_bytes")
+        if receipt.get("status") != "completed" or type(used) is not int or used < 0:
+            return None
+        if not breakdown:
+            return used
+        categories = data.get("storage")
+        if (not isinstance(categories, dict) or set(categories) != {"operational", "staging", "recovery"}
+                or any(type(value) is not int or value < 0 for value in categories.values())
+                or sum(categories.values()) != used):
+            return None
+        return categories
     except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
         return None
     finally:

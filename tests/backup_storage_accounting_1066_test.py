@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import os
 import sys
 import tarfile
 import tempfile
@@ -94,6 +95,35 @@ class BackupStorageAccounting1066(unittest.TestCase):
             (own / "orphan-unindexed.tar.gz").stat().st_size
             + (other / "orphan-two.tar.gz").stat().st_size,
         )
+
+    def test_reserved_name_without_root_receipt_is_operational(self):
+        from backup_storage_accounting import measure_instance_storage
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            stage = root / "runtime.migration-stage"
+            stage.mkdir()
+            (stage / "world.dat").write_bytes(b"unattested")
+            self.assertEqual(measure_instance_storage(root),
+                             {"operational": 10, "staging": 0, "recovery": 0})
+
+    @unittest.skipUnless(os.geteuid() == 0, "root-owned managed storage receipt fixture")
+    def test_managed_meter_does_not_exempt_operational_hardlink(self):
+        from backup_storage_accounting import measure_instance_storage, stamp_managed_storage
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            stage = root / "runtime.migration-stage"
+            stage.mkdir()
+            (stage / "candidate").write_bytes(b"candidate")
+            (stage / "shared").write_bytes(b"world")
+            (root / "world").hardlink_to(stage / "shared")
+            stamp_managed_storage(root, stage)
+            usage = measure_instance_storage(root)
+            self.assertEqual(usage["staging"], len(b"candidate"))
+            self.assertGreaterEqual(usage["operational"], len(b"world"))
+            stage.rename(root / "ordinary")
+            self.assertEqual(measure_instance_storage(root)["staging"], 0)
 
     def test_nested_backup_root_is_not_double_charged(self):
         root = self.private / "backups"

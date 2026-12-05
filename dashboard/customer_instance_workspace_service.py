@@ -82,7 +82,7 @@ class CustomerInstanceWorkspaceService:
      ).fetchall()
      agents={str(row["id"]):_json(row["metadata_json"],{}) for row in rows}
    finally:session.close()
-  instance_total=backup_total=0
+  instance_total=backup_total=physical_total=0
   complete=True
   for item in instances:
    metadata=agents.get(str(item.get("agent_id") or ""),{})
@@ -96,14 +96,21 @@ class CustomerInstanceWorkspaceService:
        or type(backup_value) is not int or backup_value<0):
     complete=False
     continue
+   physical=sample.get("storage_used_bytes")
+   if type(physical) is not int or physical<instance_value+backup_value:
+    if any(sample.get(key) is not None for key in ("managed_staging_bytes","temporary_recovery_bytes")):
+     complete=False
+     continue
+    physical=instance_value+backup_value
    instance_total+=instance_value
    backup_total+=backup_value
+   physical_total+=physical
   return {
    "status":"ok" if complete else "incomplete",
    "instance_count":len(instances),
    "instance_used_bytes":instance_total if complete else None,
    "backup_used_bytes":backup_total if complete else None,
-   "total_used_bytes":(instance_total+backup_total) if complete else None,
+   "total_used_bytes":physical_total if complete else None,
   }
 
  def _runtime_projection(self,context):
@@ -362,10 +369,13 @@ class CustomerInstanceWorkspaceService:
           "total_bytes":inventory.get("total_bytes"),
           "checked_at":inventory.get("checked_at"),
           "truncated":bool(inventory.get("truncated"))}
- def request_backup(self,user,instance_id,action,backup_id=None):
+ def request_backup(self,user,instance_id,action,backup_id=None,*,confirm_risk=False):
   action=str(action or "").lower();required={"create":"backup.create","restore":"backup.restore","delete":"backup.delete"}.get(action)
   if required is None:raise ValueError("invalid backup action")
-  self.require(user,instance_id,required);self.backups.initialize()
+  self.require(user,instance_id,required)
+  if action in {"delete","restore"} and confirm_risk is not True:
+   raise ValueError("explicit backup responsibility confirmation required")
+  self.backups.initialize()
   if action=="delete":
    target=str(backup_id or "").strip()
    if not target:raise ValueError("backup ID required for customer deletion")

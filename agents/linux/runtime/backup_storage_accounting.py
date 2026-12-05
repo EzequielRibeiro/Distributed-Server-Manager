@@ -6,10 +6,12 @@ row in place of an on-disk file. Failed scans are unknown, never zero.
 """
 from __future__ import annotations
 
+import json
 import os
 import stat
 import tarfile
 import time
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -56,7 +58,7 @@ def _physical_files(root: Path, *, missing_ok: bool = False,
                     allow_shared_hardlinks: bool = False,
                     alias_root: Path | None = None, aliases: list[str] | None = None,
                     directory_fd: int | None = None, max_entries: int = MAX_FILES,
-                    deadline: float | None = None):
+                    deadline: float | None = None, include_links: bool = False):
     seen: set[tuple[int, int]] = set()
     count = 0
 
@@ -99,7 +101,7 @@ def _physical_files(root: Path, *, missing_ok: bool = False,
                     # Workshop cache. Charge the *full* file size to this
                     # instance, even if the inode is also used elsewhere.
                     # Deduplicate only within the inventory we are walking.
-                    if identity not in seen:
+                    if include_links or identity not in seen:
                         seen.add(identity)
                         yield child, info
                 else:
@@ -249,6 +251,119 @@ def physical_backup_catalog(backup_root: Path, instance_id: str,
     }
 
 
+def _managed_directory_kind(root, path):
+    name = path.relative_to(root).as_posix()
+    if name in {"runtime.migration-stage", ".dsm/pr855-serverpack-stage"}:
+        return "staging"
+    if name == "runtime.migration-rollback" or (
+            name.startswith(".dsm/migration-history/") and name.count("/") == 3
+            and path.name == "runtime.migration-rollback"
+            and len(path.parent.name) == 24
+            and all(c in "0123456789abcdef" for c in path.parent.name)):
+        return "recovery"
+    return None
+
+
+_MARKER = ".capivara-managed-storage-"
+
+
+def stamp_managed_storage(root, path):
+    from permission_policy import _open_directory
+
+    root, path = Path(root), Path(path)
+    kind = _managed_directory_kind(root, path)
+    if os.geteuid() != 0 or kind is None:
+        raise PermissionError("managed storage requires privileged transaction custody")
+    with (_open_directory(root) as root_fd, _open_directory(path.parent) as fd,
+          _open_directory(path) as tree_fd):
+        root_info, info = os.fstat(root_fd), os.fstat(tree_fd)
+        receipt = {"kind": kind, "path": path.relative_to(root).as_posix(),
+                   "root": [root_info.st_dev, root_info.st_ino], "tree": [info.st_dev, info.st_ino]}
+        scratch_fd, scratch = tempfile.mkstemp(prefix=".managed-storage-", dir=f"/proc/self/fd/{fd}")
+        try:
+            with os.fdopen(scratch_fd, "w", encoding="utf-8") as output:
+                json.dump(receipt, output)
+                output.flush()
+                os.fchmod(output.fileno(), 0o644)
+                os.fsync(output.fileno())
+            os.replace(Path(scratch).name, _MARKER + path.name, src_dir_fd=fd, dst_dir_fd=fd)
+            os.fsync(fd)
+        finally:
+            Path(scratch).unlink(missing_ok=True)
+
+
+def measure_instance_storage(root, *, aliases=None, deadline=None, max_entries=MAX_FILES):
+    """Account once per inode; a link in operational storage always takes precedence."""
+    from permission_policy import _open_directory
+
+    root = Path(root)
+    managed, witnessed, entries, lineage = {}, {}, {}, {}
+    with _open_directory(root) as root_fd:
+        root_info = os.fstat(root_fd)
+        for path, info in _physical_files(
+            root, allow_shared_hardlinks=True, alias_root=root, aliases=aliases,
+            directory_fd=root_fd, include_links=True, deadline=deadline, max_entries=max_entries,
+        ):
+            category = "operational"
+            for candidate in path.parents:
+                if candidate == root:
+                    break
+                kind = _managed_directory_kind(root, candidate)
+                if kind is None:
+                    continue
+                if candidate not in managed:
+                    managed[candidate] = None
+                    try:
+                        with (_open_directory(candidate.parent) as fd, _open_directory(candidate) as tree_fd):
+                            tree = os.fstat(tree_fd)
+                            marker = os.open(_MARKER + candidate.name,
+                                             os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                            with os.fdopen(marker, "rb") as stream:
+                                meta = os.fstat(stream.fileno())
+                                if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0
+                                        or meta.st_nlink != 1 or stat.S_IMODE(meta.st_mode) != 0o644
+                                        or meta.st_size > 1024):
+                                    continue
+                                receipt = json.loads(stream.read(1025))
+                            if receipt == {"kind": kind, "path": candidate.relative_to(root).as_posix(),
+                                           "root": [root_info.st_dev, root_info.st_ino],
+                                           "tree": [tree.st_dev, tree.st_ino]}:
+                                managed[candidate] = kind
+                                witnessed[candidate] = (tree, meta.st_ctime_ns)
+                    except (OSError, ValueError):
+                        pass
+                stamp = witnessed.get(candidate)
+                if stamp and info.st_ctime_ns <= stamp[1]:
+                    # A later move or write must remain chargeable even inside
+                    # an attested tree. Check each containing directory, too.
+                    clean = True
+                    for directory in path.parents:
+                        if not directory.is_relative_to(candidate):
+                            break
+                        if directory not in lineage:
+                            details = directory.lstat()
+                            lineage[directory] = details.st_ctime_ns if stat.S_ISDIR(details.st_mode) else None
+                        timestamp = lineage[directory]
+                        if timestamp is None or timestamp > stamp[1]:
+                            clean = False
+                            break
+                    if clean:
+                        category = managed[candidate]
+                break
+            key = (info.st_dev, info.st_ino)
+            prior = entries.get(key)
+            if prior is None or category == "operational":
+                entries[key] = (category, info.st_size)
+        for path, (prior, _) in witnessed.items():
+            current = path.lstat()
+            if not os.path.samestat(current, prior) or current.st_ctime_ns != prior.st_ctime_ns:
+                raise OSError("managed storage tree changed during inventory")
+    totals = dict.fromkeys(("operational", "staging", "recovery"), 0)
+    for category, size in entries.values():
+        totals[category] += size
+    return totals
+
+
 def quota_snapshot(record: dict[str, Any], backup_root: Path, *,
                    classify: bool = False, aliases: list[str] | None = None,
                    backup_directory_fd: int | None = None) -> dict[str, Any]:
@@ -261,9 +376,8 @@ def quota_snapshot(record: dict[str, Any], backup_root: Path, *,
     if not isinstance(instance_raw, str) or not instance_raw.startswith("/"):
         raise OSError("instance private state root unavailable")
     state_root = Path(instance_raw)
-    instance_used = sum(info.st_size for _, info in _physical_files(
-        state_root, allow_shared_hardlinks=True,
-        alias_root=state_root, aliases=aliases))
+    measured = measure_instance_storage(state_root, aliases=aliases)
+    instance_used = sum(measured.values())
     # If the backup directory is already part of the counted instance tree,
     # avoid adding the same bytes twice.
     backup_path = Path(backup_root) / iid
@@ -272,11 +386,13 @@ def quota_snapshot(record: dict[str, Any], backup_root: Path, *,
     except (OSError, RuntimeError):
         raise OSError("cannot establish backup path containment") from None
     backup_bytes = int(archives["bytes"])
-    private_bytes = max(0, instance_used - backup_bytes) if nested else instance_used
+    private_bytes = max(0, measured["operational"] - backup_bytes) if nested else measured["operational"]
     return {
         **archives,
         "instance_used_bytes": private_bytes,
         "backup_used_bytes": backup_bytes,
+        "managed_staging_bytes": measured["staging"],
+        "temporary_recovery_bytes": measured["recovery"],
         "total_used_bytes": instance_used if nested else instance_used + backup_bytes,
         "backup_nested_in_instance": nested,
     }

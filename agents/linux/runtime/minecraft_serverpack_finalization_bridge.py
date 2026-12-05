@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from minecraft_serverpack_finalization_checkpoint import CheckpointVerificationError, cleanup_finalized_rollback
+from minecraft_serverpack_finalization_checkpoint import cleanup_finalized_rollback
 from minecraft_serverpack_finalization_coordinator import reconcile_finalization
 
 
@@ -72,6 +72,7 @@ def reconcile_published_migration(
     operation_path: Path,
     provisioning_path: Path,
     history_root: Path,
+    privileged_cleanup=None,
 ) -> dict[str, Any]:
     """Reconcile after a crash between provisioning success and outer completion.
 
@@ -134,9 +135,12 @@ def reconcile_published_migration(
     )
     if final.get("cleanup_attested") is True:
         try:
-            cleanup_finalized_rollback(root.parent.parent, operation=_safe_file(operation_path),
-                                       provisioning=result)
-        except (OSError, CheckpointVerificationError, ValueError) as exc:
+            if privileged_cleanup is None:
+                cleanup_finalized_rollback(root.parent.parent, operation=_safe_file(operation_path),
+                                           provisioning=result)
+            else:
+                privileged_cleanup(result["provisioning_id"])
+        except (OSError, RuntimeError, ValueError) as exc:
             return {**outcome, "cleanup": "pending", "cleanup_error": str(exc)[:500]}
         return {**outcome, "cleanup": "completed"}
     return outcome

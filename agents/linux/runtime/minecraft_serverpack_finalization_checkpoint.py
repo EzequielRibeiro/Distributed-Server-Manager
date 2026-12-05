@@ -26,11 +26,22 @@ class CheckpointVerificationError(RuntimeError):
     pass
 
 
-def _json_file(path: Path) -> tuple[dict[str, Any], bytes]:
-    if path.is_symlink() or not path.is_file():
-        raise CheckpointVerificationError("journal missing or unsafe")
+def _json_file(path: Path, *, trusted_receipt: bool = False) -> tuple[dict[str, Any], bytes]:
     try:
-        raw = path.read_bytes()
+        with _open_directory(path.parent) as parent:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or not 0 < info.st_size <= 1024 * 1024):
+                    raise CheckpointVerificationError("journal missing or unsafe")
+                if trusted_receipt and (info.st_uid, stat.S_IMODE(info.st_mode)) not in {
+                    (os.geteuid(), 0o600), (0, 0o644),
+                }:
+                    raise CheckpointVerificationError("untrusted durable finalization receipt")
+                raw = stream.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024:
+            raise CheckpointVerificationError("journal exceeds safe size")
         value = json.loads(raw)
     except (OSError, ValueError) as exc:
         raise CheckpointVerificationError("journal unreadable") from exc
@@ -108,10 +119,8 @@ def discover_committed_checkpoint(
 def _validate_receipt(path, *, instance_id, agent_id, digest, plan, loader):
     if not instance_id or not agent_id:
         raise CheckpointVerificationError("archived rollback missing and completion identity unavailable")
-    receipt, _ = _json_file(path)
-    info = path.lstat()
-    if (info.st_nlink != 1 or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600
-            or receipt.get("schema_version") != 1
+    receipt, _ = _json_file(path, trusted_receipt=True)
+    if (receipt.get("schema_version") != 1
             or receipt.get("instance_id") != instance_id or receipt.get("agent_id") != agent_id
             or receipt.get("journal_sha256") != digest or receipt.get("migration_plan_sha256") != plan
             or receipt.get("target_loader_version") != loader
@@ -173,6 +182,8 @@ def cleanup_finalized_rollback(root, *, operation, provisioning):
             fd, temp = tempfile.mkstemp(prefix=".finalization-receipt-", dir=archive)
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    if os.geteuid() == 0:
+                        os.fchmod(stream.fileno(), 0o644)
                     json.dump(data, stream, sort_keys=True)
                     stream.flush()
                     os.fsync(stream.fileno())

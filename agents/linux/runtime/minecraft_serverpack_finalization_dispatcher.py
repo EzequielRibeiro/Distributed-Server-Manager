@@ -54,10 +54,20 @@ def dispatch_published_completion(
         _, provisioning_path, _ = paths(pid)
     except ValueError as exc:
         raise FinalizationDispatchError("invalid provisioning reference") from exc
+    def cleanup(provisioning_id):
+        from privileged_materialization import minecraft_serverpack_swap_phase
+
+        response = minecraft_serverpack_swap_phase(
+            {"agent_id": agent_id}, record, "cleanup-finalized", provisioning_id=provisioning_id,
+        )
+        if response.get("status") != "cleaned" or response.get("provisioning_id") != provisioning_id:
+            raise FinalizationDispatchError("privileged cleanup receipt mismatch")
+
     return reconcile_published_migration(
         instance_id=instance_id,
         agent_id=agent_id,
         operation_path=operation_path(instance_id),
         provisioning_path=provisioning_path,
         history_root=instance_root / ".dsm" / "migration-history",
+        privileged_cleanup=cleanup,
     )

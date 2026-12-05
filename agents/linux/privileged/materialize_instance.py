@@ -273,10 +273,14 @@ def _serverpack_prepare_inputs(
             raise RuntimeError("Server Pack input stage is not a directory")
         _reject_symlinks(stage, label="Server Pack input stage")
         shutil.rmtree(stage)
-    return prepare_migration_inputs(
+    from backup_storage_accounting import stamp_managed_storage
+
+    prepared = prepare_migration_inputs(
         archive=archive, stage_root=stage,
         migration=migration, selection=selection,
     )
+    stamp_managed_storage(paths["root"], stage)
+    return prepared
 
 
 def _serverpack_build_candidate(
@@ -300,28 +304,57 @@ def _serverpack_build_candidate(
         raise RuntimeError("Server Pack candidate already exists")
     if paths["journal"].exists() or paths["journal_temp"].exists():
         raise RuntimeError("Server Pack migration has a pending journal")
-    return build_staged_runtime(
+    from backup_storage_accounting import stamp_managed_storage
+
+    staged = build_staged_runtime(
         active_runtime=paths["active"], target_loader_seed=seed,
         serverpack_stage=stage, destination=paths["stage"],
         target_loader_version=version,
     )
+    stamp_managed_storage(paths["root"], paths["stage"])
+    return staged
 
 
 def _serverpack_swap_phase(
     spec: dict[str, Any], config: dict[str, Any], *,
     phase: Any, migration_plan_sha256: Any = None,
     target_loader_version: Any = None, backup: Any = None,
-    readiness_evidence: Any = None,
+    readiness_evidence: Any = None, provisioning_id: Any = None,
 ) -> dict[str, Any]:
     """Only expose fixed transaction journal/swap phases to the root helper."""
     import minecraft_serverpack_migration_swap as swap
 
     operation = str(phase or "").strip()
-    if operation not in {"prepare", "switch", "commit", "recover", "archive-committed"}:
+    if operation not in {"prepare", "switch", "commit", "recover", "archive-committed", "cleanup-finalized"}:
         raise RuntimeError("unsupported Server Pack migration phase")
     paths = _serverpack_migration_paths(spec, config, allow_missing_active=(operation == "recover"))
+    if operation == "cleanup-finalized":
+        from hybrid_private_storage import read_service_json
+        from minecraft_serverpack_finalization_checkpoint import cleanup_finalized_rollback
+        from minecraft_serverpack_migration_provisioning import _attest_retained_backup
+        from provisioning_state import paths as provisioning_paths
+        from runtime_operations import _path as operation_path
+
+        account = pwd.getpwnam(os.environ.get("CAPIVARA_AGENT_RESULT_USER", "capivara-agent"))
+        identity = (account.pw_uid, account.pw_gid)
+        instance_id = spec["instance_id"]
+        pid = _token(provisioning_id, "provisioning_id")
+        outer = read_service_json(operation_path(instance_id), identity)
+        published = read_service_json(provisioning_paths(pid)[1], identity)
+        if (outer.get("instance_id") != instance_id or outer.get("agent_id") != config.get("agent_id")
+                or published.get("provisioning_id") != pid):
+            raise PermissionError("Server Pack cleanup identity mismatch")
+        backup = (published.get("minecraft_serverpack_migration") or {}).get("backup") or {}
+        actual = _attest_retained_backup(backup.get("backup_id"), instance_id)
+        if any(actual.get(key) != backup.get(key) for key in ("backup_id", "sha256", "size_bytes")):
+            raise PermissionError("Server Pack cleanup backup identity mismatch")
+        cleanup_finalized_rollback(paths["root"], operation=outer, provisioning=published)
+        return {"status": "cleaned", "provisioning_id": pid}
     if operation == "archive-committed":
-        return swap.archive_committed(paths["root"])
+        from backup_storage_accounting import stamp_managed_storage
+        archived = swap.archive_committed(paths["root"])
+        stamp_managed_storage(paths["root"], Path(archived["history"]) / "runtime.migration-rollback")
+        return archived
     if operation == "prepare":
         if not isinstance(backup, dict) or backup.get("integrity_verified") is not True:
             raise RuntimeError("verified migration backup is required")
@@ -332,7 +365,9 @@ def _serverpack_swap_phase(
             backup=backup,
         )
     if operation == "switch":
+        from backup_storage_accounting import stamp_managed_storage
         switched = swap.switch(paths["root"])
+        stamp_managed_storage(paths["root"], paths["rollback"])
         # Root records a log baseline after the atomic swap, before readiness.
         log = paths["active"] / "logs/latest.log"
         if log.is_symlink():
@@ -1647,6 +1682,7 @@ def run(instance_id: str) -> dict[str, Any]:
             target_loader_version=request.get("target_loader_version"),
             backup=request.get("backup"),
             readiness_evidence=request.get("readiness_evidence"),
+            provisioning_id=request.get("provisioning_id"),
         )
     elif action == "migrate-storage-copy":
         operation = _migrate_storage_copy(
