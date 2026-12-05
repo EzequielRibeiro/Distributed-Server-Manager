@@ -26,9 +26,9 @@ class SingleOperationalRetentionTest(unittest.TestCase):
 
     def _jobs(self, latest="new", deletion=None):
         result = [
-            {"action": "create", "status": "completed", "backup_id": latest,
+            {"action": "create", "reason": "schedule", "size_bytes": 42, "status": "completed", "backup_id": latest,
              "sha256": "a" * 64, "artifact_path": "/backups/new.tar.gz"},
-            {"action": "create", "status": "completed", "backup_id": "old",
+            {"action": "create", "reason": "schedule", "size_bytes": 42, "status": "completed", "backup_id": "old",
              "sha256": "b" * 64, "artifact_path": "/backups/old.tar.gz"},
         ]
         if deletion:
@@ -41,6 +41,23 @@ class SingleOperationalRetentionTest(unittest.TestCase):
         self.assertEqual(["old"], [j["backup_id"] for j in result])
         self.repo.request.assert_called_once_with("instance", action="delete", backup_id="old",
                                                  reason="operational_retention", requested_by="scheduler")
+
+    def test_manual_and_pending_restore_backups_are_not_pruned(self):
+        jobs = self._jobs()
+        manual = {**jobs[1], "reason": "customer", "backup_id": "customer-copy"}
+        restore = {"action": "restore", "status": "running", "backup_id": "old"}
+        self.repo.list_jobs = Mock(return_value=[*jobs, manual, restore])
+        self.assertEqual([], self.repo._single_operational_cleanup("instance", "new"))
+        self.repo.request.assert_not_called()
+
+    def test_invalid_receipt_does_not_replace_existing_backup(self):
+        for field, value in (("size_bytes", 0), ("sha256", "invalid")):
+            with self.subTest(field=field):
+                jobs = self._jobs()
+                jobs[0][field] = value
+                self.repo.list_jobs = Mock(return_value=jobs)
+                self.assertEqual([], self.repo._single_operational_cleanup("instance", "new"))
+        self.repo.request.assert_not_called()
 
     def test_does_not_cleanup_when_newer_backup_exists(self):
         self.repo.list_jobs = Mock(return_value=self._jobs())
@@ -73,16 +90,16 @@ class SingleOperationalRetentionTest(unittest.TestCase):
     def test_14_day_policy_retains_all_current_and_last_valid(self):
         now = datetime.now(timezone.utc)
         jobs = [
-            {"action": "create", "status": "completed", "backup_id": "new",
+            {"action": "create", "reason": "schedule", "size_bytes": 42, "status": "completed", "backup_id": "new",
              "sha256": "a" * 64, "artifact_path": "/backups/new.tar.gz",
              "completed_at": now.isoformat()},
-            {"action": "create", "status": "completed", "backup_id": "day-13",
+            {"action": "create", "reason": "schedule", "size_bytes": 42, "status": "completed", "backup_id": "day-13",
              "sha256": "b" * 64, "artifact_path": "/backups/day-13.tar.gz",
              "completed_at": (now - timedelta(days=13)).isoformat()},
-            {"action": "create", "status": "completed", "backup_id": "day-16",
+            {"action": "create", "reason": "schedule", "size_bytes": 42, "status": "completed", "backup_id": "day-16",
              "sha256": "c" * 64, "artifact_path": "/backups/day-16.tar.gz",
              "completed_at": (now - timedelta(days=16)).isoformat()},
-            {"action": "create", "status": "completed", "backup_id": "no-date",
+            {"action": "create", "reason": "schedule", "size_bytes": 42, "status": "completed", "backup_id": "no-date",
              "sha256": "d" * 64, "artifact_path": "/backups/no-date.tar.gz",
              "completed_at": None},
         ]
@@ -100,10 +117,10 @@ class SingleOperationalRetentionTest(unittest.TestCase):
     def test_age_retention_does_not_delete_without_confirmed_replacement(self):
         now = datetime.now(timezone.utc)
         self.repo.list_jobs = Mock(return_value=[
-            {"action": "create", "status": "completed", "backup_id": "new",
+            {"action": "create", "reason": "schedule", "size_bytes": 42, "status": "completed", "backup_id": "new",
              "sha256": None, "artifact_path": "/backups/new.tar.gz",
              "completed_at": now.isoformat()},
-            {"action": "create", "status": "completed", "backup_id": "last-good",
+            {"action": "create", "reason": "schedule", "size_bytes": 42, "status": "completed", "backup_id": "last-good",
              "sha256": "b" * 64, "artifact_path": "/backups/last-good.tar.gz",
              "completed_at": (now - timedelta(days=35)).isoformat()},
         ])
@@ -117,10 +134,10 @@ class SingleOperationalRetentionTest(unittest.TestCase):
     def test_age_retention_is_opt_in_per_instance(self):
         now = datetime.now(timezone.utc)
         self.repo.list_jobs = Mock(return_value=[
-            {"action": "create", "status": "completed", "backup_id": "new",
+            {"action": "create", "reason": "schedule", "size_bytes": 42, "status": "completed", "backup_id": "new",
              "sha256": "a" * 64, "artifact_path": "/backups/new.tar.gz",
              "completed_at": now.isoformat()},
-            {"action": "create", "status": "completed", "backup_id": "old",
+            {"action": "create", "reason": "schedule", "size_bytes": 42, "status": "completed", "backup_id": "old",
              "sha256": "b" * 64, "artifact_path": "/backups/old.tar.gz",
              "completed_at": (now - timedelta(days=1)).isoformat()},
         ])
@@ -177,7 +194,7 @@ class SingleOperationalRetentionTest(unittest.TestCase):
     def test_age_retention_preserves_last_backup_even_if_older_than_window(self):
         now = datetime.now(timezone.utc)
         self.repo.list_jobs = Mock(return_value=[
-            {"action": "create", "status": "completed", "backup_id": "only-good",
+            {"action": "create", "reason": "schedule", "size_bytes": 42, "status": "completed", "backup_id": "only-good",
              "sha256": "f" * 64, "artifact_path": "/backups/only-good.tar.gz",
              "completed_at": (now - timedelta(days=40)).isoformat()},
         ])

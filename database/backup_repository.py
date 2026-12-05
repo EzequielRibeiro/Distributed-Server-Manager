@@ -494,9 +494,14 @@ class BackupRepository:
             return []
         days = self._age_retention_days(instance_id)
         jobs = self.list_jobs(instance_id=instance_id, limit=2000)
-        completed = [job for job in jobs if job.get("action") == "create"
-                     and job.get("status") == "completed" and job.get("backup_id")
-                     and job.get("sha256") and job.get("artifact_path")]
+        completed = [
+            job for job in self.effective_jobs(jobs)
+            if job.get("action") == "create" and job.get("reason") == "schedule"
+            and job.get("status") == "completed" and job.get("backup_id")
+            and type(job.get("size_bytes")) is int and job["size_bytes"] > 0
+            and re.fullmatch(r"[a-fA-F0-9]{64}", str(job.get("sha256") or ""))
+            and job.get("artifact_path")
+        ]
         if not completed or str(completed[0]["backup_id"]) != str(completed_backup_id):
             return []  # fail closed if a newer completed backup exists
         # A 14-day policy keeps EVERY completed backup in the window; an
@@ -507,6 +512,16 @@ class BackupRepository:
                     if job.get("action") == "delete"
                     and job.get("status") in {"pending", "running", "completed"}
                     and job.get("backup_id")}
+        # A queued or active restore owns its source until it terminates.
+        excluded.update(str(job["backup_id"]) for job in jobs
+                        if job.get("action") == "restore"
+                        and job.get("status") in {"pending", "running"}
+                        and job.get("backup_id"))
+        # An artifact shared with a manual create is outside automatic retention.
+        excluded.update(str(job["backup_id"]) for job in jobs
+                        if job.get("action") == "create"
+                        and job.get("reason") != "schedule"
+                        and job.get("backup_id"))
         queued = []
         for job in completed[1:]:
             old_id = str(job["backup_id"])
@@ -576,7 +591,7 @@ class BackupRepository:
             if str(report.get("status") or "").lower() != "completed":
                 continue
             job = self.get_job(str(report.get("command_id") or ""))
-            if (not job or job.get("agent_id") != agent_id or job.get("action") != "create"
+            if (not job or job.get("agent_id") != agent_id or job.get("action") != "create" or job.get("reason") != "schedule"
                 or job.get("status") != "completed" or not job.get("backup_id")
                 or not job.get("sha256") or not job.get("artifact_path")):
                 continue
