@@ -184,9 +184,9 @@
     },
     {
       "version": "2.0.133-rc.30",
-      "package_commit": "c9331a7fb161dafe78a5e590c9fb26c971ca0a1d",
-      "approved_source_commit": "a950b72ad8fc92e98fc1ea2d4d48bea77ae9d754",
-      "approved_source_tree": "122a46d92d9ccb2a3b78de697df772e13c556824",
+      "package_commit": "0431c32087de0c9e42d6d26e9326223706bb1c4b",
+      "approved_source_commit": "03cf9d71e52c1732b05f3c9209503f72df2466d6",
+      "approved_source_tree": "cb2af321c63ce92941064b8c5968cffbc8c54250",
       "packaging_only_paths": [
         "version",
         "release/readiness-v2.json",
