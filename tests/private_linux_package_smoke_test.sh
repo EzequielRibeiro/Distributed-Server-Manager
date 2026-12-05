@@ -62,8 +62,9 @@ with_identity() {
     local unit="$1" account="$2" pid
     systemctl is-active --quiet "$unit"
     pid="$(systemctl show -p MainPID --value "$unit")"
-    [[ "$pid" -gt 1 && "$(stat -c %u "/proc/$pid")" == "$(id -u "$account")" ]]
-    [[ "$(awk '/^Gid:/ {print $3}' "/proc/$pid")" == "$(id -g "$account")" ]]
+    [[ "$pid" -gt 1 ]]
+    [[ "$(awk '/^Uid:/ {print $3}' "/proc/$pid/status")" == "$(id -u "$account")" ]]
+    [[ "$(awk '/^Gid:/ {print $3}' "/proc/$pid/status")" == "$(id -g "$account")" ]]
 }
 for unit in "${units[@]:0:3}"; do
     with_identity "$unit" capivara
