@@ -151,8 +151,8 @@ jobs:
       - name: Smoke test real Linux installation
         run: sudo --preserve-env=GITHUB_ACTIONS bash tests/linux_install_smoke_test.sh
 
-      - name: Smoke test clean Hybrid installation
-        run: sudo --preserve-env=GITHUB_ACTIONS env DSM_INSTALL_SMOKE_ROLE=hybrid bash tests/linux_install_smoke_test.sh
+      - name: Validate and activate final Controller and Agent packages
+        run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash tests/private_linux_package_smoke_test.sh
 
       - name: Test updater recovery
         run: python3 -m unittest tests.postgresql_backend_test tests.database_restore_cli_test tests.update_game_uptime_rollback_failure_test
@@ -174,6 +174,9 @@ jobs:
 
       - name: Test reproducible release build
         run: bash tests/release_build_test.sh
+
+      - name: Verify legacy bridge preserves release directory modes
+        run: python3 tests/legacy_updater_bridge_test.py
 
       - name: Test Linux Agent package
         run: bash tests/agent_package_test.sh

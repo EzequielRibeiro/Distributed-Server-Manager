@@ -23,8 +23,8 @@ CHANNEL=stable; [[ "${VERSION}" == *-* ]] && CHANNEL=beta
 PACKAGE_NAME="capivara-agent-linux-${VERSION}"; ARCHIVE_NAME="${PACKAGE_NAME}.tar.gz"
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/capivara-agent-package.XXXXXX"); PACKAGE_ROOT="${WORK_DIR}/${PACKAGE_NAME}"
 cleanup(){ rm -rf -- "${WORK_DIR}"; }; trap cleanup EXIT
-mkdir -p "${PACKAGE_ROOT}/agent/common" "${PACKAGE_ROOT}/agent/runtime" "${PACKAGE_ROOT}/agent/privileged" "${PACKAGE_ROOT}/agent/updater" "${PACKAGE_ROOT}/agent/policy" "${PACKAGE_ROOT}/services" "${PACKAGE_ROOT}/config"
-copy(){ mkdir -p "$(dirname "${PACKAGE_ROOT}/$2")"; git -C "${ROOT}" show "${REF}:$1" >"${PACKAGE_ROOT}/$2"; }
+install -d -m 0755 "${PACKAGE_ROOT}/agent/common" "${PACKAGE_ROOT}/agent/runtime" "${PACKAGE_ROOT}/agent/privileged" "${PACKAGE_ROOT}/agent/updater" "${PACKAGE_ROOT}/agent/policy" "${PACKAGE_ROOT}/services" "${PACKAGE_ROOT}/config"
+copy(){ install -d -m 0755 "$(dirname "${PACKAGE_ROOT}/$2")"; git -C "${ROOT}" show "${REF}:$1" >"${PACKAGE_ROOT}/$2"; }
 
 copy agents/linux/installer/install-agent.sh install-agent.sh
 
