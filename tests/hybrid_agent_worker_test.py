@@ -612,6 +612,8 @@ class HybridAgentWorkerTest(unittest.TestCase):
             'DSM_NODE_ROLE="hybrid"\n',
             encoding="utf-8",
         )
+        original = config.read_bytes()
+        config_inode = config.stat().st_ino
         inventory = {
             "hostname": "persistent-hybrid-host",
             "os_name": "linux",
@@ -623,10 +625,19 @@ class HybridAgentWorkerTest(unittest.TestCase):
             "storage": {"root_free_bytes": 50 * 1024**3},
             "network": {"tcp_listen": [], "udp_listen": []},
         }
-        with patch("hybrid_local_reconciliation._default_inventory", return_value=inventory):
+        with (
+            patch("hybrid_local_reconciliation._default_inventory", return_value=inventory),
+            patch.dict("os.environ", {"DSM_RUNTIME_SECRET_OUTBOX": str(self.root / "outbox")}),
+        ):
             first = heartbeat_cycle(self.root, backend=self.backend)
             second = heartbeat_cycle(self.root, backend=self.backend)
 
+        self.assertEqual(config.read_bytes(), original)
+        self.assertEqual(config.stat().st_ino, config_inode)
+        self.assertEqual(first["instance_reconcile"]["status"], "completed")
+        runtime_config = Path(first["runtime_config_path"])
+        self.assertEqual(json.loads(runtime_config.read_bytes())["agent_id"], transition["agent_id"])
+        self.assertEqual(runtime_config.stat().st_mode & 0o777, 0o600)
         self.assertTrue(first["active"])
         self.assertTrue(second["active"])
         self.assertEqual(second["health_status"], "online")

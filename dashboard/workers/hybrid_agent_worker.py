@@ -963,6 +963,7 @@ def heartbeat_cycle(root: Path = ROOT, *, backend=None) -> dict[str, Any]:
             node_id=node_id,
             agent_id=agent_id,
             hostname=socket.gethostname(),
+            heartbeat_only=True,
         )
     except HybridRuntimePortBackfillError as exc:
         local_reconcile_error = str(exc)

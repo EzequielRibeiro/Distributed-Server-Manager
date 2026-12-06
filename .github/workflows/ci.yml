@@ -134,7 +134,7 @@ jobs:
           python3 -m unittest tests/phase22_customer_dayz_regression_test.py
           python3 -m unittest tests/infrastructure_role_transition_test.py
           python3 -m unittest tests/infrastructure_role_cli_test.py
-          python3 -m unittest tests/hybrid_local_reconciliation_test.py
+          python3 -m unittest tests/hybrid_local_reconciliation_test.py tests/hybrid_instance_provisioning_client_test.py tests/update_hybrid_runtime_substrate_test.py
           python3 -m unittest tests/controller_to_hybrid_placement_test.py
           python3 -m unittest tests/infrastructure_role_dashboard_test.py
           python3 -m unittest tests/hybrid_agent_worker_test.py tests/server_settings_runtime_test.py

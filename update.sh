@@ -1592,9 +1592,16 @@ update_systemd() {
 # Reconciliar substrato privilegiado Hybrid durante upgrade
 # Reconcile privileged Hybrid substrate during upgrade
 # =============================================================
+has_hybrid_runtime() {
+    # The installation role is available before the first successful heartbeat.
+    # Also accept the historical marker on older installations.
+    local config="${INSTALL_DIR}/config/agent.conf"
+    [[ -f "${INSTALL_DIR}/runtime/hybrid-agent-state/agent.json" ]] ||
+        grep -Eq "^[[:space:]]*DSM_NODE_ROLE=(hybrid|\"hybrid\"|'hybrid')[[:space:]]*$" "${config}" 2>/dev/null
+}
+
 reconcile_hybrid_runtime_substrate() {
     local INSTALLER="${INSTALL_DIR}/installer/install_hybrid_runtime_substrate.sh"
-    local AGENT_CONFIG="${INSTALL_DIR}/runtime/hybrid-agent-state/agent.json"
 
     if [[ "${SYSTEMD_ENABLED}" -ne 1 ]]
     then
@@ -1602,8 +1609,7 @@ reconcile_hybrid_runtime_substrate() {
         return 0
     fi
 
-    # The persisted embedded-Agent config is the only supported Hybrid marker.
-    if [[ ! -f "${AGENT_CONFIG}" ]]
+    if ! has_hybrid_runtime
     then
         echo "Substrato Hybrid não aplicável a esta instalação."
         return 0
@@ -2228,7 +2234,7 @@ main() {
     # Recheck immediately before stopping any writer/game. This does not
     # replace the future common exclusive transaction admission lock.
     require_dsm928_recovery_clear
-    if [[ -f "${INSTALL_DIR}/runtime/hybrid-agent-state/agent.json" ]]; then
+    if has_hybrid_runtime; then
         /usr/bin/python3 -I -B "${SCRIPT_DIR}/agents/linux/runtime/permission_lock_cutover.py" check hybrid-linux
     fi
     UPDATE_TRANSACTION_STARTED=1
@@ -2473,9 +2479,8 @@ rollback() {
     if [[ "${SYSTEMD_ENABLED}" -eq 1 ]]
     then
         local RESTORED_HYBRID_INSTALLER="${INSTALL_DIR}/installer/install_hybrid_runtime_substrate.sh"
-        local RESTORED_HYBRID_CONFIG="${INSTALL_DIR}/runtime/hybrid-agent-state/agent.json"
 
-        if [[ -f "${RESTORED_HYBRID_CONFIG}" ]]
+        if has_hybrid_runtime
         then
             [[ -f "${RESTORED_HYBRID_INSTALLER}" ]] || {
                 echo "Restored Hybrid installation is missing its substrate installer." >&2

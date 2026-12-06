@@ -70,6 +70,41 @@ for unit in "${units[@]:0:3}"; do
     with_identity "$unit" capivara
 done
 
+# Require the installed Worker heartbeat to publish the snapshot before there
+# are any provisioning requests. Then use the production reader as capivara.
+hybrid_state=/opt/dsm/runtime/hybrid-agent-state
+for _ in $(seq 1 60); do
+    if [[ -s "$hybrid_state/agent.json" ]] &&
+        grep -Fq 'hybrid heartbeat ok agent=' "$hybrid_state/agent-runtime.log" 2>/dev/null; then
+        break
+    fi
+    sleep 2
+done
+grep -Fq 'hybrid heartbeat ok agent=' "$hybrid_state/agent-runtime.log"
+[[ "$(stat -c %a:%U:%G /opt/dsm/config)" == 755:root:root ]]
+[[ "$(stat -c %a:%U:%G /opt/dsm/config/agent.conf)" == 640:capivara:capivara ]]
+[[ "$(stat -c %a:%U:%G "$hybrid_state/agent.json")" == 600:capivara:capivara ]]
+runuser -u capivara -- test ! -w /opt/dsm/config
+runuser -u capivara -- env DSM_ROOT=/opt/dsm PYTHONPATH=/opt/dsm/dashboard/workers python3 - <<'PY_READ'
+import os
+import pwd
+
+from hybrid_agent_worker import ROOT, _database_environment, _hybrid_agent_config, _read_shell_values
+from runtime_backend import backend_from_environment
+
+assert os.geteuid() == pwd.getpwnam("capivara").pw_uid
+agent_id = _read_shell_values(ROOT / "config/agent.conf")["AGENT_ID"]
+config = _hybrid_agent_config(ROOT, agent_id)
+assert config["instance_storage_root"] == str(ROOT / "runtime/hybrid-instance-storage")
+backend = backend_from_environment(_database_environment(ROOT))
+with backend.connect() as connection:
+    row = connection.execute(
+        "SELECT health_status, last_seen FROM agent_runtime_inventory WHERE agent_id=?",
+        (agent_id,),
+    ).fetchone()
+assert row and row["health_status"] == "online" and row["last_seen"]
+PY_READ
+
 # Use the existing local pairing repository and keep the token out of CI logs.
 token="$(PYTHONPATH=/opt/dsm/database DSM_ROOT=/opt/dsm python3 - <<'PY'
 from agent_pairing_repository import AgentPairingRepository
@@ -104,6 +139,8 @@ runuser -u capivara -- test -r /opt/dsm/config/dsm.conf
 runuser -u capivara-agent -- test -r /etc/capivara-agent/agent.json
 runuser -u capivara -- test ! -r /etc/capivara-agent/agent.json
 runuser -u capivara-agent -- test ! -r /opt/dsm/config/dsm.conf
+runuser -u capivara-agent -- test ! -r /opt/dsm/runtime/hybrid-agent-state/agent.json
+runuser -u capivara-instance -- test ! -r /opt/dsm/runtime/hybrid-agent-state/agent.json
 runuser -u capivara-instance -- test ! -r /opt/dsm/runtime/hybrid-agent-state/backups
 runuser -u capivara-instance -- test ! -r /var/lib/capivara-agent/backups
 echo "Final packages installed; Controller services and enrolled Agent running as their service identities."
