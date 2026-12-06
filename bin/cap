@@ -218,6 +218,7 @@ Agent local / Hybrid:
   cap agent update status|history|check ...
   cap agent logs [--lines N] [--json]
   cap agent doctor [--json]
+  cap agent permissions {audit|preview|reconcile-resource|reconcile-agent|validate}
   cap agent security yara status|install [--json]
   cap agent security yara rules status|install [--json]
   cap instance list [--json]
@@ -403,7 +404,7 @@ case "${1:-}" in
                     *) usage "$(local_role)" 0; exit 2 ;;
                 esac
                 ;;
-            status|info|health|heartbeat|capabilities|network|game-data|jobs|update|logs|doctor|security)
+            status|info|health|heartbeat|capabilities|network|game-data|jobs|update|logs|doctor|permissions|security)
                 require_role "cap agent ${1}" agent hybrid
                 agent_local_exec "$@"
                 ;;

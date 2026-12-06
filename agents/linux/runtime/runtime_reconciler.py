@@ -18,6 +18,7 @@ from runtime_events import emit_runtime_event
 from runtime_limits import runtime_limits
 from runtime_metrics import increment, observe_duration
 from runtime_operations import runtime_operation
+from game_update_admission import UpdateAdmissionBusy
 from runtime_spec import validate_runtime_spec
 
 DEFAULT_FAILURE_THRESHOLD = 3
@@ -220,6 +221,11 @@ def reconcile_instance(config: dict[str, Any], instance_id: str, *, force: bool 
     try:
         with runtime_operation(config, normalized["instance_id"], "reconcile", lock_timeout_seconds=limits.lock_timeout_seconds):
             result = _reconcile_locked(config, record, normalized)
+    except UpdateAdmissionBusy:
+        # Expected contention with a game update is not reconciliation drift.
+        # Do not rewrite the instance record outside the update's admission.
+        result = {"instance_id": normalized["instance_id"], "status": "held",
+                  "reason": "game_update_admission", "skipped": True}
     except Exception as exc:
         latest = instance_runtime.get_instance(normalized["instance_id"]) or record
         result = _failure(config, latest, exc, drift="operation_conflict")

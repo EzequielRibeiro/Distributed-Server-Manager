@@ -173,6 +173,7 @@ class BaselineUpdatePathTest(unittest.TestCase):
                     (21, "dayz_management_operations"),
                     (22, "instance_evidence_parameters"),
                     (23, "notification_outbox"),
+                    (24, "backup_retention_modes"),
                 ],
             )
 
@@ -222,6 +223,7 @@ class BaselineUpdatePathTest(unittest.TestCase):
                     {"version": 21, "name": "dayz_management_operations"},
                     {"version": 22, "name": "instance_evidence_parameters"},
                     {"version": 23, "name": "notification_outbox"},
+                    {"version": 24, "name": "backup_retention_modes"},
                 ],
             )
             self.assertEqual(self.guard_classifier(before_payload).returncode, 0)
@@ -282,6 +284,7 @@ class BaselineUpdatePathTest(unittest.TestCase):
                     (21, "dayz_management_operations"),
                     (22, "instance_evidence_parameters"),
                     (23, "notification_outbox"),
+                    (24, "backup_retention_modes"),
                 ],
             )
 
@@ -334,6 +337,7 @@ class BaselineUpdatePathTest(unittest.TestCase):
                     (21, "dayz_management_operations"),
                     (22, "instance_evidence_parameters"),
                     (23, "notification_outbox"),
+                    (24, "backup_retention_modes"),
                 ],
             )
 
@@ -375,6 +379,7 @@ class BaselineUpdatePathTest(unittest.TestCase):
                     {"version": 21, "name": "dayz_management_operations"},
                     {"version": 22, "name": "instance_evidence_parameters"},
                     {"version": 23, "name": "notification_outbox"},
+                    {"version": 24, "name": "backup_retention_modes"},
                 ],
             )
             self.assertEqual(self.guard_classifier(before_payload).returncode, 0)
@@ -419,6 +424,7 @@ class BaselineUpdatePathTest(unittest.TestCase):
                     (21, "dayz_management_operations"),
                     (22, "instance_evidence_parameters"),
                     (23, "notification_outbox"),
+                    (24, "backup_retention_modes"),
                 ],
             )
 
@@ -457,6 +463,7 @@ class BaselineUpdatePathTest(unittest.TestCase):
                     {"version": 21, "name": "dayz_management_operations"},
                     {"version": 22, "name": "instance_evidence_parameters"},
                     {"version": 23, "name": "notification_outbox"},
+                    {"version": 24, "name": "backup_retention_modes"},
                 ],
             )
             self.assertEqual(self.guard_classifier(before_payload).returncode, 0)
@@ -495,6 +502,7 @@ class BaselineUpdatePathTest(unittest.TestCase):
                     (21, "dayz_management_operations"),
                     (22, "instance_evidence_parameters"),
                     (23, "notification_outbox"),
+                    (24, "backup_retention_modes"),
                 ],
             )
 

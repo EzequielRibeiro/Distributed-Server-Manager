@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 import fnmatch
-import fcntl
+import grp
+import pwd
 import hashlib
 import json
 import os
@@ -15,11 +16,16 @@ import tarfile
 import tempfile
 import uuid
 from datetime import datetime, timezone
+from contextlib import nullcontext
+from game_update_admission import operation_gate, admission_token
 from pathlib import Path
 from typing import Any
 
 from instance_runtime import get_instance, lifecycle, status
+from hybrid_private_storage import canonical_record, service_directory, targets_private_storage
 from backup_storage_accounting import quota_snapshot, source_size, workshop_alias_path
+from permission_policy import (_open_directory, backup_create_lock, require_backup_lock_access,
+                               require_directory_access, require_replacement_access)
 
 STATE_ROOT = Path(
     os.environ.get("CAPIVARA_AGENT_STATE_DIR", "/var/lib/capivara-agent")
@@ -138,16 +144,48 @@ def _manifest(record, backup_id):
     }
 
 
+def _add_private_archive_path(archive, parent, name, arcname):
+    # Pin each entry before opening a readable descriptor. A live game can
+    # replace entries during backup, including swapping a directory for a link.
+    pin = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+    try:
+        info = os.fstat(pin)
+        mode = info.st_mode
+        if stat.S_ISLNK(mode):
+            return
+        if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+            raise OSError("unsupported entry in Hybrid backup source")
+        if stat.S_ISREG(mode) and info.st_nlink > 1 and not mode & stat.S_IROTH:
+            raise PermissionError("nonpublic hard link in Hybrid backup source")
+        fd = os.open(f"/proc/self/fd/{pin}", os.O_RDONLY | os.O_CLOEXEC)
+        if stat.S_ISDIR(mode):
+            try:
+                item = archive.gettarinfo(f"/proc/self/fd/{fd}/.", arcname)
+                archive.addfile(item)
+                for child in sorted(os.listdir(fd)):
+                    _add_private_archive_path(archive, fd, child, f"{arcname}/{child}")
+            finally:
+                os.close(fd)
+        else:
+            with os.fdopen(fd, "rb") as stream:
+                item = archive.gettarinfo(arcname=arcname, fileobj=stream)
+                if item.isfile():
+                    archive.addfile(item, stream)
+    finally:
+        os.close(pin)
+
+
 def _create_archive(root, paths, destination, compression, manifest):
-    mode = "w:gz" if compression == "gzip" else "w"
     destination.parent.mkdir(parents=True, exist_ok=True)
-    # O_EXCL + O_NOFOLLOW prevents an untrusted backup-directory symlink
-    # from redirecting a privileged creator to an arbitrary file.
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
     fd = os.open(destination, flags, 0o600)
-    with os.fdopen(fd, "wb") as output, tarfile.open(
-        fileobj=output, mode=mode, dereference=False
-    ) as archive:
+    with os.fdopen(fd, "wb") as output:
+        _write_archive(root, paths, output, compression, manifest)
+
+
+def _write_archive(root, paths, output, compression, manifest, *, private_source=False):
+    mode = "w:gz" if compression == "gzip" else "w"
+    with tarfile.open(fileobj=output, mode=mode, dereference=False) as archive:
         encoded = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
         info = tarfile.TarInfo(MANIFEST_NAME)
         info.size = len(encoded)
@@ -155,6 +193,10 @@ def _create_archive(root, paths, destination, compression, manifest):
         archive.addfile(info, __import__("io").BytesIO(encoded))
         for path in paths:
             arcname = "." if path == root else path.relative_to(root).as_posix()
+            if private_source:
+                with _open_directory(path.parent) as parent:
+                    _add_private_archive_path(archive, parent, path.name, arcname)
+                continue
             archive.add(
                 path,
                 arcname=arcname,
@@ -241,7 +283,7 @@ def _retained_backup_capacity(instance_dir, policy):
     )
     expected_bytes = previous[0].stat().st_size if previous else 0
     required_free = max(8 * 1024 ** 3, expected_bytes * 2 + 4 * 1024 ** 3)
-    disk_root = instance_dir.parent
+    disk_root = instance_dir
     while not disk_root.exists() and disk_root != disk_root.parent:
         disk_root = disk_root.parent
     available_free = shutil.disk_usage(disk_root).free
@@ -249,37 +291,23 @@ def _retained_backup_capacity(instance_dir, policy):
         raise OSError("backup age retention capacity preflight failed: preserve existing backups")
 
 
-def _create(config, command):
-    """Serialize creates per instance to keep quota snapshots authoritative."""
-    instance_id = _safe(command["instance_id"])
-    # Non-mutating checks must run before creating even a lock file.
-    record, root = _owned(config, instance_id)
-    _selected(root, dict(command.get("policy") or {}))
-    locks = STATE_ROOT / "backup-create-locks"
-    locks.mkdir(parents=True, exist_ok=True)
-    if locks.is_symlink():
-        raise OSError("backup creation lock directory is unsafe")
-    lock_path = locks / f"{instance_id}.lock"
-    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
-    fd = os.open(lock_path, flags, 0o600)
-    with os.fdopen(fd, "a+b") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+def preflight_create_lock(instance_id):
+    """Detect inaccessible/busy locks before maintenance stops the game."""
+    require_backup_lock_access(STATE_ROOT, _safe(instance_id))
+
+
+def _require_archive_destination(instance_id):
+    destination = BACKUP_ROOT / _safe(instance_id)
+    while destination != destination.parent:
         try:
-            return _create_unlocked(config, command)
-        finally:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            destination.lstat()
+            break
+        except FileNotFoundError:
+            destination = destination.parent
+    require_directory_access(destination, os.W_OK | os.X_OK)
 
 
-def _create_unlocked(config, command):
-    instance_id = str(command["instance_id"])
-    record, root = _owned(config, instance_id)
-    policy = dict(command.get("policy") or {})
-    consistency = str(policy.get("consistency") or "live")
-    was_running = False
-    # All non-mutating preflights must succeed before stopping a live game.
-    instance_dir = BACKUP_ROOT / _safe(instance_id)
-    _retained_backup_capacity(instance_dir, policy)
-    selected_paths = _selected(root, policy)
+def _backup_quota(record, policy):
     # Both limits are controller/Agent authoritative: the smaller one wins.
     # Never interpret an unknown quota as unlimited for a new customer backup.
     limits = []
@@ -290,12 +318,163 @@ def _create_unlocked(config, command):
             limits.append(int(raw))
     if not limits:
         raise OSError("backup denied: instance storage quota is unavailable")
-    quota_limit = min(limits)
+    return min(limits)
+
+
+def persist_update_storage_limits(config, affected, selection):
+    if "_storage_limits_bytes" not in selection:
+        return
+    limits = selection["_storage_limits_bytes"]
+    if not isinstance(limits, dict):
+        raise ValueError("invalid Controller storage quota map")
+    records = []
+    for instance_id in affected:
+        limit = limits.get(instance_id)
+        if type(limit) is not int or limit <= 0:
+            raise OSError(f"backup denied: instance storage quota is unavailable for {instance_id}")
+        record, _ = _owned(config, instance_id)
+        records.append((record, limit))
+    from instance_runtime import register_instance
+    for record, limit in records:
+        if record.get("storage_limit_bytes") != limit:
+            register_instance({**record, "storage_limit_bytes": limit})
+
+
+def preflight_create_storage(config, instance_id):
+    """Verify source and prospective destination under the archive writer's identity."""
+    record, root = _owned(config, instance_id)
+    limit = _backup_quota(record, {})
+    if quota_snapshot(record, BACKUP_ROOT)["instance_used_bytes"] > limit:
+        raise OSError("backup denied: instance data exceeds storage quota")
+    source_size(_selected(root, {"mode": "full"}), root, verify_read=True)
+    _require_archive_destination(instance_id)
+
+
+def _create(config, command, *, privileged_lock_identity=None, stopped_check=None):
+    instance_id = _safe(command["instance_id"])
+    _owned(config, instance_id)
+    delegated = privileged_lock_identity is not None and stopped_check is not None
+    if delegated:
+        stopped_check()
+    with (nullcontext() if delegated else operation_gate(STATE_ROOT, instance_id)):
+        return _create_admitted(config, command, privileged_lock_identity=privileged_lock_identity,
+                                stopped_check=stopped_check)
+
+
+def _create_admitted(config, command, *, privileged_lock_identity=None, stopped_check=None):
+    """Serialize creates using the administratively selected permission contract."""
+    instance_id = _safe(command["instance_id"])
+    _, root = _owned(config, instance_id)
+    _selected(root, dict(command.get("policy") or {}))
+    with backup_create_lock(STATE_ROOT, instance_id,
+                            existing_identity=privileged_lock_identity):
+        if stopped_check is not None:
+            return _create_unlocked(config, command, stopped_check=stopped_check)
+        return _create_unlocked(config, command)
+
+
+def create_hybrid_live_archive(record, root, policy, identity, *, preflight=False, stopped_check=None):
+    """Create and verify a live archive inside a pinned service-owned directory."""
+    required_consistency = "stopped" if preflight or stopped_check is not None else "live"
+    if str(policy.get("consistency") or "live") != required_consistency:
+        raise ValueError(f"Hybrid privileged backup requires {required_consistency} consistency")
+    # Match the existing Hybrid restore payload boundary (files_root).
+    # The full private state tree still counts toward the contractual quota.
+    source = Path(str(record.get("files_root") or ""))
+    if not source.is_absolute() or ".." in source.parts or not source.is_relative_to(root):
+        raise PermissionError("unsafe Hybrid backup payload boundary")
+    with _open_directory(source):
+        pass
+    instance_id = record["instance_id"]
+    directory = BACKUP_ROOT / instance_id
+    with backup_create_lock(STATE_ROOT, instance_id, existing_identity=identity):
+        with service_directory(BACKUP_ROOT, identity), service_directory(directory, identity) as parent:
+            pinned_directory = Path(f"/proc/self/fd/{parent}/.")
+            _retained_backup_capacity(pinned_directory, policy)
+            paths = _selected(source, policy)
+            limit = _backup_quota(record, policy)
+            aliases = []
+            snapshot = quota_snapshot(record, BACKUP_ROOT, aliases=aliases,
+                                      backup_directory_fd=parent)
+            if snapshot["instance_used_bytes"] > limit:
+                raise OSError("backup denied: instance data exceeds storage quota")
+            estimate = source_size(paths, source)
+            reserve = estimate + max(2 * 1024 * 1024, estimate // 100)
+            if shutil.disk_usage(pinned_directory).free < reserve + 64 * 1024 * 1024:
+                raise OSError("backup denied: insufficient disk space to preserve existing archives")
+            if preflight:
+                return {"preflight": True}
+            if stopped_check is not None:
+                stopped_check()
+            backup_id = str(uuid.uuid4())
+            compression = str(policy.get("compression") or "gzip")
+            name = backup_id + (".tar.gz" if compression == "gzip" else ".tar")
+            manifest = _manifest(record, backup_id)
+            if record.get("game_id") == "dayz":
+                manifest["dayz_workshop_addons_aliases"] = sorted(
+                    alias for alias in aliases
+                    if any((root / alias).with_name("Addons").is_relative_to(path) for path in paths)
+                )
+            flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
+            fd = os.open(name, flags, 0o600, dir_fd=parent)
+            with os.fdopen(fd, "w+b") as stream:
+                inode = os.fstat(fd)
+                try:
+                    _write_archive(source, paths, stream, compression, manifest, private_source=True)
+                    stream.flush()
+                    if stopped_check is not None:
+                        stopped_check()
+                    after = quota_snapshot(record, BACKUP_ROOT, backup_directory_fd=parent)
+                    if after["instance_used_bytes"] > limit:
+                        raise OSError("backup denied: instance data exceeds storage quota after archive creation")
+                    artifact = Path(f"/proc/self/fd/{fd}")
+                    _validate_archive_payload(artifact)
+                    sha256 = _digest(artifact)
+                    with service_directory(directory, identity) as current:
+                        named = os.stat(name, dir_fd=current, follow_symlinks=False)
+                        if (not os.path.samestat(os.fstat(current), os.fstat(parent))
+                                or not os.path.samestat(named, inode)
+                                or named.st_nlink != 1):
+                            raise PermissionError("Hybrid archive destination changed")
+                        os.fchmod(fd, 0o600)
+                        os.fchown(fd, *identity)
+                        os.fsync(fd)
+                        os.fsync(parent)
+                except BaseException:
+                    try:
+                        named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                        if os.path.samestat(named, inode):
+                            os.unlink(name, dir_fd=parent)
+                    except FileNotFoundError:
+                        pass
+                    raise
+            manifest["files_checksum"] = sha256
+            return {
+                "backup_id": backup_id, "artifact_path": str(directory / name),
+                "size_bytes": named.st_size, "sha256": sha256, "manifest": manifest,
+                "quota_limit_bytes": limit,
+                "quota_total_used_bytes": after["instance_used_bytes"],
+                "quota_backup_used_bytes": after["backup_used_bytes"],
+            }
+
+
+def _create_unlocked(config, command, *, stopped_check=None):
+    instance_id = str(command["instance_id"])
+    record, root = _owned(config, instance_id)
+    policy = dict(command.get("policy") or {})
+    consistency = str(policy.get("consistency") or "live")
+    was_running = False
+    # All non-mutating preflights must succeed before stopping a live game.
+    instance_dir = BACKUP_ROOT / _safe(instance_id)
+    _retained_backup_capacity(instance_dir, policy)
+    selected_paths = _selected(root, policy)
+    quota_limit = _backup_quota(record, policy)
     aliases = []
     snapshot = quota_snapshot(record, BACKUP_ROOT, aliases=aliases)
     if (BACKUP_ROOT / _safe(instance_id)).resolve().is_relative_to(root):
         raise OSError("backup storage must not be inside the archived source directory")
-    estimate = source_size(selected_paths, root)
+    estimate = source_size(selected_paths, root, verify_read=True)
+    _require_archive_destination(instance_id)
     # TAR/gzip may expand slightly. Reserve an overhead and never assume
     # compression savings when checking capacity.
     reserve = estimate + max(2 * 1024 * 1024, estimate // 100)
@@ -311,7 +490,11 @@ def _create_unlocked(config, command):
         raise RuntimeError(
             "quiesced backup requires a game-specific consistency hook"
         )
-    if consistency == "stopped":
+    if stopped_check is not None:
+        if consistency != "stopped":
+            raise ValueError("stopped backup guard requires stopped consistency")
+        stopped_check()
+    elif consistency == "stopped":
         was_running = (
             status(config, instance_id).get("observed_state") == "running"
         )
@@ -351,6 +534,8 @@ def _create_unlocked(config, command):
                 raise OSError("backup denied: instance data exceeds storage quota after archive creation")
             _validate_archive_payload(path)
             sha256 = _digest(path)
+            if stopped_check is not None:
+                stopped_check()
         except Exception:
             # Only this newly allocated destination may be removed on failure.
             # An earlier completed backup is never affected by a failed create.
@@ -411,26 +596,56 @@ def _validate_manifest(record, manifest):
 
 
 
-def _preserve_restored_owner(stage: Path, original: Path, aliases: set[Path] | frozenset[Path] = frozenset()) -> None:
-    """Restore the instance owner's UID/GID before activating a root-staged tree."""
+def _preserve_restored_owner(
+    stage: Path, original: Path,
+    aliases: set[Path] | frozenset[Path] = frozenset(), *, record: dict | None = None,
+) -> None:
+    """Restore instance ownership without handing managed DayZ content to the game."""
     if os.geteuid() != 0:
         return
     owner = original.stat()
-    pending = [stage]
+    managed = None
+    if (record or {}).get("game_id") == "dayz" and (stage / "content").exists():
+        state = Path(str(record.get("instance_state_root") or ""))
+        if not state.is_absolute() or state != original:
+            raise RuntimeError("DayZ restore content requires the canonical instance root")
+        agent = pwd.getpwnam(os.environ.get("CAPIVARA_AGENT_RESULT_USER") or "capivara-agent")
+        group = grp.getgrnam("capivara-agent")
+        runtime = pwd.getpwnam("capivara-instance")
+        if agent.pw_uid in {0, runtime.pw_uid} or owner.st_uid != runtime.pw_uid:
+            raise RuntimeError("DayZ restore requires separate Agent and runtime identities")
+        managed = (agent.pw_uid, group.gr_gid)
+    os.chmod(stage, 0o700)
+    pending = list(stage.iterdir())
     while pending:
         current = pending.pop()
         if current in aliases and current.is_symlink() and os.readlink(current) == "Addons":
             continue
-        if current.is_symlink():
+        info = current.lstat()
+        if stat.S_ISLNK(info.st_mode):
             raise RuntimeError(f"restore staging contains a symlink: {current}")
-        if current.is_dir():
+        directory = stat.S_ISDIR(info.st_mode)
+        if directory:
             pending.extend(current.iterdir())
-        elif not current.is_file():
+        elif not stat.S_ISREG(info.st_mode):
             raise RuntimeError(f"unsupported restore staging entry: {current}")
-        os.chown(current, owner.st_uid, owner.st_gid)
+        relative = current.relative_to(stage)
+        if managed is not None and relative.parts and relative.parts[0] == "content":
+            os.chown(current, *managed)
+            # Never restore archive-supplied write access or special bits
+            # to the game account. Retain executable bits on regular files
+            # only where the original archived mode provided them.
+            if directory:
+                mode = 0o750 if relative.parts in {("content",), ("content", "workshop")} else 0o755
+            else:
+                mode = 0o644 | (stat.S_IMODE(info.st_mode) & 0o111)
+            os.chmod(current, mode)
+        else:
+            os.chown(current, owner.st_uid, owner.st_gid)
     # tarfile may reset the staging root's mode from the archive. Preserve
     # the actual live instance root permissions (not a broad default).
     os.chmod(stage, stat.S_IMODE(owner.st_mode))
+    os.chown(stage, owner.st_uid, owner.st_gid)
 
 
 def _restore_workshop_aliases(stage: Path, manifest: dict | None, record: dict) -> set[Path]:
@@ -450,12 +665,19 @@ def _restore_workshop_aliases(stage: Path, manifest: dict | None, record: dict) 
 
 
 def _restore_direct(config, command):
+    instance_id = _safe(command["instance_id"])
+    _owned(config, instance_id)
+    with operation_gate(STATE_ROOT, instance_id):
+        return _restore_direct_admitted(config, command)
+
+
+def _restore_direct_admitted(config, command):
     """Restore locally when the Agent process owns the storage boundary."""
     instance_id = str(command["instance_id"])
     record, root = _owned(config, instance_id)
     artifact = _artifact(instance_id, str(command.get("backup_id") or ""))
     previous = root.with_name(root.name + ".c5-previous")
-    if previous.exists():
+    if previous.exists() or previous.is_symlink():
         raise RuntimeError(
             f"refusing restore: pre-existing recovery directory {previous}"
         )
@@ -498,7 +720,8 @@ def _restore_direct(config, command):
         if manifest_path.exists():
             manifest_path.unlink()
         aliases = _restore_workshop_aliases(stage, manifest, record)
-        _preserve_restored_owner(stage, root, aliases)
+        _preserve_restored_owner(stage, root, aliases, record=record)
+        require_replacement_access(root, stage)
         if was_running:
             stop_attempted = True
             lifecycle(config, instance_id, "stop")
@@ -553,7 +776,15 @@ def _restore_direct(config, command):
     }
 
 
-def _create_via_privileged_helper(config, command, unit_template):
+def _create_via_privileged_helper(config, command, unit_template, *, update_action=None):
+    instance_id = _safe(command["instance_id"])
+    _owned(config, instance_id)
+    with operation_gate(STATE_ROOT, instance_id, exclusive=update_action == "create"):
+        return _create_via_privileged_helper_admitted(config, command, unit_template,
+                                                       update_action=update_action)
+
+
+def _create_via_privileged_helper_admitted(config, command, unit_template, *, update_action=None):
     """Read protected instance data only through the validated systemd helper."""
     def token(value):
         raw = str(value or "").strip()
@@ -569,14 +800,18 @@ def _create_via_privileged_helper(config, command, unit_template):
     policy = command.get("policy")
     if not isinstance(policy, dict):
         raise ValueError("privileged backup creation requires a policy")
-    if str(policy.get("consistency") or "live") != "live":
-        raise ValueError("privileged live backup create requires live consistency")
+    consistency = str(policy.get("consistency") or "live")
+    if update_action is None:
+        if consistency != "live":
+            raise ValueError("privileged live backup create requires live consistency")
+    elif update_action not in {"preflight", "create"} or consistency != "stopped":
+        raise ValueError("invalid privileged game-update backup request")
+    action = update_action or "create"
 
     request_dir = STATE_ROOT / "privileged-backup-create"
     request_dir.mkdir(parents=True, exist_ok=True)
-    (STATE_ROOT / "backup-create-locks").mkdir(parents=True, exist_ok=True)
     instance_dir = BACKUP_ROOT / instance_id
-    instance_dir.mkdir(parents=True, exist_ok=True)
+    instance_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     if request_dir.is_symlink() or instance_dir.is_symlink():
         raise PermissionError("unsafe privileged backup create directory")
     request_path = request_dir / f"{command_id}.request.json"
@@ -584,21 +819,40 @@ def _create_via_privileged_helper(config, command, unit_template):
     if request_path.is_symlink() or result_path.is_symlink():
         raise PermissionError("unsafe privileged backup request boundary")
     previous_result = result_path.is_file()
-    _write(request_path, {
+    if update_action is not None and (previous_result or request_path.exists()):
+        raise RuntimeError("game-update backup command identity already used")
+    if not previous_result:
+        preflight_create_lock(instance_id)
+    if update_action == "create":
+        # Provision the ordinary Agent-owned runtime lock, then release it.
+        # The root helper pins that same inode read-only, never writes its
+        # metadata, and takes it before the backup lock. Do not hold it while
+        # waiting synchronously for the helper.
+        from runtime_lock import instance_lock
+        with instance_lock(instance_id, "game-update-backup-admission"):
+            pass
+    request = {
         "schema_version": 1,
         "kind": "CapivaraPrivilegedBackupCreateRequest",
         "command_id": command_id,
-        "action": "create",
+        "action": action,
         "instance_id": instance_id,
         "agent_id": agent_id,
         "policy": policy,
-    })
+    }
+    if update_action is not None:
+        request["purpose"] = "game-update"
+    if update_action == "create" or (update_action == "preflight"
+                                     and os.environ.get("CAPIVARA_AGENT_MODE") == "hybrid"):
+        request["admission_token"] = admission_token(STATE_ROOT, instance_id)
+    _write(request_path, request)
 
     try:
         unit = unit_template.format(command_id=command_id, instance_id=instance_id)
     except (ValueError, KeyError) as exc:
         raise RuntimeError("invalid privileged backup create unit template") from exc
-    if unit != f"capivara-agent-backup-create@{command_id}.service":
+    prefix = "dsm-hybrid-agent" if os.environ.get("CAPIVARA_AGENT_MODE") == "hybrid" else "capivara-agent"
+    if unit != f"{prefix}-backup-create@{command_id}.service":
         raise PermissionError("unapproved privileged backup create unit")
 
     completed = None
@@ -619,17 +873,125 @@ def _create_via_privileged_helper(config, command, unit_template):
                                or "privileged backup create failed")[:2000])
     for name, expected in (
         ("command_id", command_id), ("instance_id", instance_id),
-        ("agent_id", agent_id), ("action", "create"),
+        ("agent_id", agent_id), ("action", action),
     ):
         if str(result.get(name) or "") != expected:
             raise RuntimeError(f"privileged backup create {name} mismatch")
     operation = result.get("operation")
+    if update_action is not None:
+        if result.get("purpose") != "game-update" or result.get("policy") != policy:
+            raise RuntimeError("game-update backup receipt policy mismatch")
+        if "admission_token" in request:
+            if (result.get("admission_token") != request["admission_token"]
+                    or admission_token(STATE_ROOT, instance_id) != request["admission_token"]):
+                raise RuntimeError("game-update backup admission receipt mismatch")
+        if update_action == "preflight":
+            if operation != {"preflight": True}:
+                raise RuntimeError("invalid game-update backup preflight receipt")
+            return operation
     if not isinstance(operation, dict) or not operation.get("artifact_path") or not operation.get("sha256"):
         raise RuntimeError("privileged backup create returned invalid operation")
-    if previous_result:
-        artifact = _artifact(instance_id, operation.get("backup_id"))
-        if str(artifact) != operation["artifact_path"] or _digest(artifact) != operation["sha256"]:
-            raise RuntimeError("privileged backup receipt does not match the stored archive")
+    artifact = _artifact(instance_id, operation.get("backup_id"))
+    size = operation.get("size_bytes")
+    if (type(size) is not int or size <= 0 or artifact.stat().st_size != size
+            or str(artifact) != operation["artifact_path"] or _digest(artifact) != operation["sha256"]):
+        raise RuntimeError("privileged backup receipt does not match the stored archive")
+    return operation
+
+
+
+def _update_backup_template(config, instance_id):
+    """Select the existing confined helper for the default external root."""
+    record, root = _owned(config, instance_id)
+    canonical = Path("/var/lib/capivara-instances") / _safe(instance_id)
+    if os.environ.get("CAPIVARA_AGENT_MODE") == "hybrid":
+        if not targets_private_storage(record, root, instance_id):
+            return None
+        if not canonical_record(record, instance_id):
+            raise PermissionError("protected Hybrid game-update backup root identity mismatch")
+    else:
+        if root != canonical:
+            return None
+        if (str(record.get("files_root") or "") != str(canonical)
+                or str(record.get("instance_state_root") or "") != str(canonical)):
+            raise PermissionError("protected game-update backup root identity mismatch")
+    template = str(os.environ.get("CAPIVARA_BACKUP_CREATE_UNIT_TEMPLATE") or "").strip()
+    if not template:
+        raise PermissionError("protected game-update backup helper unavailable")
+    return template
+
+
+def _update_backup_command(instance_id, policy, action):
+    return {
+        "command_id": "game-update-" + action + "-" + uuid.uuid4().hex,
+        "instance_id": instance_id,
+        "action": "create",
+        "policy": {**policy, "consistency": "stopped"},
+    }
+
+
+def preflight_update_backup_storage(config, instance_id):
+    template = _update_backup_template(config, instance_id)
+    if template is None:
+        return preflight_create_storage(config, instance_id)
+    _require_archive_destination(instance_id)
+    _create_via_privileged_helper(
+        config, _update_backup_command(instance_id, {"mode": "full"}, "preflight"),
+        template, update_action="preflight",
+    )
+
+
+def create_update_backup(config, command):
+    policy = command.get("policy")
+    if (not isinstance(policy, dict) or policy.get("consistency") != "stopped"
+            or policy.get("mode") != "full" or policy.get("include_paths") or policy.get("exclude_paths")):
+        raise ValueError("game-update backup requires stopped consistency and full selection")
+    instance_id = _safe(command["instance_id"])
+    _owned(config, instance_id)
+    with operation_gate(STATE_ROOT, instance_id, exclusive=True):
+        return _create_update_backup_admitted(config, command)
+
+
+def _create_update_backup_admitted(config, command):
+    """Verify an actual, fresh backup before either game-data swap."""
+    instance_id = _safe(command["instance_id"])
+    policy = command.get("policy")
+    if (not isinstance(policy, dict) or policy.get("consistency") != "stopped"
+            or policy.get("mode") != "full" or policy.get("include_paths")
+            or policy.get("exclude_paths")):
+        raise ValueError("game-update backup requires stopped consistency and full selection")
+    template = _update_backup_template(config, instance_id)
+    if template is None:
+        # The surrounding update owns lifecycle. This backup must never stop
+        # or start a game itself, including on a custom pool or Hybrid Agent.
+        def stopped_check():
+            observed = status(config, instance_id)
+            if observed.get("observed_state") != "stopped":
+                raise RuntimeError("game-update backup requires an already stopped instance")
+            adapter = observed.get("adapter_state")
+            if observed.get("adapter") == "systemd":
+                if (not isinstance(adapter, dict) or not adapter.get("available")
+                        or adapter.get("load_state") != "loaded"
+                        or adapter.get("active_state") != "inactive"
+                        or adapter.get("sub_state") != "dead"
+                        or adapter.get("main_pid") not in (None, 0)):
+                    raise RuntimeError("game-update backup requires inactive systemd state")
+        stopped_check()
+        operation = _create(config, command, stopped_check=stopped_check)
+    else:
+        operation = _create_via_privileged_helper(
+            config, _update_backup_command(instance_id, dict(command["policy"]), "backup"),
+            template, update_action="create",
+        )
+    if not isinstance(operation, dict) or not operation.get("backup_id"):
+        raise RuntimeError("game-update backup receipt incomplete")
+    artifact = _artifact(instance_id, operation["backup_id"])
+    size = operation.get("size_bytes")
+    checksum = operation.get("sha256")
+    if (type(size) is not int or size <= 0 or artifact.stat().st_size != size
+            or str(artifact) != operation.get("artifact_path")
+            or not isinstance(checksum, str) or _digest(artifact) != checksum.lower()):
+        raise RuntimeError("game-update backup receipt integrity mismatch")
     return operation
 
 
@@ -734,6 +1096,13 @@ def _restore_via_privileged_helper(config, command, unit_template):
 
 
 def _restore(config, command):
+    instance_id = _safe(command["instance_id"])
+    _owned(config, instance_id)
+    with operation_gate(STATE_ROOT, instance_id):
+        return _restore_admitted(config, command)
+
+
+def _restore_admitted(config, command):
     unit_template = str(
         os.environ.get("CAPIVARA_BACKUP_RESTORE_UNIT_TEMPLATE") or ""
     ).strip()
@@ -752,6 +1121,14 @@ def _delete(config, command):
     if (str(command.get("reason") or "").strip().lower() not in {"manual", "customer"}
             and os.environ.get("DSM_BACKUP_ALLOW_AUTOMATIC_DELETION", "").strip() != "1"):
         raise ValueError("automatic backup deletion is disabled")
+    instance_id = _safe(command["instance_id"])
+    _owned(config, instance_id)
+    replacement = (command.get("policy") or {}).get("retention_replacement")
+    with operation_gate(STATE_ROOT, instance_id, exclusive=replacement is not None):
+        return _delete_admitted(config, command)
+
+
+def _delete_admitted(config, command):
     instance_id = str(command["instance_id"])
     _owned(config, instance_id)
     backup_id = str(command.get("backup_id") or "")
@@ -765,6 +1142,16 @@ def _delete(config, command):
             "artifact_path": None,
             "already_absent": True,
         }
+    replacement = (command.get("policy") or {}).get("retention_replacement")
+    if replacement is not None:
+        if not isinstance(replacement, dict) or replacement.get("backup_id") == backup_id:
+            raise PermissionError("backup retention replacement identity invalid")
+        successor = _artifact(instance_id, replacement.get("backup_id"))
+        size = replacement.get("size_bytes")
+        if (type(size) is not int or size <= 0 or successor.stat().st_size != size
+                or _digest(successor) != replacement.get("sha256")):
+            raise PermissionError("backup retention replacement integrity mismatch")
+        _validate_archive_payload(successor)
     artifact.unlink()
     return {
         "backup_id": backup_id,
@@ -804,12 +1191,20 @@ def apply_backup_commands(
             action = str(command.get("action") or "create")
             if action == "create":
                 unit_template = str(os.environ.get("CAPIVARA_BACKUP_CREATE_UNIT_TEMPLATE") or "").strip()
-                if unit_template:
+                if os.environ.get("CAPIVARA_AGENT_MODE") == "hybrid":
+                    instance_id = _safe(command["instance_id"])
+                    record, selected_root = _owned(config, instance_id)
+                    protected_external = targets_private_storage(record, selected_root, instance_id)
+                    if protected_external:
+                        if not canonical_record(record, instance_id):
+                            raise PermissionError("invalid Hybrid private storage record")
+                        if not unit_template:
+                            raise PermissionError("Hybrid backup create helper is unavailable")
+                elif unit_template:
                     record, selected_root = _owned(config, command["instance_id"])
                     canonical_root = Path("/var/lib/capivara-instances") / _safe(command["instance_id"])
                     protected_external = (
-                        os.environ.get("CAPIVARA_AGENT_MODE") != "hybrid"
-                        and selected_root == canonical_root
+                        selected_root == canonical_root
                         and str(record.get("files_root") or "") == str(canonical_root)
                         and str(record.get("instance_state_root") or "") == str(canonical_root)
                         and str((command.get("policy") or {}).get("consistency") or "live") == "live"

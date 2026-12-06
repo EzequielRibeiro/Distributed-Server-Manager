@@ -12,10 +12,15 @@ from pathlib import Path
 from typing import Any, Callable
 
 import instance_runtime
-from backup_client import _create as create_backup
+from backup_client import persist_update_storage_limits
+from backup_client import (create_update_backup as create_backup, preflight_create_lock,
+                           preflight_update_backup_storage as preflight_create_storage)
+from backup_storage_accounting import source_size
 from server_update_provider import _manifest_candidates, detect_update
-from server_update_transaction import activate, cleanup_staging, commit, prepare_staging, restore_files, rollback, snapshot_files
+from server_update_transaction import ProviderSnapshot, activate, cleanup_staging, commit, prepare_staging, restore_files, rollback, snapshot_files
+from permission_policy import require_content_replace_access, require_replacement_access
 from prepared_game_data_guard import reject_prepared_dayz_transaction
+from game_update_admission import update_admission, require_admitted_instances
 
 
 class ServerUpdateError(RuntimeError):
@@ -101,7 +106,7 @@ def _ensure_staging_space(target: Path) -> None:
         raise ServerUpdateError("insufficient free space for transactional game-data staging")
 
 
-def _provider_metadata_snapshot(selection: dict[str, Any], target: Path) -> dict[str, tuple[bool, bytes | None, int | None]]:
+def _provider_metadata_snapshot(selection: dict[str, Any], target: Path) -> dict[str, ProviderSnapshot]:
     if str(selection.get("provider") or "").strip().lower() != "steam":
         return {}
     install = selection.get("install") if isinstance(selection.get("install"), dict) else {}
@@ -184,7 +189,8 @@ def _validate_dayz_staged_dlc(staging: Path, game: str) -> None:
         return
     from dayz_dlc_ownership import discover_dayz_dlc_paths
     try:
-        discover_dayz_dlc_paths(staging)
+        candidates = discover_dayz_dlc_paths(staging)
+        source_size([path for path in candidates if path.parent == staging], staging, verify_read=True)
     except (OSError, ValueError) as exc:
         raise ServerUpdateError("unsafe DayZ DLC staging structure") from exc
 
@@ -205,13 +211,14 @@ def _perform_update_locked(
     backup_enabled = game == "dayz" or bool(meta.get("backup_before_update", True))
     target = Path(target).resolve()
     affected = _affected(config, game, target, str(meta.get('instance_id') or ''))
+    require_admitted_instances(instance_runtime.STATE_DIR, affected)
     running: list[str] = []
     backups: list[dict[str, Any]] = []
     restarted: list[str] = []
     staging: Path | None = None
     previous: Path | None = None
     activated = False
-    provider_snapshot: dict[str, tuple[bool, bytes | None, int | None]] = {}
+    provider_snapshot: dict[str, ProviderSnapshot] = {}
 
     if game == "dayz":
         reject_prepared_dayz_transaction(target)
@@ -230,6 +237,13 @@ def _perform_update_locked(
             "rollback_performed": False,
         }
 
+    if backup_enabled:
+        persist_update_storage_limits(config, affected, selection)
+        for current in affected:
+            preflight_create_lock(current)
+            preflight_create_storage(config, current)
+
+    require_content_replace_access(target, reject_pending_content=True)
     try:
         _ensure_staging_space(target)
         provider_snapshot = _provider_metadata_snapshot(selection, target)
@@ -241,6 +255,12 @@ def _perform_update_locked(
         staged_status = detect_update(selection, staging, steamcmd, force_refresh=True)
         if not staged_status.get("detector_supported") or staged_status.get("state") != "up_to_date":
             raise VersionValidationError("staged server version validation failed")
+
+        if backup_enabled:
+            for current in affected:
+                preflight_create_lock(current)
+                preflight_create_storage(config, current)
+        require_replacement_access(target, staging)
 
         for current in affected:
             if instance_runtime.status(config, current).get("observed_state") == "running":
@@ -302,6 +322,9 @@ def _perform_update_locked(
                     "instance became active before game-data activation: " + current + " (" + str(observed) + ")"
                 )
 
+        if set(_affected(config, game, target, str(meta.get("instance_id") or ""))) != set(affected):
+            raise ServerUpdateError("affected instance set changed before activation")
+        require_admitted_instances(instance_runtime.STATE_DIR, affected)
         previous = activate(target, staging)
         staging = None
         activated = True
@@ -338,6 +361,9 @@ def _perform_update_locked(
                         raise RollbackError(
                             "instance not stopped before rollback: " + current + " (" + str(observed) + ")"
                         )
+                if set(_affected(config, game, target, str(meta.get("instance_id") or ""))) != set(affected):
+                    raise RollbackError("affected instance set changed before rollback")
+                require_admitted_instances(instance_runtime.STATE_DIR, affected)
                 if not rollback(target, previous):
                     raise RollbackError("previous game-data tree is unavailable")
                 previous = None
@@ -367,12 +393,18 @@ def perform_update(selection: dict[str, Any], target: Path,
     game = str(record.get("game_id") or "")
     meta = selection.get("_server_update") or {}
     target = Path(target).resolve(strict=True)
-    _affected(config, game, target, str(meta.get("instance_id") or ""))
+    instance_id = str(meta.get("instance_id") or "")
+    affected = _affected(config, game, target, instance_id)
+    def run():
+        with update_admission(instance_runtime.STATE_DIR, affected):
+            if set(_affected(config, game, target, instance_id)) != set(affected):
+                raise ServerUpdateError("affected instance set changed during update admission")
+            return _perform_update_locked(selection, target, installer, steamcmd)
     if game != "dayz":
-        return _perform_update_locked(selection, target, installer, steamcmd)
+        return run()
     from game_data_update_lock import game_data_update_lock
     with game_data_update_lock(target, timeout=3):
-        return _perform_update_locked(selection, target, installer, steamcmd)
+        return run()
 
 
 __all__ = [

@@ -259,7 +259,12 @@ def integrated_post(self):
         try:
             payload=self.read_json_body();instance=Path(_instance_from_values(payload.get("server"),payload.get("game"),payload.get("instance")));server,game,_=instance.relative_to(legacy.INSTANCE_ROOT).parts
             def runner(preserve):return legacy.reinstall_instance_from_game_data(user,server,game,instance.name,preserve_config=preserve)
-            result=dispatch_instance_reinstall_post(path,payload,user=user,resolve_instance=_instance_from_values,can_access=integrated_can_access_instance,reinstall_busy=reinstall_busy,reinstall_instance=reinstall_instance,runner=runner,deletion_status=deletion_status,root=legacy.DSM_ROOT)
+            def audit_confirmation():
+                legacy.dashboard_repository(legacy.DATABASE_FILE).write_audit(
+                    user.get("username", ""), instance.name, "BACKUP_RESPONSIBILITY_CONFIRMED",
+                    "confirmed", "reinstall",
+                )
+            result=dispatch_instance_reinstall_post(path,payload,user=user,resolve_instance=_instance_from_values,can_access=integrated_can_access_instance,reinstall_busy=reinstall_busy,reinstall_instance=reinstall_instance,runner=runner,audit_confirmation=audit_confirmation,deletion_status=deletion_status,root=legacy.DSM_ROOT)
             if _send(self,result):return
         except RuntimeError as exc:self.send_json(409,{"error":str(exc)})
         except PermissionError:self.forbidden()

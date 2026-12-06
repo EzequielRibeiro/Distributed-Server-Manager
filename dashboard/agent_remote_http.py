@@ -7,7 +7,7 @@ import time
 from typing import Any
 
 from agent_admin_repository import AgentAdminRepository
-from agent_game_data_repository import AgentGameDataRepository
+from agent_game_data_repository import AgentGameDataRepository, attach_game_update_storage_limits
 from agent_heartbeat_api import (
     AgentHostIdentityCollision,
     AgentHostIdentityRequired,
@@ -210,6 +210,7 @@ def _attach_game_data_state(result, body, *, agent_id, backend):
         command = jobs.command_for_agent(agent_id)
         command_state = None
         if command:
+            command = attach_game_update_storage_limits(command, backend=backend, root=ROOT, agent_id=agent_id)
             command_state = jobs.mark_delivered(str(command["job_id"]))
             result["game_data_command"] = command
         result["game_data_state"] = reported_state or command_state or {"status": "idle"}
