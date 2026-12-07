@@ -81,3 +81,37 @@ def test_symlink_backup_does_not_count(fixture):
     item = next(x for x in report["histories"] if x["history_id"] == older)
     assert not item["backup_present"]
     assert item["disposition"] == "preserve"
+
+
+def test_cleaned_checkpoint_requires_bound_receipt(fixture):
+    root, backups, _, active, _ = fixture
+    entry = root / ".dsm/migration-history" / active
+    journal_path = entry / "minecraft-serverpack-migration.json"
+    journal = json.loads(journal_path.read_text())
+    journal["migration_plan_sha256"] = "a" * 64
+    journal["backup"]["sha256"] = "b" * 64
+    raw = json.dumps(journal).encode()
+    digest = hashlib.sha256(raw).hexdigest()
+    journal_path.write_bytes(raw)
+    new = entry.with_name(digest[:24]); entry.rename(new)
+    (root / ".dsm/minecraft-serverpack-archive-checkpoint.json").write_text(
+        json.dumps({"schema_version": 1, "sha256": digest}))
+    (new / "runtime.migration-rollback").rmdir()
+    from minecraft_serverpack_finalization_checkpoint import CheckpointVerificationError
+    with pytest.raises(CheckpointVerificationError):
+        preview(root, backups, "instance-one", operation_status="completed", agent_id="agent-one")
+    receipt = new / "minecraft-serverpack-finalization-receipt.json"
+    data = {"schema_version": 2, "instance_id": "instance-one", "agent_id": "agent-one",
+            "journal_sha256": digest, "migration_plan_sha256": "a" * 64,
+            "target_loader_version": "2", "provisioning_id": "p1", "observed_state": "running",
+            "backup_sha256": "b" * 64, "rollback_identity": [1, 2], "cleanup_state": "completed"}
+    receipt.write_text(json.dumps(data)); receipt.chmod(0o600)
+    result = preview(root, backups, "instance-one", operation_status="completed", agent_id="agent-one")
+    item = next(x for x in result["histories"] if x["history_id"] == digest[:24])
+    assert item["payload_state"] == "cleaned" and not item["deletion_authorized"]
+    with pytest.raises(CheckpointVerificationError):
+        preview(root, backups, "instance-one", operation_status="completed", agent_id="other")
+    data["backup_sha256"] = "c" * 64
+    receipt.write_text(json.dumps(data))
+    with pytest.raises(CheckpointVerificationError, match="backup identity mismatch"):
+        preview(root, backups, "instance-one", operation_status="completed", agent_id="agent-one")

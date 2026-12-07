@@ -16,6 +16,7 @@ import stat
 from typing import Any
 
 from permission_policy import _open_directory
+from minecraft_serverpack_finalization_checkpoint import _validate_receipt, CheckpointVerificationError
 
 _JOURNAL = "minecraft-serverpack-migration.json"
 _CHECKPOINT = "minecraft-serverpack-archive-checkpoint.json"
@@ -55,7 +56,28 @@ def _directory(path):
         pass
 
 
-def preview(root: Path, backup_root: Path, instance_id: str, *, operation_status: str) -> dict[str, Any]:
+def _cleanup_status(entry, journal, digest, instance_id, agent_id):
+    rollback = entry / "runtime.migration-rollback"
+    if _exists(rollback):
+        _directory(rollback)
+        return "retained"
+    # An absent payload is not proof of cleanup. Accept only the durable
+    # finalization receipt bound to the journal and trusted Agent identity.
+    if not _HASH.fullmatch(str(journal.get("migration_plan_sha256") or "")) or not journal.get("target_loader_version"):
+        raise CheckpointVerificationError("invalid cleanup journal identity")
+    receipt = _validate_receipt(
+        entry / "minecraft-serverpack-finalization-receipt.json",
+        instance_id=instance_id, agent_id=agent_id, digest=digest,
+        plan=journal.get("migration_plan_sha256"), loader=journal.get("target_loader_version"),
+    )
+    backup = journal.get("backup") or {}
+    if not _HASH.fullmatch(str(backup.get("sha256") or "")) or receipt["backup_sha256"] != backup["sha256"]:
+        raise CheckpointVerificationError("cleanup backup identity mismatch")
+    return "cleanup_pending" if receipt.get("cleanup_state") == "pending" else "cleaned"
+
+
+def preview(root: Path, backup_root: Path, instance_id: str, *, operation_status: str,
+            agent_id: str | None = None) -> dict[str, Any]:
     """Classify evidence only; never return a deletion-authorized path.
 
     The pinned current checkpoint is mandatory. Even a present backup file
@@ -92,7 +114,7 @@ def preview(root: Path, backup_root: Path, instance_id: str, *, operation_status
     current, actual = _read_json(history / active, _JOURNAL)
     if actual != digest or current.get("phase") != "committed":
         raise ValueError("active checkpoint journal mismatch")
-    _directory(history / active / "runtime.migration-rollback")
+    active_cleanup = _cleanup_status(history / active, current, digest, instance_id, agent_id)
     items = []
     with _open_directory(history) as fd:
         names = sorted(os.listdir(fd))
@@ -111,13 +133,23 @@ def preview(root: Path, backup_root: Path, instance_id: str, *, operation_status
             item["loader_version"] = journal.get("target_loader_version")
             if name == active:
                 item["reason"] = "active_checkpoint"
+                item["payload_state"] = active_cleanup
             elif phase == "recovered":
+                if name != "recovered-" + sha[:24]:
+                    continue
                 item["reason"] = "recovered_migration"
+                failed = entry / "runtime.migration-failed"
+                if _exists(failed):
+                    _directory(failed)
+                    item["payload_state"] = "retained"
+                else:
+                    item["payload_state"] = "unproven_missing"
             elif phase != "committed" or not _ARCHIVE.fullmatch(name) or sha[:24] != name:
                 continue
             else:
-                _directory(entry / "runtime.migration-rollback")
-                item["reason"] = "independent_backup_missing"
+                item["payload_state"] = _cleanup_status(entry, journal, sha, instance_id, agent_id)
+                item["reason"] = ("independent_backup_missing" if item["payload_state"] == "retained"
+                                  else "finalization_receipt_present")
             evidence = journal.get("backup")
             if not isinstance(evidence, dict) or evidence.get("integrity_verified") is not True:
                 continue
@@ -136,7 +168,7 @@ def preview(root: Path, backup_root: Path, instance_id: str, *, operation_status
             if item["reason"] == "independent_backup_missing" and item["backup_present"]:
                 item["reason"] = "independent_backup_requires_verification"
                 item["disposition"] = "review_only"
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, CheckpointVerificationError):
             item["reason"] = "unsafe_or_unreadable_history"
     return {"status": "reviewed", "checkpoint_history_id": active, "histories": items,
             "automatic_deletion": False, "quota_exclusion": False,
