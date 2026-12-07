@@ -325,9 +325,29 @@ def _serverpack_swap_phase(
     import minecraft_serverpack_migration_swap as swap
 
     operation = str(phase or "").strip()
-    if operation not in {"prepare", "switch", "commit", "recover", "archive-committed", "cleanup-finalized"}:
+    if operation not in {"prepare", "switch", "commit", "recover", "archive-committed", "cleanup-finalized", "archive-recovered", "cleanup-recovered"}:
         raise RuntimeError("unsupported Server Pack migration phase")
     paths = _serverpack_migration_paths(spec, config, allow_missing_active=(operation == "recover"))
+    if operation in {"archive-recovered", "cleanup-recovered"}:
+        from hybrid_private_storage import read_service_json
+        from minecraft_serverpack_recovered_cleanup import cleanup_recovered_candidate
+        from minecraft_serverpack_migration_provisioning import _attest_retained_backup
+        from permission_policy import backup_create_lock
+
+        account = pwd.getpwnam(os.environ.get("CAPIVARA_AGENT_RESULT_USER", "capivara-agent"))
+        identity = (account.pw_uid, account.pw_gid)
+        instance_id = spec["instance_id"]
+        recovery = read_service_json(STATE_DIR / "recovery-evidence" / f"{instance_id}.json", identity)
+        if operation == "archive-recovered":
+            return cleanup_recovered_candidate(
+                paths["root"], instance_id=instance_id, agent_id=config.get("agent_id"),
+                recovery=recovery, archive_only=True,
+            )
+        with backup_create_lock(STATE_DIR, instance_id, existing_identity=identity, nonblocking=True):
+            return cleanup_recovered_candidate(
+                paths["root"], instance_id=instance_id, agent_id=config.get("agent_id"),
+                recovery=recovery, attest_backup=_attest_retained_backup,
+            )
     if operation == "cleanup-finalized":
         from hybrid_private_storage import read_service_json
         from minecraft_serverpack_finalization_checkpoint import cleanup_finalized_rollback, cleanup_finalized_staging
@@ -422,7 +442,20 @@ def _serverpack_swap_phase(
         return swap.commit(paths["root"], readiness_passed=True)
     if not paths["journal"].is_file():
         return {"status": "no_swap"}
-    return swap.recover(paths["root"])
+    result = swap.recover(paths["root"])
+    # Record only a fixed candidate identity after proven restoration; the
+    # expensive verification and deletion happen after later reconciliation.
+    if config.get("agent_id") and result.get("status") in {"recovered", "already_recovered"}:
+        try:
+            from minecraft_serverpack_recovered_cleanup import record_recovered_candidate
+            digest = record_recovered_candidate(
+                paths["root"], instance_id=spec["instance_id"], agent_id=config["agent_id"],
+            )
+            if digest:
+                result["cleanup_journal_sha256"] = digest
+        except (OSError, RuntimeError, ValueError) as exc:
+            result["cleanup_pending_reason"] = type(exc).__name__
+    return result
 
 
 def _seed_source(spec: dict[str, Any], working_root: Path, value: Any, label: str) -> Path:

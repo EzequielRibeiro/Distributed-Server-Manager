@@ -209,6 +209,49 @@ def _reconcile_locked(config: dict[str, Any], record: dict[str, Any], normalized
         return _failure(config, latest, exc, drift=drift)
 
 
+def _archive_recovered_metadata(config, normalized):
+    if normalized.get("environment_id") != "minecraft.java.neoforge":
+        return
+    from runtime_operations import read_recovered_migration
+    recovery = read_recovered_migration(normalized["instance_id"])
+    if not isinstance(recovery, dict) or not isinstance(recovery.get("recovery"), dict):
+        return
+    if not recovery["recovery"].get("cleanup_journal_sha256"):
+        return
+    from minecraft_serverpack_recovered_cleanup import archive_due
+    if archive_due(Path(normalized["instance_state_root"]), recovery):
+        receipt = privileged_materialization.minecraft_serverpack_swap_phase(
+            config, normalized, "archive-recovered")
+        if receipt.get("status") != "archived":
+            raise RuntimeError("recovery journal archival not confirmed")
+
+
+def _deferred_recovered_cleanup(config, normalized, result):
+    """Retire a proven failed candidate only after desired state converged.
+
+    The outer runtime_operation still holds the per-instance lock. Cleanup
+    failure is not lifecycle drift and cannot stop or restart the game.
+    """
+    if (result.get("status") != "healthy" or result.get("observed_state") not in {"running", "stopped"}
+            or normalized.get("environment_id") != "minecraft.java.neoforge"):
+        return
+    try:
+        from runtime_operations import read_recovered_migration
+        recovery = read_recovered_migration(normalized["instance_id"])
+        if not isinstance(recovery, dict) or not isinstance(recovery.get("recovery"), dict):
+            return
+        if not recovery["recovery"].get("cleanup_journal_sha256"):
+            return
+        from minecraft_serverpack_recovered_cleanup import cleanup_due
+        if cleanup_due(Path(normalized["instance_state_root"]), recovery):
+            receipt = privileged_materialization.minecraft_serverpack_swap_phase(
+                config, normalized, "cleanup-recovered")
+            result["recovery_cleanup"] = receipt.get("status", "pending")
+    except (OSError, RuntimeError, ValueError, KeyError) as exc:
+        result["recovery_cleanup"] = "pending"
+        result["recovery_cleanup_error"] = type(exc).__name__
+
+
 def reconcile_instance(config: dict[str, Any], instance_id: str, *, force: bool = False) -> dict[str, Any]:
     record = instance_runtime._owned(config, instance_id)
     normalized = validate_runtime_spec(record, expected_agent_id=str(config.get("agent_id") or ""))
@@ -220,7 +263,9 @@ def reconcile_instance(config: dict[str, Any], instance_id: str, *, force: bool 
     limits = runtime_limits(config)
     try:
         with runtime_operation(config, normalized["instance_id"], "reconcile", lock_timeout_seconds=limits.lock_timeout_seconds):
+            _archive_recovered_metadata(config, normalized)
             result = _reconcile_locked(config, record, normalized)
+            _deferred_recovered_cleanup(config, normalized, result)
     except UpdateAdmissionBusy:
         # Expected contention with a game update is not reconciliation drift.
         # Do not rewrite the instance record outside the update's admission.
