@@ -120,7 +120,7 @@ def _validate_receipt(path, *, instance_id, agent_id, digest, plan, loader):
     if not instance_id or not agent_id:
         raise CheckpointVerificationError("archived rollback missing and completion identity unavailable")
     receipt, _ = _json_file(path, trusted_receipt=True)
-    if (receipt.get("schema_version") != 1
+    if (receipt.get("schema_version") not in {1, 2}
             or receipt.get("instance_id") != instance_id or receipt.get("agent_id") != agent_id
             or receipt.get("journal_sha256") != digest or receipt.get("migration_plan_sha256") != plan
             or receipt.get("target_loader_version") != loader
@@ -128,7 +128,28 @@ def _validate_receipt(path, *, instance_id, agent_id, digest, plan, loader):
             or receipt.get("observed_state") not in {"running", "stopped"}
             or not re.fullmatch(r"[a-f0-9]{64}", str(receipt.get("backup_sha256") or ""))):
         raise CheckpointVerificationError("invalid durable finalization receipt")
+    if receipt["schema_version"] == 2:
+        identity = receipt.get("rollback_identity")
+        if (not isinstance(identity, list) or len(identity) != 2
+                or any(type(value) is not int or value < 0 for value in identity)
+                or receipt.get("cleanup_state") not in {"pending", "completed"}):
+            raise CheckpointVerificationError("invalid rollback cleanup identity")
     return receipt
+
+
+def _persist_cleanup_receipt(parent, archive, data):
+    fd, temp = tempfile.mkstemp(prefix=".finalization-receipt-", dir=archive)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            if os.geteuid() == 0:
+                os.fchmod(stream.fileno(), 0o644)
+            json.dump(data, stream, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(Path(temp).name, _RECEIPT, src_dir_fd=parent, dst_dir_fd=parent)
+        os.fsync(parent)
+    finally:
+        Path(temp).unlink(missing_ok=True)
 
 
 def cleanup_finalized_rollback(root, *, operation, provisioning):
@@ -173,29 +194,41 @@ def cleanup_finalized_rollback(root, *, operation, provisioning):
         owner = os.fstat(parent)
         if owner.st_uid != os.geteuid() or owner.st_mode & 0o022:
             raise CheckpointVerificationError("migration archive is outside Agent write custody")
+        try:
+            tree = os.stat(_ROLLBACK, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            tree = None
+        if tree is not None and (not stat.S_ISDIR(tree.st_mode) or tree.st_dev != owner.st_dev):
+            raise CheckpointVerificationError("unsafe rollback cleanup tree")
         if path.exists() or path.is_symlink():
             prior = _validate_receipt(path, instance_id=instance_id, agent_id=agent_id,
                                       digest=digest, plan=plan, loader=loader)
-            if prior != data:
+            if any(prior.get(key) != value for key, value in data.items() if key != "schema_version"):
                 raise CheckpointVerificationError("cleanup receipt refers to another completion")
+            if prior["schema_version"] == 1:
+                if tree is not None:
+                    raise CheckpointVerificationError("legacy cleanup receipt lacks rollback identity")
+                return archive
+            data = prior
+            if data["cleanup_state"] == "completed":
+                if tree is not None:
+                    raise CheckpointVerificationError("rollback reappeared after completed cleanup")
+                return archive
+            if tree is not None and data["rollback_identity"] != [tree.st_dev, tree.st_ino]:
+                raise CheckpointVerificationError("rollback identity changed during cleanup")
         else:
-            fd, temp = tempfile.mkstemp(prefix=".finalization-receipt-", dir=archive)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                    if os.geteuid() == 0:
-                        os.fchmod(stream.fileno(), 0o644)
-                    json.dump(data, stream, sort_keys=True)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(Path(temp).name, _RECEIPT, src_dir_fd=parent, dst_dir_fd=parent)
-                os.fsync(parent)
-            finally:
-                Path(temp).unlink(missing_ok=True)
-        try:
-            os.stat(_ROLLBACK, dir_fd=parent, follow_symlinks=False)
-        except FileNotFoundError:
-            return archive
-        _remove_managed_tree(parent, archive / _ROLLBACK)
+            if tree is None:
+                raise CheckpointVerificationError("rollback missing before cleanup admission")
+            data.update(schema_version=2, rollback_identity=[tree.st_dev, tree.st_ino],
+                        cleanup_state="pending")
+            _persist_cleanup_receipt(parent, archive, data)
+        if tree is not None:
+            current = os.stat(_ROLLBACK, dir_fd=parent, follow_symlinks=False)
+            if not os.path.samestat(current, tree):
+                raise CheckpointVerificationError("rollback identity changed before removal")
+            _remove_managed_tree(parent, archive / _ROLLBACK)
+        data["cleanup_state"] = "completed"
+        _persist_cleanup_receipt(parent, archive, data)
     return archive
 
 

@@ -95,9 +95,29 @@ class CheckpointTest(unittest.TestCase):
    with self.assertRaisesRegex(OSError,"interrupted"):
     checkpoint.cleanup_finalized_rollback(self.root,operation=operation,provisioning=provisioning)
   self.assertTrue(rollback.is_dir())
+  previous=archive/"original-rollback"
+  rollback.rename(previous)
+  rollback.mkdir()
+  (rollback/"replacement").write_text("keep")
+  with self.assertRaisesRegex(checkpoint.CheckpointVerificationError,"identity changed"):
+   checkpoint.cleanup_finalized_rollback(self.root,operation=operation,provisioning=provisioning)
+  self.assertTrue((rollback/"replacement").exists())
+  (rollback/"replacement").unlink()
+  rollback.rmdir()
+  previous.rename(rollback)
   for _ in range(2):
    checkpoint.cleanup_finalized_rollback(self.root,operation=operation,provisioning=provisioning)
   self.assertFalse(rollback.exists())
+  receipt=json.loads((archive/"minecraft-serverpack-finalization-receipt.json").read_text())
+  self.assertEqual(receipt["schema_version"],2)
+  self.assertEqual(receipt["cleanup_state"],"completed")
+  rollback.mkdir()
+  (rollback/"new-world").write_text("must survive")
+  with self.assertRaisesRegex(checkpoint.CheckpointVerificationError,"reappeared"):
+   checkpoint.cleanup_finalized_rollback(self.root,operation=operation,provisioning=provisioning)
+  self.assertTrue((rollback/"new-world").exists())
+  (rollback/"new-world").unlink()
+  rollback.rmdir()
   self.assertEqual(checkpoint.discover_committed_checkpoint(
       self.root,plan_sha256=PLAN,loader_version=LOADER,instance_id="mc",agent_id="agent")["sha256"],self.digest)
   with self.assertRaises(checkpoint.CheckpointVerificationError):
