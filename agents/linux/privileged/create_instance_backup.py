@@ -28,7 +28,9 @@ if str(INSTALL_ROOT / "privileged") not in sys.path:
     sys.path.insert(0, str(INSTALL_ROOT / "privileged"))
 
 import backup_client
-from hybrid_private_storage import read_service_json, service_directory, service_identity, validate_source
+from hybrid_private_storage import (
+    STORAGE_OBSERVATION_SECONDS, read_service_json, service_directory, service_identity, validate_source,
+)
 from game_update_admission import operation_gate
 from game_update_admission import require_delegated_update
 from game_uptime_privileged_admission import (
@@ -172,7 +174,7 @@ def run(command_id: str) -> dict[str, Any]:
         root = validate_source(config, record, instance_id)
         from backup_storage_accounting import measure_instance_storage
         import time
-        storage = measure_instance_storage(root, deadline=time.monotonic() + 2)
+        storage = measure_instance_storage(root, deadline=time.monotonic() + STORAGE_OBSERVATION_SECONDS)
         with service_directory(REQUEST_ROOT, identity) as parent:
             result = {"status": "completed", "action": action, "command_id": command_id,
                       "instance_id": instance_id, "agent_id": agent_id,

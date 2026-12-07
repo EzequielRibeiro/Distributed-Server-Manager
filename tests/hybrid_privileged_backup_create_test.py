@@ -185,6 +185,10 @@ def test_private_measurement_receipt_binding(tmp_path, monkeypatch):
         payload = json.loads(request.read_text())
         assert set(payload) == {"schema_version", "kind", "action", "instance_id", "agent_id", "command_id"}
         assert payload["action"] == "storage_usage"
+        from hybrid_private_storage import STORAGE_OBSERVATION_SECONDS, STORAGE_REQUEST_TIMEOUT_SECONDS
+        assert STORAGE_OBSERVATION_SECONDS >= 20
+        assert kwargs["timeout"] == STORAGE_REQUEST_TIMEOUT_SECONDS
+        assert STORAGE_REQUEST_TIMEOUT_SECONDS > STORAGE_OBSERVATION_SECONDS
         payload.update(status="completed", operation={"used_bytes": 123})
         if mismatch:
             payload["instance_id"] = "other"

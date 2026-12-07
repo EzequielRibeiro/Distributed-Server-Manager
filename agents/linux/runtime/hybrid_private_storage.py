@@ -15,6 +15,11 @@ import pwd
 from permission_policy import _open_directory, installed_permission_identity
 from storage_pools import resolve_storage_pool
 
+# A bounded inventory of a real modpack may exceed two seconds. Keep the
+# client wait above the helper budget, including systemd start overhead.
+STORAGE_OBSERVATION_SECONDS = 30
+STORAGE_REQUEST_TIMEOUT_SECONDS = STORAGE_OBSERVATION_SECONDS + 10
+
 
 @contextmanager
 def service_directory(path, identity):
@@ -173,7 +178,7 @@ def request_storage_usage(config, record, state, *, breakdown=False):
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 json.dump(payload, stream)
         finished = subprocess.run(["systemctl", "start", template.format(command_id=command_id),
-                                   "--no-pager"], capture_output=True, check=False, timeout=8)
+                                   "--no-pager"], capture_output=True, check=False, timeout=STORAGE_REQUEST_TIMEOUT_SECONDS)
         if finished.returncode:
             return None
         receipt = read_service_json(result, (os.geteuid(), os.getegid()))
