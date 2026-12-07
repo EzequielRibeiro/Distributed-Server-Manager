@@ -261,13 +261,18 @@ def _managed_directory_kind(root, path):
             and len(path.parent.name) == 24
             and all(c in "0123456789abcdef" for c in path.parent.name)):
         return "recovery"
+    if (name.startswith(".dsm/migration-history/") and name.count("/") == 3
+            and path.name == "runtime.migration-failed" and path.parent.name.startswith("recovered-")
+            and len(path.parent.name) == 34
+            and all(c in "0123456789abcdef" for c in path.parent.name[10:])):
+        return "recovery"
     return None
 
 
 _MARKER = ".capivara-managed-storage-"
 
 
-def stamp_managed_storage(root, path, *, transaction=None):
+def stamp_managed_storage(root, path, *, transaction=None, verified_before_ns=None):
     from permission_policy import _open_directory
 
     root, path = Path(root), Path(path)
@@ -277,9 +282,12 @@ def stamp_managed_storage(root, path, *, transaction=None):
     with (_open_directory(root) as root_fd, _open_directory(path.parent) as fd,
           _open_directory(path) as tree_fd):
         root_info, info = os.fstat(root_fd), os.fstat(tree_fd)
+        issued = time.time_ns() if verified_before_ns is None else verified_before_ns
+        if (type(issued) is not int or not 0 < issued <= time.time_ns() or info.st_ctime_ns > issued):
+            raise PermissionError("managed storage changed after verification")
         receipt = {"kind": kind, "path": path.relative_to(root).as_posix(),
                    "root": [root_info.st_dev, root_info.st_ino], "tree": [info.st_dev, info.st_ino],
-                   "issued_ns": time.time_ns(), "transaction": transaction}
+                   "issued_ns": issued, "transaction": transaction}
         scratch_fd, scratch = tempfile.mkstemp(prefix=".managed-storage-", dir=f"/proc/self/fd/{fd}")
         try:
             with os.fdopen(scratch_fd, "w", encoding="utf-8") as output:

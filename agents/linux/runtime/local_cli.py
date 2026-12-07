@@ -532,6 +532,12 @@ def _parser() -> argparse.ArgumentParser:
         item = instance_sub.add_parser(name)
         item.add_argument("instance_id")
         item.add_argument("--json", action="store_true", dest="as_json")
+    legacy = instance_sub.add_parser("admit-legacy-recovery")
+    legacy.add_argument("instance_id")
+    legacy.add_argument("--confirm", required=True)
+    legacy.add_argument("--journal-sha256", required=True)
+    legacy.add_argument("--tree-sha256", required=True)
+    legacy.add_argument("--json", action="store_true", dest="as_json")
     recovery = instance_sub.add_parser("recover-serverpack")
     recovery.add_argument("instance_id")
     recovery.add_argument("--confirm", required=True, help="Repeat the exact instance ID")
@@ -622,6 +628,16 @@ def main(argv: list[str] | None = None) -> int:
                 payload = {"instances": local_instances(config)}
             elif args.instance_action == "status":
                 payload = instance_status(config, args.instance_id)
+            elif args.instance_action == "admit-legacy-recovery":
+                if os.geteuid() != 0:
+                    raise PermissionError("legacy recovery classification requires root")
+                if args.confirm != args.instance_id:
+                    raise ValueError("confirmation must exactly match the instance ID")
+                from minecraft_serverpack_legacy_admission import admit_registered_history
+                payload = admit_registered_history(
+                    config, args.instance_id, journal_sha256=args.journal_sha256,
+                    tree_sha256=args.tree_sha256,
+                )
             elif args.instance_action == "recover-serverpack":
                 if os.geteuid() != 0:
                     raise PermissionError("local Server Pack recovery requires root (sudo cap)")
