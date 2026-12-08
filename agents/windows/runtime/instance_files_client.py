@@ -77,16 +77,39 @@ def _quota(root,policy,added,replacing=None):
  if projected>limit:raise OSError(f"storage quota exceeded: {projected} > {limit}")
 def _entry(root,p):
  s=p.stat();return {"name":p.name,"path":p.relative_to(root).as_posix(),"directory":p.is_dir(),"size":None if p.is_dir() else s.st_size,"modified_at":int(s.st_mtime),"editable":p.is_file() and p.suffix.lower() in EDITABLE_SUFFIXES and s.st_size<=2*1024*1024}
+def _page_listing(result, payload):
+    """Opt-in v1 pagination; legacy callers still receive the complete list."""
+    if not payload or "list_version" not in payload:
+        return result
+    if type(payload["list_version"]) is not int or payload["list_version"] != 1:
+        raise ValueError("unsupported directory listing version")
+    offset = payload.get("offset", 0)
+    limit = payload.get("limit", 100)
+    if type(offset) is not int or not 0 <= offset <= 2147483647:
+        raise ValueError("invalid directory listing offset")
+    if type(limit) is not int or not 1 <= limit <= 200:
+        raise ValueError("invalid directory listing limit")
+    entries = result["entries"]
+    total = len(entries)
+    offset = min(offset, ((total - 1) // limit) * limit if total else 0)
+    end = min(offset + limit, total)
+    return {**result, "entries": entries[offset:end], "pagination": {
+        "version": 1, "offset": offset, "limit": limit, "total": total,
+        "next_offset": end if end < total else None,
+        "previous_offset": max(0, offset - limit) if offset else None,
+    }}
+
+
 def _list(root,path,policy):
  d=_resolve(root,path)
  if not d.is_dir():raise ValueError("path is not a directory")
  out=[]
- for p in sorted(d.iterdir(),key=lambda x:(not x.is_dir(),x.name.lower())):
+ for p in sorted(d.iterdir(),key=lambda x:(not x.is_dir(),x.name.lower(),x.name)):
   if p.is_symlink():continue
   try:_guard(p.relative_to(root),policy)
   except PermissionError:continue
   out.append(_entry(root,p))
- return {"path":d.relative_to(root).as_posix() or ".","entries":out,"usage_bytes":_usage(root),"limit_bytes":_limit(policy)}
+ return {"path":d.relative_to(root).as_posix() or ".","entries":out,"usage_bytes":None,"limit_bytes":_limit(policy)}
 def _read_text(root,path,policy):
  p=_resolve(root,path);rel=p.relative_to(root);_guard(rel,policy)
  if not p.is_file() or p.suffix.lower() not in EDITABLE_SUFFIXES:raise ValueError("file is not editable text")
@@ -189,7 +212,7 @@ def execute(config,command):
   if isinstance(supplied.get("fields"),dict) and supplied.get("fields"):surface_spec["catalog_server_settings"]=supplied
   elif not isinstance(declaration.get("fields"),dict) or not declaration.get("fields"):surface_spec["catalog_server_settings"]=supplied
   return observed_surface(surface_spec)
- if action=="list":return _list(root,path,policy)
+ if action=="list":return _page_listing(_list(root,path,policy),payload)
  if action=="usage":return {"usage_bytes":_usage(root),"limit_bytes":_limit(policy)}
  if action=="read_text":return _read_text(root,path,policy)
  if action=="write_text":return _write_text(root,path,payload,policy)

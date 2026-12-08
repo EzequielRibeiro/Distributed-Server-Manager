@@ -206,6 +206,29 @@ def _entry(root: Path, path: Path) -> dict[str, Any]:
     }
 
 
+def _page_listing(result, payload):
+    """Opt-in v1 pagination; legacy callers still receive the complete list."""
+    if not payload or "list_version" not in payload:
+        return result
+    if type(payload["list_version"]) is not int or payload["list_version"] != 1:
+        raise ValueError("unsupported directory listing version")
+    offset = payload.get("offset", 0)
+    limit = payload.get("limit", 100)
+    if type(offset) is not int or not 0 <= offset <= 2147483647:
+        raise ValueError("invalid directory listing offset")
+    if type(limit) is not int or not 1 <= limit <= 200:
+        raise ValueError("invalid directory listing limit")
+    entries = result["entries"]
+    total = len(entries)
+    offset = min(offset, ((total - 1) // limit) * limit if total else 0)
+    end = min(offset + limit, total)
+    return {**result, "entries": entries[offset:end], "pagination": {
+        "version": 1, "offset": offset, "limit": limit, "total": total,
+        "next_offset": end if end < total else None,
+        "previous_offset": max(0, offset - limit) if offset else None,
+    }}
+
+
 def _list(root: Path, path_value: Any, policy: dict[str, Any]) -> dict[str, Any]:
     directory = _resolve(root, path_value)
     _guard_path_policy(directory.relative_to(root), policy)
@@ -217,7 +240,7 @@ def _list(root: Path, path_value: Any, policy: dict[str, Any]) -> dict[str, Any]
         else directory.iterdir()
     )
     entries = []
-    for child in sorted(children, key=lambda p: (not p.is_dir(), p.name.lower())):
+    for child in sorted(children, key=lambda p: (not p.is_dir(), p.name.lower(), p.name)):
         if child.is_symlink(): continue
         rel = child.relative_to(root)
         try: _guard_path_policy(rel, policy)
@@ -413,7 +436,7 @@ def execute(config: dict[str, Any], command: dict[str, Any]) -> dict[str, Any]:
         return observed_surface(surface_spec)
     if action == "list":
         try:
-            return _list(root, path, policy)
+            return _page_listing(_list(root, path, policy), payload)
         except PermissionError:
             if not policy.get("_restricted_dayz_root"):
                 raise
@@ -425,7 +448,7 @@ def execute(config: dict[str, Any], command: dict[str, Any]) -> dict[str, Any]:
             from privileged_materialization import prepare_dayz_customer_read_access
             prepare_dayz_customer_read_access(config, record, relative.as_posix())
             # Exactly one retry. Never mask a persistent denial or run a loop.
-            return _list(root, path, policy)
+            return _page_listing(_list(root, path, policy), payload)
     if action == "usage": return {"usage_bytes": _usage(root, policy), "limit_bytes": _quota(policy)}
     if action == "read_text": return _read_text(root, path, policy)
     if action == "write_text": return _write_text(root, path, payload, policy)
