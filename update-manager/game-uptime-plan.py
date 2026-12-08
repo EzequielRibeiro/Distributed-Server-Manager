@@ -317,8 +317,9 @@ def _reconcile_signed_baseline(installed, actual, baseline, target, overrides):
             category = "reviewed_local_configuration"
         elif old is None and (name.startswith("backups/") or name in _LOCAL_DATA):
             category = "preserved_data"
-        elif (old is not None and digest == old[1] and name.endswith(".sh")
-              and old[0] == 0o644 and mode in (0o744, 0o745, 0o754, 0o755)):
+        elif (old is not None and digest == old[1] and (name.endswith(".sh") or name == "bin/cap")
+              and (old[0] & ~0o111) == (mode & ~0o111) == 0o644
+              and old[0] & mode == old[0]):
             category = "installer_execute_mode"
         elif (old is None and _verified_cache(installed, name, actual, baseline, target)):
             category = "verified_unchanged_python_cache"

@@ -644,18 +644,22 @@ def _heartbeat_ok_since(
 
 
 def _restart_agent(expected_agent_id: str) -> None:
-    checkpoint = _log_checkpoint()
-    completed = subprocess.run(
-        ["systemctl", "restart", "capivara-agent.service"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
-    )
-    if completed.returncode != 0:
-        raise RuntimeError(
-            (completed.stderr or completed.stdout or "Agent restart failed")[:2000]
+    # Take the checkpoint after the old process has stopped so a final
+    # heartbeat from that process cannot satisfy readiness for its successor.
+    for action in ("stop", "start"):
+        if action == "start":
+            checkpoint = _log_checkpoint()
+        completed = subprocess.run(
+            ["systemctl", action, "capivara-agent.service"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
         )
+        if completed.returncode != 0:
+            raise RuntimeError(
+                (completed.stderr or completed.stdout or f"Agent {action} failed")[:2000]
+            )
     deadline = time.monotonic() + 45.0
     observed_active = False
     while time.monotonic() < deadline:
@@ -749,6 +753,7 @@ def apply_request() -> int:
             _daemon_reload()
             _set_uninstall_watch(True)
             _set_console_reader(True)
+            subprocess.run(["systemctl", "restart", CONSOLE_READER_UNIT], check=True, timeout=30)
             _reconcile_runtime_identity()
             _reconcile_cli()
             _validate_installed(plain, manifest, mapping)
@@ -776,14 +781,7 @@ def apply_request() -> int:
                 rollback_step("restore uninstall watch", lambda: _set_uninstall_watch(True))
             if console_reader_was_enabled:
                 rollback_step("restore console reader", lambda: _set_console_reader(True))
-            try:
-                subprocess.run(
-                    ["systemctl", "restart", "capivara-agent.service"],
-                    check=False,
-                    timeout=30,
-                )
-            except (OSError, subprocess.SubprocessError) as rollback_error:
-                rollback_errors.append(f"Agent restart: {rollback_error}")
+            rollback_step("Agent recovery", lambda: _restart_agent(expected_agent_id))
             if rollback_errors:
                 raise RuntimeError(
                     f"{update_error}; rollback incomplete: " + "; ".join(rollback_errors)

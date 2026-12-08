@@ -28,6 +28,9 @@ LOCAL_ID = TRUST_DIR / "agent-session-id"
 LIBEXEC = Path("/usr/local/libexec/capivara-dsm-928-agent")
 REMOTE_SCRIPT = LIBEXEC / "game_uptime_ssh_transport.py"
 REMOTE_COMMAND = ("/usr/bin/python3 -I -S " + str(REMOTE_SCRIPT) + " --serve")
+BOOTSTRAP_COMMAND = ("/usr/bin/python3 -I -S -B "
+                     "/usr/local/libexec/capivara-dsm-928-bootstrap/update-manager/"
+                     "game-uptime-bootstrap.py witness agent")
 MODULES = (
     "game_uptime_ssh_transport.py", "game_uptime_hold_coordinator.py",
     "game_uptime_maintenance_hold.py", "game_uptime_transaction_binding.py",
@@ -124,7 +127,7 @@ def _endpoint_inventory(raw: bytes, expected_agent_ids: list[str]) -> dict:
         raise SSHTransportBlocked("invalid_ssh_inventory") from exc
 
 
-def _ssh_argv(agent, endpoint, known_hosts, identity):
+def _ssh_argv(agent, endpoint, known_hosts, identity, *, bootstrap=False):
     """No user config, agent forwarding, password fallback or host-key discovery."""
     options = {
         "BatchMode": "yes", "IdentitiesOnly": "yes", "IdentityAgent": "none",
@@ -146,15 +149,15 @@ def _ssh_argv(agent, endpoint, known_hosts, identity):
     for name, value in options.items():
         argv.extend(("-o", name + "=" + value))
     argv.extend(("-p", str(endpoint["port"]), "-l", "root", "--",
-                 endpoint["host"], REMOTE_COMMAND))
+                 endpoint["host"], BOOTSTRAP_COMMAND if bootstrap else REMOTE_COMMAND))
     return argv
 
 
 @contextlib.contextmanager
-def _open_ssh_session(agent, endpoint, known_hosts, identity):
+def _open_ssh_session(agent, endpoint, known_hosts, identity, *, bootstrap=False):
     from game_uptime_hold_coordinator import _session_read, _session_bytes
     proc = subprocess.Popen(
-        _ssh_argv(agent, endpoint, known_hosts, identity),
+        _ssh_argv(agent, endpoint, known_hosts, identity, bootstrap=bootstrap),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         bufsize=0, close_fds=True, start_new_session=True,
         env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C"})
@@ -164,7 +167,7 @@ def _open_ssh_session(agent, endpoint, known_hosts, identity):
         # before allowing any PREPARE message to leave the Controller.
         hello = _session_read(proc.stdout.fileno(), time.monotonic() + 10)
         if _session_bytes(hello) != _session_bytes({
-                "protocol": "dsm928-ssh-agent-session-v1",
+                "protocol": ("dsm928-bootstrap-witness-v1" if bootstrap else "dsm928-ssh-agent-session-v1"),
                 "status": "authenticated_endpoint_ready", "agent_id": agent,
                 "live_no_drain_authorized": False}):
             raise SSHTransportBlocked("ssh_agent_identity_mismatch")
@@ -187,16 +190,16 @@ def _open_ssh_session(agent, endpoint, known_hosts, identity):
 
 
 @contextlib.contextmanager
-def _pinned_ssh_openers(expected_agent_ids):
+def _pinned_ssh_openers(expected_agent_ids, *, bootstrap=False):
     """Shared trust validation for probe and retained transaction sessions."""
     if os.geteuid() != 0:
         raise SSHTransportBlocked("root_ssh_coordinator_required")
     for folder in (Path("/etc"), TRUST_DIR):
         _root_directory(folder)
-    endpoints = _endpoint_inventory(
-        _root_file(ENDPOINTS, 65536), expected_agent_ids)
-    # Never log or export the dedicated private key.
-    _root_file(IDENTITY_KEY, 16384)
+    endpoints_path = TRUST_DIR / "bootstrap-agent-endpoints.json" if bootstrap else ENDPOINTS
+    identity = TRUST_DIR / "bootstrap-agent-ssh-key" if bootstrap else IDENTITY_KEY
+    endpoints = _endpoint_inventory(_root_file(endpoints_path, 65536), expected_agent_ids)
+    _root_file(identity, 16384)
     with tempfile.TemporaryDirectory(prefix="dsm928-ssh-host-pins-") as tmp:
         known = Path(tmp) / "known_hosts"
         known.write_text("".join("dsm928-" + agent + " " + entry["host_key"] + "\n"
@@ -204,7 +207,7 @@ def _pinned_ssh_openers(expected_agent_ids):
                          encoding="ascii")
         known.chmod(0o600)
         openers = {agent: (lambda a=agent, e=entry:
-                           _open_ssh_session(a, e, known, IDENTITY_KEY))
+                           _open_ssh_session(a, e, known, identity, bootstrap=bootstrap))
                    for agent, entry in endpoints.items()}
         yield openers
 
@@ -213,7 +216,8 @@ def _pinned_ssh_openers(expected_agent_ids):
 def retain_ssh_agent_sessions(*, transaction_id, release_sha256, issued_at,
                               expires_at, expected_agent_ids,
                               local_hybrid_agent_id=None,
-                              recover_existing=False, operator_reviewed=False):
+                              recover_existing=False, operator_reviewed=False,
+                              reconcile_partial=False, ack_writer=None):
     """Root-only transport adapter; preserve full scope on every remote host.
 
     A Hybrid partition is admitted only against the independently pinned
@@ -245,10 +249,13 @@ def retain_ssh_agent_sessions(*, transaction_id, release_sha256, issued_at,
                 expected_agent_ids=expected_agent_ids,
                 local_hybrid_agent_id=local_hybrid_agent_id,
                 session_openers=openers, recover_existing=recover_existing,
-                operator_reviewed=operator_reviewed) as receipt:
+                operator_reviewed=operator_reviewed,
+                reconcile_partial=reconcile_partial,
+                ack_writer=ack_writer) as receipt:
             yield {**receipt, "ssh_host_keys_authenticated": True,
                    "ssh_remote_agent_id_matched": True,
-                   "remote_agents_acked": False,
+                   "remote_agents_acked": receipt.get("remote_agents_acked") is True,
+                   "external_jobs_acked": receipt.get("external_jobs_acked") is True,
                    "live_no_drain_authorized": False}
 
 

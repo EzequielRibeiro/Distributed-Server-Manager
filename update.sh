@@ -110,6 +110,16 @@ PRESERVED_TREES=(
     # In-flight artifact uploads must survive the atomic release swap.
     "runtime/artifact-transfers"
 )
+COPIED_DURABLE_TREES=(
+    "config"
+    "data"
+    "logs"
+    "backups"
+    "custom"
+    ".local"
+    ".steam"
+    "runtime/state"
+)
 ACTIVE_SERVICES=()
 STOP_SERVICES=()
 RESTORE_SERVICES=()
@@ -135,6 +145,10 @@ Options:
   --allow-same-version  Allow reinstalling the currently installed version.
   --allow-downgrade     Allow installing an older version.
   --no-backup           Skip the pre-update backup. Automatic rollback will not be available.
+
+PostgreSQL recovery across multiple object owners:
+  DSM_DATABASE_RECOVERY_USER           Separate maintenance superuser for backup, scratch proof and rollback.
+  DSM_DATABASE_RECOVERY_PASSWORD_FILE  Password file for that login, when required.
   --no-drain            Read-only safety preflight; update remains blocked (exit 2).
   --no-drain-execute    Explicit audited transaction path; blocked until operational admission is proven.
   --no-drain-report     Read-only no-drain blockers; NEVER runs an update (exit 2).
@@ -543,13 +557,13 @@ create_backup() {
     if command -v pv >/dev/null 2>&1
     then
         echo "Progresso detalhado habilitado por pv | Detailed progress enabled by pv."
-        tar -cf - "${BACKUP_EXCLUDES[@]}" -C "${INSTALL_PARENT}" "${INSTALL_NAME}" \
+        tar --acls --xattrs --selinux -cf - "${BACKUP_EXCLUDES[@]}" -C "${INSTALL_PARENT}" "${INSTALL_NAME}" \
             | pv --force --size "${INSTALL_BYTES}" --progress --timer --eta --rate --bytes \
             | gzip -c >"${BACKUP_PART}"
     else
         echo "pv não encontrado; exibindo progresso por tempo e bytes gravados."
         echo "pv not found; showing elapsed time and bytes written."
-        tar -czf "${BACKUP_PART}" "${BACKUP_EXCLUDES[@]}" -C "${INSTALL_PARENT}" "${INSTALL_NAME}" &
+        tar --acls --xattrs --selinux -czf "${BACKUP_PART}" "${BACKUP_EXCLUDES[@]}" -C "${INSTALL_PARENT}" "${INSTALL_NAME}" &
         BACKUP_PROCESS_PID=$!
         wait_with_progress "${BACKUP_PROCESS_PID}" "Compactando backup | Compressing backup" "${BACKUP_PART}"
         BACKUP_PROCESS_PID=""
@@ -677,6 +691,42 @@ prune_update_backups() {
 }
 
 
+# Use the separate maintenance identity only for PostgreSQL snapshots and recovery.
+run_update_database_recovery_command() (
+    local MANAGER="$1" ACTION="$2"
+    shift 2
+    local -a OPTIONS=()
+    if [[ "${DSM_DATABASE_DRIVER}" == "postgresql" ]]; then
+        if [[ -z "${DSM_DATABASE_RECOVERY_USER:-}" \
+            || "${DSM_DATABASE_RECOVERY_USER}" == "${DSM_DATABASE_USER:-}" ]]; then
+            echo "PostgreSQL recovery requires a separate maintenance login." >&2
+            return 1
+        fi
+        if [[ "${ACTION}" == "verify-recovery" ]]; then
+            OPTIONS+=(--application-user "${DSM_DATABASE_USER:-}")
+        elif [[ "${ACTION}" == "restore" ]]; then
+            OPTIONS+=(--preserve-ownership)
+        fi
+        export DSM_DATABASE_USER="${DSM_DATABASE_RECOVERY_USER}"
+        export DSM_DATABASE_PASSWORD_FILE="${DSM_DATABASE_RECOVERY_PASSWORD_FILE:-}"
+        unset PGPASSWORD PGOPTIONS
+    fi
+    if [[ "${ACTION}" == "restore" ]]; then
+        OPTIONS+=(--confirm-restore)
+    fi
+    umask 077
+    python3 "${MANAGER}" --root "${INSTALL_DIR}" "${ACTION}" "${OPTIONS[@]}" "$@"
+)
+
+verify_database_recovery_admission() {
+    [[ "${DSM_DATABASE_DRIVER}" == "postgresql" ]] || return 0
+    if [[ "${NO_BACKUP}" -eq 1 ]]; then
+        echo "PostgreSQL updates require a verified recovery backup." >&2
+        return 1
+    fi
+    run_update_database_recovery_command "${NEW_SRC}/database/manager.py" verify-recovery
+}
+
 create_database_backup() {
     [[ "${DSM_DATABASE_DRIVER:-sqlite}" != "sqlite" ]] || return 0
     local MANAGER="${NEW_SRC}/database/manager.py"
@@ -686,20 +736,24 @@ create_database_backup() {
     [[ -f "${MANAGER}" ]] \
         || { echo "Gerenciador multi-database ausente: ${MANAGER}" >&2; return 1; }
     echo "Criando backup consistente do banco ${DSM_DATABASE_DRIVER}..."
-    python3 "${MANAGER}" --root "${INSTALL_DIR}" \
-        backup "${DATABASE_BACKUP_FILE}"
-    chmod 0600 -- "${DATABASE_BACKUP_FILE}"
+    run_update_database_recovery_command "${MANAGER}" backup "${DATABASE_BACKUP_FILE}" || return 1
+    chmod 0600 -- "${DATABASE_BACKUP_FILE}" || return 1
+    if [[ "${DSM_DATABASE_DRIVER}" == "postgresql" ]]; then
+        run_update_database_recovery_command "${MANAGER}" verify-recovery "${DATABASE_BACKUP_FILE}" || return 1
+    fi
 }
 
 restore_database_backup() {
-    [[ -n "${DATABASE_BACKUP_FILE}" \
-        && -f "${DATABASE_BACKUP_FILE}" ]] || return 0
-    local MANAGER="${INSTALL_DIR}/database/manager.py"
+    [[ -n "${DATABASE_BACKUP_FILE}" ]] || return 0
+    [[ -f "${DATABASE_BACKUP_FILE}" ]] || {
+        echo "Backup do banco ausente: ${DATABASE_BACKUP_FILE}" >&2
+        return 1
+    }
+    local MANAGER="${NEW_SRC}/database/manager.py"
     [[ -f "${MANAGER}" ]] \
         || { echo "Gerenciador para restauração ausente: ${MANAGER}" >&2; return 1; }
     echo "Restaurando banco ${DSM_DATABASE_DRIVER} antes do rollback de arquivos..."
-    python3 "${MANAGER}" --root "${INSTALL_DIR}" \
-        restore "${DATABASE_BACKUP_FILE}" --confirm-restore
+    run_update_database_recovery_command "${MANAGER}" restore "${DATABASE_BACKUP_FILE}"
 }
 
 # =============================================================
@@ -893,14 +947,32 @@ run_no_drain_disposable_transaction() {
 # Drenagem automática de instâncias gerenciadas
 # Automatic managed game-instance drain
 # =============================================================
+update_systemctl() {
+    local LIMIT=15 STATUS
+    case "$1" in
+        start|stop|disable) LIMIT=60 ;;
+        daemon-reload) LIMIT=30 ;;
+    esac
+    timeout --kill-after=2s "${LIMIT}s" systemctl "$@" && return 0
+    STATUS=$?
+    case "${STATUS}:$1" in
+        124:*|137:*) echo "[ERROR] systemctl timed out: $*" >&2 ;;
+        *:show|*:list-units) echo "[ERROR] Inconclusive systemd query (exit ${STATUS}): $*" >&2 ;;
+        *) echo "[ERROR] systemctl failed (exit ${STATUS}): $*" >&2 ;;
+    esac
+    return "${STATUS}"
+}
+
 capture_game_instance_state()
 {
     local UNIT
-    local ACTIVE_STATE
+    local ACTIVE_STATE INVENTORY PROPERTIES
 
     ACTIVE_GAME_UNITS=()
+    INVENTORY="$(update_systemctl list-units --type=service --all --no-legend --plain \
+        'capivara-instance-*.service')" || return 1
 
-    while IFS= read -r UNIT
+    while read -r UNIT _
     do
         [[ -n "${UNIT}" ]] || continue
         case "${UNIT}" in
@@ -911,16 +983,18 @@ capture_game_instance_state()
                 ;;
         esac
 
-        ACTIVE_STATE="$(systemctl show "${UNIT}" --property=ActiveState --value 2>/dev/null || true)"
+        PROPERTIES="$(update_systemctl show "${UNIT}" --property=LoadState,ActiveState)" || return 1
+        if ! grep -qx 'LoadState=loaded' <<<"${PROPERTIES}"; then
+            echo "[ERROR] Inconclusive instance inventory: ${UNIT}: ${PROPERTIES}" >&2
+            return 1
+        fi
+        ACTIVE_STATE="$(sed -n 's/^ActiveState=//p' <<<"${PROPERTIES}")"
         case "${ACTIVE_STATE}" in
-            active|activating)
-                ACTIVE_GAME_UNITS+=("${UNIT}")
-                ;;
+            active|activating|reloading) ACTIVE_GAME_UNITS+=("${UNIT}") ;;
+            inactive|failed) ;;
+            *) echo "[ERROR] Inconclusive instance state: ${UNIT} (${ACTIVE_STATE})" >&2; return 1 ;;
         esac
-    done < <(
-        systemctl list-units             --type=service             --all             --no-legend             --plain             'capivara-instance-*.service' 2>/dev/null |
-        awk '{print $1}'
-    )
+    done <<<"${INVENTORY}"
 
     echo
     echo "Instâncias gerenciadas ativas | Managed active instances: ${#ACTIVE_GAME_UNITS[@]}"
@@ -931,58 +1005,80 @@ capture_game_instance_state()
 }
 
 
-wait_for_game_instance_inactive()
-{
-    local UNIT="${1:?unit required}"
+wait_for_game_instance_state() {
+    local UNIT="${1:?unit required}" TARGET="$2"
     local DEADLINE=$((SECONDS + GAME_INSTANCE_TIMEOUT))
+    local PROPERTIES STATUS
 
-    while systemctl is-active --quiet "${UNIT}" 2>/dev/null
-    do
-        if (( SECONDS >= DEADLINE ))
+    while true; do
+        if PROPERTIES="$(update_systemctl show "${UNIT}" --property=LoadState,ActiveState,SubState,MainPID)"; then
+            :
+        else
+            STATUS=$?
+            (( STATUS == 124 || STATUS == 137 )) && return 124
+            return 2
+        fi
+        if ! grep -qx 'LoadState=loaded' <<<"${PROPERTIES}" \
+            || ! grep -Eq '^ActiveState=(active|inactive|activating|deactivating|reloading|failed)$' <<<"${PROPERTIES}" \
+            || ! grep -Eq '^MainPID=[0-9]+$' <<<"${PROPERTIES}"
         then
-            echo "[ERROR] Timeout parando instância | stopping instance: ${UNIT}" >&2
+            echo "[ERROR] Inconclusive systemd properties for ${UNIT}: ${PROPERTIES}" >&2
+            return 2
+        fi
+        if grep -qx 'ActiveState=failed' <<<"${PROPERTIES}"; then
+            echo "[ERROR] Instance execution failed: ${UNIT}" >&2
             return 1
+        fi
+        if [[ "${TARGET}" == inactive ]]; then
+            if grep -qx 'ActiveState=inactive' <<<"${PROPERTIES}" \
+                && grep -qx 'MainPID=0' <<<"${PROPERTIES}"; then
+                return 0
+            fi
+        elif grep -qx 'ActiveState=active' <<<"${PROPERTIES}" \
+            && grep -qx 'SubState=running' <<<"${PROPERTIES}" \
+            && grep -Eq '^MainPID=[1-9][0-9]*$' <<<"${PROPERTIES}"; then
+            return 0
+        fi
+        if (( SECONDS >= DEADLINE )); then
+            echo "[ERROR] Timeout waiting for ${UNIT} to become ${TARGET}: ${PROPERTIES}" >&2
+            return 124
         fi
         sleep 1
     done
 }
 
-
-wait_for_game_instance_active()
-{
-    local UNIT="${1:?unit required}"
-    local DEADLINE=$((SECONDS + GAME_INSTANCE_TIMEOUT))
-
-    until systemctl is-active --quiet "${UNIT}" 2>/dev/null
-    do
-        if (( SECONDS >= DEADLINE ))
-        then
-            echo "[ERROR] Timeout restaurando instância | restoring instance: ${UNIT}" >&2
-            return 1
-        fi
-        sleep 1
-    done
+wait_for_game_instance_inactive() {
+    wait_for_game_instance_state "$1" inactive
 }
 
-
-game_instance_game_id()
-{
-    local UNIT="${1:?unit required}"
-    local ENVIRONMENT
-
-    ENVIRONMENT="$(systemctl show "${UNIT}" --property=Environment --value 2>/dev/null || true)"
-    printf '%s\n' "${ENVIRONMENT}" |
-        tr ' ' '\n' |
-        awk -F= '$1 == "CAPIVARA_GAME_ID" { print tolower($2); exit }'
+wait_for_game_instance_active() {
+    wait_for_game_instance_state "$1" active
 }
-
 
 stop_game_instance()
 {
     local UNIT="${1:?unit required}"
-    local GAME_ID
+    local GAME_ID ENVIRONMENT
 
-    GAME_ID="$(game_instance_game_id "${UNIT}")"
+    ENVIRONMENT="$(update_systemctl show "${UNIT}" --property=Environment --value)" || return 1
+    GAME_ID="$(tr ' ' '\n' <<<"${ENVIRONMENT}" |
+        awk -F= '$1 == "CAPIVARA_GAME_ID" { print tolower($2); exit }')" || return 1
+    if [[ -z "${GAME_ID}" ]]; then
+        echo "[ERROR] Cannot determine game shutdown method for ${UNIT}." >&2
+        return 1
+    fi
+
+    if [[ "${GAME_ID}" == "minecraft" ]]; then
+        case " ${ENVIRONMENT} " in
+            *" CAPIVARA_ENVIRONMENT_ID=minecraft.java."*)
+                timeout --kill-after=2s "$((GAME_INSTANCE_TIMEOUT + 2))s" \
+                    python3 "${SCRIPT_DIR}/update-manager/minecraft-native-stop.py" "${UNIT}" "${GAME_INSTANCE_TIMEOUT}"
+                return $?
+                ;;
+            *" CAPIVARA_ENVIRONMENT_ID=minecraft.bedrock."*) ;;
+            *) echo "[ERROR] Cannot confirm Minecraft runtime for ${UNIT}." >&2; return 1 ;;
+        esac
+    fi
 
     if [[ "${GAME_ID}" == "dayz" ]]
     then
@@ -991,9 +1087,9 @@ stop_game_instance()
         # DayZ.  Do not fall back to SIGTERM here: if the server does not
         # complete its native save/exit within the budget, fail the update
         # before mutating DSM files.
-        systemctl kill --kill-whom=main --signal=SIGINT "${UNIT}"
+        update_systemctl kill --kill-whom=main --signal=SIGINT "${UNIT}" || return 1
     else
-        systemctl stop "${UNIT}"
+        update_systemctl stop "${UNIT}" || return 1
     fi
 
     wait_for_game_instance_inactive "${UNIT}"
@@ -1013,7 +1109,7 @@ stop_game_instances()
     for UNIT in "${ACTIVE_GAME_UNITS[@]}"
     do
         echo "Parando instância | Stopping instance: ${UNIT}"
-        stop_game_instance "${UNIT}"
+        stop_game_instance "${UNIT}" || return 1
         echo "[OK] ${UNIT} parado | stopped."
     done
 }
@@ -1030,7 +1126,7 @@ restart_game_instances()
     echo "Restaurando instâncias que estavam ativas..."
     echo "Restoring game instances..."
 
-    systemctl daemon-reload || {
+    update_systemctl daemon-reload || {
         echo "[ERROR] Game recovery daemon-reload failed." >&2
         return 1
     }
@@ -1038,7 +1134,7 @@ restart_game_instances()
     for UNIT in "${ACTIVE_GAME_UNITS[@]}"
     do
         echo "Iniciando instância | Starting instance: ${UNIT}"
-        if ! systemctl start "${UNIT}"; then
+        if ! update_systemctl start "${UNIT}"; then
             echo "[ERROR] Game recovery could not start ${UNIT}." >&2
             RECOVERY_FAILED=1
             continue
@@ -1061,7 +1157,9 @@ restart_game_instances()
 # =============================================================
 capture_service_state() {
     local SERVICE_FILE
-    local SERVICE_NAME
+    local SERVICE_NAME LOADED_UNITS
+    local -a CANDIDATES=()
+    local -A SEEN=()
     local ACTIVE_STATE
     local SUB_STATE
     local UNIT_STATE
@@ -1080,17 +1178,35 @@ capture_service_state() {
     for SERVICE_FILE in "${SYSTEMD_DIR}"/dsm-*.service
     do
         [[ -e "${SERVICE_FILE}" ]] || continue
-        SERVICE_NAME=$(basename "${SERVICE_FILE}")
-        ACTIVE_STATE=$(systemctl show "${SERVICE_NAME}" --property=ActiveState --value 2>/dev/null) \
-            || ACTIVE_STATE="${ACTIVE_STATE:-unknown}"
-        SUB_STATE=$(systemctl show "${SERVICE_NAME}" --property=SubState --value 2>/dev/null) \
-            || SUB_STATE="${SUB_STATE:-unknown}"
-        SERVICE_TYPE=$(systemctl show "${SERVICE_NAME}" --property=Type --value 2>/dev/null) \
-            || SERVICE_TYPE="${SERVICE_TYPE:-unknown}"
-        RESTART_POLICY=$(systemctl show "${SERVICE_NAME}" --property=Restart --value 2>/dev/null) \
-            || RESTART_POLICY="${RESTART_POLICY:-no}"
-        UNIT_STATE=$(systemctl is-enabled "${SERVICE_NAME}" 2>/dev/null) \
-            || UNIT_STATE="${UNIT_STATE:-unknown}"
+        CANDIDATES+=("${SERVICE_FILE##*/}")
+    done
+
+    # Running helper instances can exist only in systemd's loaded inventory.
+    LOADED_UNITS="$(update_systemctl list-units --type=service --all --full --plain --no-legend \
+        --state=active,activating,deactivating,reloading,failed 'dsm-*.service')" || return 1
+    while read -r SERVICE_NAME _; do
+        [[ "${SERVICE_NAME}" == dsm-*.service ]] || continue
+        CANDIDATES+=("${SERVICE_NAME}")
+    done <<<"${LOADED_UNITS}"
+
+    for SERVICE_NAME in "${CANDIDATES[@]}"; do
+        # An uninstantiated template has no runtime state to query.
+        [[ "${SERVICE_NAME}" != *@.service ]] || continue
+        [[ -z "${SEEN[${SERVICE_NAME}]:-}" ]] || continue
+        SEEN["${SERVICE_NAME}"]=1
+        ACTIVE_STATE=$(update_systemctl show "${SERVICE_NAME}" --property=ActiveState --value) || return 1
+        SUB_STATE=$(update_systemctl show "${SERVICE_NAME}" --property=SubState --value) || return 1
+        SERVICE_TYPE=$(update_systemctl show "${SERVICE_NAME}" --property=Type --value) || return 1
+        RESTART_POLICY=$(update_systemctl show "${SERVICE_NAME}" --property=Restart --value) || return 1
+        UNIT_STATE=$(update_systemctl show "${SERVICE_NAME}" --property=UnitFileState --value) || return 1
+        case "${ACTIVE_STATE}" in
+            active|activating|reloading|inactive|failed) ;;
+            *) echo "[ERROR] Inconclusive service state: ${SERVICE_NAME} (${ACTIVE_STATE})" >&2; return 1 ;;
+        esac
+        if [[ -z "${SUB_STATE}" || -z "${SERVICE_TYPE}" || -z "${RESTART_POLICY}" || -z "${UNIT_STATE}" ]]; then
+            echo "[ERROR] Incomplete service properties: ${SERVICE_NAME}" >&2
+            return 1
+        fi
 
         DISCOVERED_SERVICES+=("${SERVICE_NAME}")
         SERVICE_ACTIVE_STATES+=("${ACTIVE_STATE}")
@@ -1100,7 +1216,7 @@ capture_service_state() {
         SERVICE_RESTART_POLICIES+=("${RESTART_POLICY}")
 
         case "${ACTIVE_STATE}" in
-            active|activating)
+            active|activating|reloading)
                 ACTIVE_SERVICES+=("${SERVICE_NAME}")
                 STOP_SERVICES+=("${SERVICE_NAME}")
                 ;;
@@ -1109,7 +1225,7 @@ capture_service_state() {
         # Disabled services are never started by an update, even when they
         # happened to be running manually. Failed enabled units are retried.
         case "${UNIT_STATE}:${ACTIVE_STATE}" in
-            enabled:active|enabled:activating|enabled:failed|enabled-runtime:active|enabled-runtime:activating|enabled-runtime:failed)
+            enabled:active|enabled:activating|enabled:reloading|enabled:failed|enabled-runtime:active|enabled-runtime:activating|enabled-runtime:reloading|enabled-runtime:failed)
                 RESTORE_SERVICES+=("${SERVICE_NAME}")
                 ;;
         esac
@@ -1133,7 +1249,8 @@ stop_services() {
     for SERVICE_NAME in "${STOP_SERVICES[@]}"
     do
         echo "Parando | Stopping ${SERVICE_NAME}"
-        systemctl stop "${SERVICE_NAME}" 2>/dev/null || true
+        update_systemctl stop "${SERVICE_NAME}" || return 1
+        wait_for_game_instance_state "${SERVICE_NAME}" inactive || return 1
     done
     echo
     echo "Serviços parados."
@@ -1164,46 +1281,20 @@ preserve_data() {
 
     # Explicit allowlist. Product code, caches, temporary workspaces and
     # retired top-level directories must always come from the new package.
-    local -a PRESERVE_ITEMS=(
-        "config"
-        "data"
-        "logs"
-        "backups"
-        "custom"
-        # Persistent SteamCMD HOME is runtime state, not release product code.
-        # Keep both cache/config and the symlink aliases across DSM updates.
-        ".local"
-        ".steam"
-    )
     local ITEM
-
-    for ITEM in "${PRESERVE_ITEMS[@]}"
-    do
-        # A top-level symlink must be copied as a link, never followed by
-        # rsync's trailing slash (which could traverse outside the DSM tree).
-        if [[ -L "${INSTALL_DIR}/${ITEM}" ]]
-        then
-            echo "Preservando | Preserving: ${ITEM} (symlink)"
-            cp -a -- "${INSTALL_DIR}/${ITEM}" "${STAGING_DIR}/${ITEM}"
-        elif [[ -d "${INSTALL_DIR}/${ITEM}" ]]
-        then
-            echo "Preservando | Preserving: ${ITEM}"
-            mkdir -p "${STAGING_DIR}/${ITEM}"
-            rsync -a "${INSTALL_DIR}/${ITEM}/" "${STAGING_DIR}/${ITEM}/"
-        elif [[ -e "${INSTALL_DIR}/${ITEM}" || -L "${INSTALL_DIR}/${ITEM}" ]]
-        then
-            echo "Preservando | Preserving: ${ITEM}"
-            cp -a "${INSTALL_DIR}/${ITEM}" "${STAGING_DIR}/${ITEM}"
-        fi
+    for ITEM in "${COPIED_DURABLE_TREES[@]}"; do
+        local SOURCE="${INSTALL_DIR}/${ITEM}" TARGET="${STAGING_DIR}/${ITEM}"
+        [[ -e "${SOURCE}" || -L "${SOURCE}" ]] || continue
+        mkdir -p -- "$(dirname "${TARGET}")"
+        echo "Preservando | Preserving: ${ITEM}"
+        rsync -aAX -- "${SOURCE}" "$(dirname "${TARGET}")/"
     done
 
-    # Runtime source code is replaced by the release. Preserve only its
-    # explicitly scoped operational state while that state remains supported.
-    if [[ -d "${INSTALL_DIR}/runtime/state" ]]
-    then
-        echo "Preservando | Preserving: runtime/state"
-        mkdir -p "${STAGING_DIR}/runtime/state"
-        rsync -a "${INSTALL_DIR}/runtime/state/" "${STAGING_DIR}/runtime/state/"
+    # Copy the parent directory metadata without retaining its release files.
+    rsync -aAX --exclude='*' "${INSTALL_DIR}/" "${STAGING_DIR}/"
+    if [[ -d "${INSTALL_DIR}/runtime" ]]; then
+        mkdir -p "${STAGING_DIR}/runtime"
+        rsync -aAX --exclude='*' "${INSTALL_DIR}/runtime/" "${STAGING_DIR}/runtime/"
     fi
 
     echo
@@ -1290,6 +1381,11 @@ park_preserved_data() {
 
 attach_preserved_data() {
     local HOLD="${INSTALL_DIR}.update-preserved" TREE SOURCE TARGET
+    local ROOT_MTIME RUNTIME_MTIME=""
+    ROOT_MTIME="$(stat -c %y -- "${INSTALL_DIR}")" || return 1
+    if [[ -d "${INSTALL_DIR}/runtime" ]]; then
+        RUNTIME_MTIME="$(stat -c %y -- "${INSTALL_DIR}/runtime")" || return 1
+    fi
     for TREE in "${PRESERVED_TREES[@]}"; do
         SOURCE="${HOLD}/${TREE}"; TARGET="${INSTALL_DIR}/${TREE}"
         [[ -e "${SOURCE}" || -L "${SOURCE}" ]] || continue
@@ -1301,6 +1397,10 @@ attach_preserved_data() {
         mkdir -p "$(dirname "${TARGET}")" || return 1
         mv -T -- "${SOURCE}" "${TARGET}" || return 1
     done
+    touch -m -d "${ROOT_MTIME}" -- "${INSTALL_DIR}" || return 1
+    if [[ -n "${RUNTIME_MTIME}" ]]; then
+        touch -m -d "${RUNTIME_MTIME}" -- "${INSTALL_DIR}/runtime" || return 1
+    fi
     if [[ -d "${HOLD}" ]]; then
         rmdir "${HOLD}/runtime" 2>/dev/null || true
         rmdir "${HOLD}" || return 1
@@ -1383,11 +1483,12 @@ migrate_database() {
 product_paths() {
     local TREE
     local -a PRUNE=()
-    for TREE in "${PRESERVED_TREES[@]}"; do
+    for TREE in "${PRESERVED_TREES[@]}" "${COPIED_DURABLE_TREES[@]}"; do
         [[ ${#PRUNE[@]} -eq 0 ]] || PRUNE+=(-o)
         PRUNE+=(-path "${INSTALL_DIR}/${TREE}")
     done
-    find "${INSTALL_DIR}" \( "${PRUNE[@]}" \) -prune -o "$@"
+    find "${INSTALL_DIR}" \( "${PRUNE[@]}" \) -prune -o \
+        ! -path "${INSTALL_DIR}" ! -path "${INSTALL_DIR}/runtime" "$@"
 }
 
 fix_permissions() {
@@ -1452,7 +1553,8 @@ update_systemd() {
 
     for UNIT_NAME in "${RETIRED_UNITS[@]}"
     do
-        systemctl disable --now "${UNIT_NAME}" >/dev/null 2>&1 || true
+        [[ -e "${SYSTEMD_DIR}/${UNIT_NAME}" || -L "${SYSTEMD_DIR}/${UNIT_NAME}" ]] || continue
+        update_systemctl disable --now "${UNIT_NAME}" >/dev/null || return 1
         rm -f -- "${SYSTEMD_DIR}/${UNIT_NAME}"
     done
 
@@ -1480,7 +1582,7 @@ update_systemd() {
                 "${UNIT_TEMPLATE}"
         done
     fi
-    systemctl daemon-reload
+    update_systemctl daemon-reload || return 1
     echo
     echo "Systemd reconciliado com a nova release."
     echo "Systemd reconciled with the new release."
@@ -1513,7 +1615,7 @@ reconcile_hybrid_runtime_substrate() {
         return 1
     fi
 
-    DSM_ROOT="${INSTALL_DIR}" bash "${INSTALLER}"
+    DSM_ROOT="${INSTALL_DIR}" timeout --kill-after=2s 90s bash "${INSTALLER}"
 }
 
 # =============================================================
@@ -1543,7 +1645,7 @@ restart_services() {
         return 0
     fi
 
-    systemctl daemon-reload || {
+    update_systemctl daemon-reload || {
         echo "[ERROR] Controller service recovery daemon-reload failed." >&2
         return 1
     }
@@ -1551,7 +1653,7 @@ restart_services() {
     do
         echo
         echo "Iniciando serviço | Starting service: ${SERVICE_NAME}"
-        if ! systemctl start "${SERVICE_NAME}"; then
+        if ! update_systemctl start "${SERVICE_NAME}"; then
             echo "[ERROR] Falha ao iniciar | Failed to start ${SERVICE_NAME}." >&2
             RECOVERY_FAILED=1
             continue
@@ -1568,33 +1670,54 @@ restart_services() {
 }
 
 service_ready() {
-    local SERVICE_NAME="$1"
-    local ACTIVE_STATE
-    local SERVICE_TYPE
-    local RESULT
-
-    ACTIVE_STATE=$(systemctl show "${SERVICE_NAME}" --property=ActiveState --value 2>/dev/null || true)
-    [[ "${ACTIVE_STATE}" == "active" ]] && return 0
-
-    SERVICE_TYPE=$(systemctl show "${SERVICE_NAME}" --property=Type --value 2>/dev/null || true)
-    RESULT=$(systemctl show "${SERVICE_NAME}" --property=Result --value 2>/dev/null || true)
-    [[ "${SERVICE_TYPE}" == "oneshot" && "${ACTIVE_STATE}" == "inactive" && "${RESULT}" == "success" ]]
+    local SERVICE_NAME="$1" PROPERTIES STATUS
+    if PROPERTIES="$(update_systemctl show "${SERVICE_NAME}" --property=LoadState,ActiveState,SubState,Type,Result,MainPID)"; then
+        :
+    else
+        STATUS=$?
+        (( STATUS == 124 || STATUS == 137 )) && return 124
+        return 2
+    fi
+    if ! grep -qx 'LoadState=loaded' <<<"${PROPERTIES}" \
+        || ! grep -Eq '^ActiveState=(active|inactive|activating|deactivating|reloading|failed)$' <<<"${PROPERTIES}" \
+        || ! grep -Eq '^MainPID=[0-9]+$' <<<"${PROPERTIES}"
+    then
+        echo "[ERROR] Inconclusive systemd properties for ${SERVICE_NAME}: ${PROPERTIES}" >&2
+        return 2
+    fi
+    if grep -qx 'ActiveState=failed' <<<"${PROPERTIES}"; then
+        echo "[ERROR] Service execution failed: ${SERVICE_NAME}: ${PROPERTIES}" >&2
+        return 3
+    fi
+    if grep -qx 'Type=oneshot' <<<"${PROPERTIES}" \
+        && grep -Eq '^ActiveState=(active|inactive)$' <<<"${PROPERTIES}" \
+        && grep -qx 'Result=success' <<<"${PROPERTIES}"; then
+        return 0
+    fi
+    grep -qx 'ActiveState=active' <<<"${PROPERTIES}" \
+        && grep -qx 'SubState=running' <<<"${PROPERTIES}" \
+        && grep -Eq '^MainPID=[1-9][0-9]*$' <<<"${PROPERTIES}"
 }
 
 wait_for_service_readiness() {
     local SERVICE_NAME="$1"
     local DEADLINE=$((SECONDS + READINESS_TIMEOUT))
+    local STATUS
 
-    until service_ready "${SERVICE_NAME}"
-    do
-        if (( SECONDS >= DEADLINE ))
-        then
+    while true; do
+        if service_ready "${SERVICE_NAME}"; then
+            echo "[OK] Serviço pronto | Service ready: ${SERVICE_NAME}"
+            return 0
+        else
+            STATUS=$?
+        fi
+        [[ "${STATUS}" -eq 1 ]] || return "${STATUS}"
+        if (( SECONDS >= DEADLINE )); then
             echo "[ERROR] Timeout aguardando serviço | waiting for service: ${SERVICE_NAME}" >&2
-            return 1
+            return 124
         fi
         sleep "${READINESS_INTERVAL}"
     done
-    echo "[OK] Serviço pronto | Service ready: ${SERVICE_NAME}"
 }
 
 wait_for_dashboard_readiness() {
@@ -1603,15 +1726,23 @@ wait_for_dashboard_readiness() {
     local DEADLINE=$((SECONDS + READINESS_TIMEOUT))
     local LAST_ERROR=""
     local RESPONSE=""
-    local -a CURL_ARGS=(--silent --show-error --max-time 5)
+    local CONNECT_ADDRESS="${DSM_WEB_HOST:-127.0.0.1}"
+    local -a CURL_ARGS=(--disable --fail --silent --show-error --noproxy '*' --max-time 5)
 
-    # The public health endpoint is diagnostic and always returns JSON. Update
-    # readiness remains fail-closed by accepting only an explicit healthy state.
-    # For HTTPS loopback probing, skip hostname validation because the public
-    # certificate normally does not contain 127.0.0.1.
+    # Preserve the URL hostname for SNI and certificate verification while
+    # connecting directly to the Controller's local bind address.
     if [[ "${DASHBOARD_SCHEME}" == "https" ]]
     then
-        CURL_ARGS+=(--insecure)
+        case "${CONNECT_ADDRESS}" in
+            0.0.0.0|localhost) CONNECT_ADDRESS=127.0.0.1 ;;
+            ::) CONNECT_ADDRESS='[::1]' ;;
+            *:*) CONNECT_ADDRESS="[${CONNECT_ADDRESS}]" ;;
+        esac
+        CURL_ARGS+=(--connect-to "::${CONNECT_ADDRESS}:")
+        if [[ -n "${DSM_TLS_CA_FILE:-}" ]]
+        then
+            CURL_ARGS+=(--cacert "${DSM_TLS_CA_FILE}")
+        fi
     fi
 
     while true
@@ -1697,8 +1828,17 @@ validate_runtime_readiness() {
             return 1
         fi
 
-        DASHBOARD_URL="${DASHBOARD_SCHEME_VALUE}://127.0.0.1:${DASHBOARD_PORT_VALUE}/health"
-        wait_for_dashboard_readiness "${DASHBOARD_URL}" "${DASHBOARD_SCHEME_VALUE}"
+        local DASHBOARD_HEALTH_HOST=127.0.0.1
+        if [[ "${DASHBOARD_SCHEME_VALUE}" == "https" ]]
+        then
+            DASHBOARD_HEALTH_HOST="${DSM_PUBLIC_HOST:-127.0.0.1}"
+            if [[ "${DASHBOARD_HEALTH_HOST}" == *:* ]]
+            then
+                DASHBOARD_HEALTH_HOST="[${DASHBOARD_HEALTH_HOST}]"
+            fi
+        fi
+        DASHBOARD_URL="${DASHBOARD_SCHEME_VALUE}://${DASHBOARD_HEALTH_HOST}:${DASHBOARD_PORT_VALUE}/health"
+        wait_for_dashboard_readiness "${DASHBOARD_URL}" "${DASHBOARD_SCHEME_VALUE}" || return 1
         echo "[OK] Dashboard ${DASHBOARD_SCHEME_VALUE^^} /health"
     fi
 }
@@ -1749,20 +1889,14 @@ check_internet() {
 # =============================================================
 check_services() {
     local SERVICE_NAME
+    [[ "${SYSTEMD_ENABLED}" -eq 1 ]] || return 0
 
     echo
     echo "Verificando serviços DSM..."
     echo "Checking DSM services..."
     for SERVICE_NAME in "${RESTORE_SERVICES[@]}"
     do
-        if systemctl is-active --quiet "${SERVICE_NAME}"
-        then
-            echo
-            echo "[OK] ${SERVICE_NAME}"
-        else
-            echo
-            echo "[WARN] ${SERVICE_NAME} parado | stopped"
-        fi
+        wait_for_service_readiness "${SERVICE_NAME}" || return 1
     done
 }
 
@@ -2084,6 +2218,7 @@ main() {
     read_versions
     enforce_version_policy
     confirm_update
+    verify_database_recovery_admission
     # Validate the target database and reject only unmanaged runtimes before
     # opening the maintenance window. Managed instance units are drained below.
     run_process_guard allow-managed
@@ -2180,6 +2315,9 @@ update_failed() {
             local GAME_RECOVERY_STATUS=0
             restart_services || SERVICE_RECOVERY_STATUS=$?
             restart_game_instances || GAME_RECOVERY_STATUS=$?
+            if [[ "${SERVICE_RECOVERY_STATUS}" -eq 0 ]]; then
+                check_services || SERVICE_RECOVERY_STATUS=$?
+            fi
             if [[ "${SERVICE_RECOVERY_STATUS}" -ne 0 || "${GAME_RECOVERY_STATUS}" -ne 0 ]]; then
                 echo "ERRO CRÍTICO: recuperação de serviços/jogos incompleta; revisão manual necessária." >&2
                 echo "CRITICAL: pre-update service/game recovery incomplete; manual review required." >&2
@@ -2210,11 +2348,11 @@ collect_failure_diagnostics() {
         printf 'old_version=%s\nnew_version=%s\n' "${OLD_VERSION}" "${NEW_VERSION}"
         printf 'restore_services=%s\n' "${RESTORE_SERVICES[*]}"
     } >"${DIAGNOSTIC_DIR}/transaction.txt" 2>/dev/null || true
-    for SERVICE_NAME in "${DISCOVERED_SERVICES[@]}"
+    for SERVICE_NAME in "${DISCOVERED_SERVICES[@]}" "${ACTIVE_GAME_UNITS[@]}"
     do
-        systemctl status --no-pager --full "${SERVICE_NAME}" \
+        update_systemctl status --no-pager --full "${SERVICE_NAME}" \
             >"${DIAGNOSTIC_DIR}/${SERVICE_NAME}.status.txt" 2>&1 || true
-        journalctl -u "${SERVICE_NAME}" --no-pager -n 100 \
+        timeout --kill-after=2s 15s journalctl -u "${SERVICE_NAME}" --no-pager -n 100 \
             >"${DIAGNOSTIC_DIR}/${SERVICE_NAME}.journal.txt" 2>&1 || true
     done
     echo "Diagnóstico preservado | Diagnostics saved: ${DIAGNOSTIC_DIR}"
@@ -2248,11 +2386,20 @@ rollback() {
         echo "Backup não encontrado | not found."
         return 1
     fi
+    if [[ "${SYSTEMD_ENABLED}" -eq 1 ]]; then
+        update_systemctl list-units --type=service --all --no-legend >/dev/null || return 1
+    fi
     # Validate/extract before removing anything; existing recovery state is sacred.
     [[ ! -e "${RESTORE_DIR}" && ! -L "${RESTORE_DIR}" ]] || return 1
     mkdir "${RESTORE_DIR}" || return 1
-    tar -xzf "${BACKUP_FILE}" -C "${RESTORE_DIR}" || return 1
+    tar --acls --xattrs --xattrs-include='*' --selinux --numeric-owner -xzpf "${BACKUP_FILE}" -C "${RESTORE_DIR}" || return 1
     [[ -d "${RESTORE_DIR}/$(basename "${INSTALL_DIR}")" ]] || return 1
+    local SERVICE_NAME
+    for SERVICE_NAME in "${RESTORE_SERVICES[@]}"; do
+        if [[ " ${STOP_SERVICES[*]} " != *" ${SERVICE_NAME} "* ]]; then
+            STOP_SERVICES+=("${SERVICE_NAME}")
+        fi
+    done
     stop_services || return 1
     restore_database_backup || return 1
     park_preserved_data || return 1
@@ -2262,14 +2409,6 @@ rollback() {
     rmdir "${RESTORE_DIR}" || return 1
     echo
     echo "Backup restaurado | restored."
-    # Restaurar permissões | Restore permissions
-    if [[ -n "${DSM_USER}" ]] && [[ -n "${DSM_GROUP}" ]]
-    then
-        echo
-        echo "Restaurando permissões..."
-        echo "Restoring permissions..."
-        product_paths -exec chown -h "${DSM_USER}:${DSM_GROUP}" {} + 2>/dev/null || true
-    fi
     # Restore the unit files shipped by the previous installation before
     # reloading systemd; otherwise rollback can run old code with new units.
     if [[ -d "${INSTALL_DIR}/systemd" ]]
@@ -2322,7 +2461,7 @@ rollback() {
                 echo "Restored Hybrid installation is missing its substrate installer." >&2
                 return 1
             }
-            DSM_ROOT="${INSTALL_DIR}" bash "${RESTORED_HYBRID_INSTALLER}" || return 1
+            DSM_ROOT="${INSTALL_DIR}" timeout --kill-after=2s 90s bash "${RESTORED_HYBRID_INSTALLER}" || return 1
         fi
     fi
     # Atualizar Systemd | Update Systemd
@@ -2332,7 +2471,7 @@ rollback() {
     local ROLLBACK_RELOAD_RC=0
     local ROLLBACK_SERVICES_RC=0
     local ROLLBACK_GAMES_RC=0
-    systemctl daemon-reload 2>/dev/null || ROLLBACK_RELOAD_RC=$?
+    update_systemctl daemon-reload || ROLLBACK_RELOAD_RC=$?
     # A failed daemon-reload on a live systemd host must not be followed by
     # service starts against potentially stale unit definitions.
     if [[ "${SYSTEMD_ENABLED}" -eq 1 && "${ROLLBACK_RELOAD_RC}" -ne 0 ]]; then
@@ -2350,6 +2489,7 @@ rollback() {
         echo "Backup retained: ${BACKUP_FILE}" >&2
         return 1
     fi
+    check_services || return 1
     # Remover staging incompleto | Remove incomplete staging
     rm -rf "${STAGING_DIR}"
     echo

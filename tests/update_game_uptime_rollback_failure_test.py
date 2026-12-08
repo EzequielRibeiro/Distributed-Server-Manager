@@ -103,6 +103,117 @@ update_failed 999
         self.assertEqual(result.returncode, 1)
         self.assertNotIn("SHOULD_NOT_START", result.stdout + result.stderr)
 
+    def test_game_readiness_requires_a_running_main_process(self):
+        script = """
+source "$1"
+trap - ERR
+GAME_INSTANCE_TIMEOUT=0
+# The fixture sets the reported properties through environment variables.
+update_systemctl() { printf 'LoadState=loaded\\nActiveState=active\\nSubState=%s\\nMainPID=%s\\n' "$SUBSTATE" "$PID"; }
+SUBSTATE="$2" PID="$3" wait_for_game_instance_active capivara-instance-test.service
+"""
+        for substate, pid, expected in (
+            ("exited", "0", 124), ("running", "0", 124), ("running", "125", 0)
+        ):
+            with self.subTest(substate=substate, pid=pid):
+                result = subprocess.run(
+                    ["bash", "-c", script, "test", str(ROOT / "update.sh"), substate, pid],
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+
+    def test_drain_does_not_treat_inconclusive_queries_as_stopped(self):
+        script = r"""
+source "$1"
+trap - ERR
+GAME_INSTANCE_TIMEOUT=0
+timeout() {
+    [[ "$1" == --kill-after=2s && "$2" == 15s && "$3" == systemctl ]] || return 90
+    shift 3
+    case "$SCENARIO" in
+        unreachable) return 1 ;;
+        timeout) return 124 ;;
+        stopped) printf 'LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\n' ;;
+        failed) printf 'LoadState=loaded\nActiveState=failed\nSubState=failed\nMainPID=0\n' ;;
+        missing) printf 'LoadState=not-found\nActiveState=inactive\nSubState=dead\nMainPID=0\n' ;;
+    esac
+}
+SCENARIO="$2"
+wait_for_game_instance_inactive capivara-instance-test.service
+"""
+        for scenario, status, message in (
+            ("unreachable", 2, "Inconclusive systemd query"),
+            ("timeout", 124, "systemctl timed out"),
+            ("stopped", 0, ""),
+            ("failed", 1, "Instance execution failed"),
+            ("missing", 2, "Inconclusive systemd properties"),
+        ):
+            with self.subTest(scenario=scenario):
+                result = subprocess.run(
+                    ["bash", "-c", script, "test", str(ROOT / "update.sh"), scenario],
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertIn(message, result.stderr)
+
+    def test_minecraft_java_dispatches_native_stop_without_signal_fallback(self):
+        script = r"""
+source "$1"
+trap - ERR
+update_systemctl() {
+    [[ "$1" == show && "$3" == --property=Environment ]] || {
+        echo unexpected-systemctl-action >&2
+        return 90
+    }
+    printf 'CAPIVARA_GAME_ID=minecraft CAPIVARA_ENVIRONMENT_ID=minecraft.java.paper\n'
+}
+timeout() {
+    [[ "$3" == python3 && "$4" == */minecraft-native-stop.py ]] || return 91
+    [[ "$5" == capivara-instance-minecraft-test.service ]] || return 92
+    echo native-stop
+    return 23
+}
+stop_game_instance capivara-instance-minecraft-test.service
+"""
+        result = subprocess.run(
+            ["bash", "-c", script, "test", str(ROOT / "update.sh")],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 23, result.stderr)
+        self.assertEqual(result.stdout.strip(), "native-stop")
+        self.assertEqual(result.stderr, "")
+
+    def test_postgresql_recovery_proof_precedes_maintenance(self):
+        script = r"""
+source "$1"
+trap 'exit 77' ERR
+for name in require_root validate_preserved_data initialize_logging load_configuration \
+    validate_runtime_account validate_argument validate_package check_internet check_disk \
+    read_versions enforce_version_policy confirm_update; do
+    eval "$name() { :; }"
+done
+acquire_dsm928_update_admission() { :; }
+require_dsm928_recovery_clear() { :; }
+DSM_DATABASE_DRIVER=postgresql
+DSM_DATABASE_USER=app
+DSM_DATABASE_RECOVERY_USER=maintenance
+NEW_SRC="$2"
+run_update_database_recovery_command() {
+    printf 'proof=%s\n' "$2"
+    return 1
+}
+stop_services() { echo "unexpected-stop"; }
+run_process_guard() { echo "unexpected-guard"; }
+main --yes
+"""
+        result = subprocess.run(
+            ["bash", "-c", script, "test", str(ROOT / "update.sh"), str(ROOT)],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 77, result.stdout + result.stderr)
+        self.assertIn("proof=verify-recovery", result.stdout)
+        self.assertNotIn("unexpected-", result.stdout)
+
     def test_real_restart_helpers_propagate_errors_inside_conditional_recovery(self):
         cases = {
             "service_reload": ["daemon-reload"],
@@ -121,7 +232,7 @@ CALLS="$3"
 SYSTEMD_ENABLED=1
 RESTORE_SERVICES=(dsm-dashboard.service)
 ACTIVE_GAME_UNITS=(capivara-instance-test-dayz-001.service)
-systemctl() {
+update_systemctl() {
   printf '%s\n' "$*" >> "$CALLS"
   if [[ "$1" == daemon-reload && "$CASE" == *reload ]]; then return 18; fi
   if [[ "$1" == start && "$CASE" == *start ]]; then return 19; fi
@@ -183,7 +294,7 @@ CALLS="$3"
 SYSTEMD_ENABLED=1
 RESTORE_SERVICES=(dsm-dashboard.service dsm-dashboard-worker.service)
 ACTIVE_GAME_UNITS=(capivara-instance-test-dayz-001.service capivara-instance-test-minecraft-002.service)
-systemctl() {
+update_systemctl() {
     printf '%s\n' "$*" >> "$CALLS"
     if [[ "$CASE" == service_first_failure && "$*" == "start dsm-dashboard.service" ]]; then return 30; fi
     if [[ "$CASE" == game_first_failure && "$*" == "start capivara-instance-test-dayz-001.service" ]]; then return 40; fi

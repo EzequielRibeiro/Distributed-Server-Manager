@@ -494,10 +494,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     restore_parser.add_argument("source")
     restore_parser.add_argument(
+        "--preserve-ownership",
+        action="store_true",
+        help="restore PostgreSQL object owners and grants using a privileged login",
+    )
+    restore_parser.add_argument(
         "--confirm-restore",
         action="store_true",
         help="confirm replacement of the configured database",
     )
+
+    proof_parser = subparsers.add_parser(
+        "verify-recovery", help="rehearse PostgreSQL recovery in a private scratch database"
+    )
+    proof_parser.add_argument("--application-user", required=True)
+    proof_parser.add_argument("source", nargs="?")
 
     return parser
 
@@ -543,11 +554,26 @@ def execute_backend_command(
                 )
             )
 
+        if args.command == "verify-recovery":
+            from backends.postgresql_backend import PostgreSQLBackend
+
+            if not isinstance(backend, PostgreSQLBackend):
+                raise DatabaseConfigurationError("verify-recovery requires PostgreSQL")
+            return backend.verify_recovery(args.application_user, args.source)
+
         if args.command == "restore":
             if not args.confirm_restore:
                 raise DatabaseConfigurationError(
                     "restore requires --confirm-restore"
                 )
+            if args.preserve_ownership:
+                from backends.postgresql_backend import PostgreSQLBackend
+
+                if not isinstance(backend, PostgreSQLBackend):
+                    raise DatabaseConfigurationError(
+                        "--preserve-ownership requires PostgreSQL"
+                    )
+                return dict(backend.restore(args.source, preserve_ownership=True))
             return dict(backend.restore(args.source))
 
         raise DatabaseConfigurationError(

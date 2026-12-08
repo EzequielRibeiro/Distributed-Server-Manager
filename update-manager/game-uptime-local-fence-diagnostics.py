@@ -43,7 +43,7 @@ def _inspect_lock(path: Path, *, kind: str,
                 raise ValueError("untrusted_lock_parent")
         before = path.lstat()
         if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
-                or stat.S_IMODE(before.st_mode) != 0o600
+                or stat.S_IMODE(before.st_mode) != 0o600 or before.st_size != 0
                 or (expected_uid is not None and before.st_uid != expected_uid)):
             raise ValueError("untrusted_lock_inode")
         fd = os.open(
@@ -51,20 +51,27 @@ def _inspect_lock(path: Path, *, kind: str,
             | getattr(os, "O_CLOEXEC", 0)
             | getattr(os, "O_NONBLOCK", 0))
         try:
-            now = os.fstat(fd)
-            if (before.st_dev != now.st_dev or before.st_ino != now.st_ino
-                    or not stat.S_ISREG(now.st_mode) or now.st_nlink != 1):
+            def identity(info):
+                return (info.st_dev, info.st_ino, info.st_uid, info.st_gid,
+                        info.st_mode, info.st_nlink, info.st_size, info.st_ctime_ns)
+
+            pin = identity(before)
+            if identity(os.fstat(fd)) != pin or identity(path.lstat()) != pin:
                 raise ValueError("lock_identity_changed")
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except (OSError, BlockingIOError):
+            except BlockingIOError:
                 result.update(status="in_flight_or_fenced", in_flight=True)
             else:
                 result.update(status="lock_free_not_ack", in_flight=False)
                 fcntl.flock(fd, fcntl.LOCK_UN)
+            if identity(os.fstat(fd)) != pin or identity(path.lstat()) != pin:
+                raise ValueError("lock_identity_changed")
+            result["inode_identity"] = pin
         finally:
             os.close(fd)
     except (OSError, ValueError) as exc:
+        result.update(status="unverified", in_flight=None)
         result["reason"] = str(exc)[:90] or "unavailable"
     return result
 
