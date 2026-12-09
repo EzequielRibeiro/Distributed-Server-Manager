@@ -168,8 +168,8 @@ update_systemctl() {
     printf 'CAPIVARA_GAME_ID=minecraft CAPIVARA_ENVIRONMENT_ID=minecraft.java.paper\n'
 }
 timeout() {
-    [[ "$3" == python3 && "$4" == */minecraft-native-stop.py ]] || return 91
-    [[ "$5" == capivara-instance-minecraft-test.service ]] || return 92
+    [[ "$3" == python3 && "$4" == -B && "$5" == */minecraft-native-stop.py ]] || return 91
+    [[ "$6" == capivara-instance-minecraft-test.service ]] || return 92
     echo native-stop
     return 23
 }

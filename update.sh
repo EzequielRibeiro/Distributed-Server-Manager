@@ -715,7 +715,8 @@ run_update_database_recovery_command() (
         OPTIONS+=(--confirm-restore)
     fi
     umask 077
-    python3 "${MANAGER}" --root "${INSTALL_DIR}" "${ACTION}" "${OPTIONS[@]}" "$@"
+    # The manager can come from the authenticated release payload.
+    python3 -B "${MANAGER}" --root "${INSTALL_DIR}" "${ACTION}" "${OPTIONS[@]}" "$@"
 )
 
 verify_database_recovery_admission() {
@@ -1072,7 +1073,7 @@ stop_game_instance()
         case " ${ENVIRONMENT} " in
             *" CAPIVARA_ENVIRONMENT_ID=minecraft.java."*)
                 timeout --kill-after=2s "$((GAME_INSTANCE_TIMEOUT + 2))s" \
-                    python3 "${SCRIPT_DIR}/update-manager/minecraft-native-stop.py" "${UNIT}" "${GAME_INSTANCE_TIMEOUT}"
+                    python3 -B "${SCRIPT_DIR}/update-manager/minecraft-native-stop.py" "${UNIT}" "${GAME_INSTANCE_TIMEOUT}"
                 return $?
                 ;;
             *" CAPIVARA_ENVIRONMENT_ID=minecraft.bedrock."*) ;;
@@ -1474,7 +1475,7 @@ migrate_database() {
         echo "Gerenciador de banco ausente | Database manager missing: ${MANAGER}"
         exit 1
     fi
-    python3 "${MANAGER}" --root "${INSTALL_DIR}" migrate
+    python3 -B "${MANAGER}" --root "${INSTALL_DIR}" migrate
 }
 
 # =============================================================
@@ -1801,7 +1802,7 @@ validate_runtime_readiness() {
     "${INSTALL_DIR}/bin/cap" --help >/dev/null
     echo "[OK] CLI cap"
 
-    python3 "${INSTALL_DIR}/database/manager.py" --root "${INSTALL_DIR}" check >/dev/null
+    python3 -B "${INSTALL_DIR}/database/manager.py" --root "${INSTALL_DIR}" check >/dev/null
     echo "[OK] Database (${DSM_DATABASE_DRIVER})"
 
     if [[ "${DASHBOARD_RESTORED}" -eq 1 ]]

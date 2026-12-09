@@ -2,6 +2,8 @@
 from __future__ import annotations
 import json
 import os
+import shutil
+import subprocess
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 import sys,tempfile,unittest
@@ -31,6 +33,42 @@ class BackupRepositoryTest(unittest.TestCase):
   self.repo=BackupRepository(self.backend);self.repo.initialize()
  def tearDown(self):self.backend.close();self.temp.cleanup()
  def policy(self,retention=3):return {"instance_id":"instance-c5","mode":"full","consistency":"live","interval_seconds":600,"retention_count":retention}
+ def test_backup_cli_from_external_directory_without_pythonpath(self):
+  workspace = Path(self.temp.name)
+  install = workspace / "installed"
+  for name in ("bin", "core", "database"):
+   shutil.copytree(ROOT / name, install / name, ignore=shutil.ignore_patterns("__pycache__"))
+  config = install / "config"
+  shutil.copytree(ROOT / "config", config)
+  (config / "dsm.conf").write_text(
+   f'DSM_DATABASE_DRIVER=sqlite\nDSM_DATABASE="{workspace / "c5.db"}"\n'
+   'DSM_NODE_ROLE=hybrid\n'
+  )
+  env = dict(os.environ)
+  env.pop("PYTHONPATH", None)
+  env.pop("CAPIVARA_NODE_ROLE", None)
+  env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+  def cap(*args):
+   result = subprocess.run(
+    [str(install / "bin/cap"), "backup-store", *args],
+    cwd=workspace, env=env, capture_output=True, text=True, timeout=20,
+   )
+   self.assertEqual(result.returncode, 0, result.stderr)
+   return result.stdout
+
+  for action in ("create", "status", "jobs"):
+   with self.subTest(action=action):
+    self.assertIn(f"cap backup-store {action}", cap(action, "--help"))
+  self.repo.put_policy(self.policy(), requested_by="test")
+  status = json.loads(cap("status", "--instance", "instance-c5", "--json"))
+  self.assertEqual(status["instance_id"], "instance-c5")
+  self.assertEqual(json.loads(cap("jobs", "--instance", "instance-c5", "--json")), [])
+  created = json.loads(cap("create", "--instance", "instance-c5", "--json"))
+  jobs = json.loads(cap("jobs", "--instance", "instance-c5", "--json"))
+  self.assertEqual([job["command_id"] for job in jobs], [created["command_id"]])
+  self.assertEqual(jobs[0]["action"], "create")
+
  def test_revisions_noop_and_schedule(self):
   first=self.repo.put_policy(self.policy(),requested_by="test");same=self.repo.put_policy(self.policy(),requested_by="test");second=self.repo.put_policy(self.policy(5),requested_by="test")
   self.assertTrue(first["changed"]);self.assertFalse(same["changed"]);self.assertEqual(second["policy"]["revision"],2);self.assertEqual(len(self.repo.history(second["policy"]["policy_id"])),2)
