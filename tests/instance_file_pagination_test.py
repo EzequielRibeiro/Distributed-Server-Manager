@@ -107,3 +107,36 @@ def test_filter_sort_and_kind(client, tmp_path):
 def test_invalid_filters(client, options):
     with pytest.raises(ValueError):
         client._page_listing({"entries": []}, {"list_version": 1, **options})
+
+
+def test_listing_does_not_follow_links_or_restat_entries(client, tmp_path):
+    (tmp_path / "real.log").write_text("test")
+    (tmp_path / "alias.log").symlink_to(tmp_path / "real.log")
+    original = client._entry
+    with patch.object(client, "_entry", wraps=original) as entry:
+        result = client._list(tmp_path, ".", {})
+    assert [e["name"] for e in result["entries"]] == ["real.log"]
+    assert all(len(call.args) == 3 and call.args[2] is not None for call in entry.call_args_list)
+
+
+def test_directory_policy_applies_before_enumeration(client, tmp_path):
+    secret = tmp_path / ".dsm"
+    secret.mkdir()
+    (secret / "private.txt").write_text("private")
+    with pytest.raises(PermissionError):
+        client._list(tmp_path, ".dsm", {})
+
+
+def test_rotated_entries_are_skipped(client, tmp_path):
+    class Vanished:
+        name = "rotated.log"
+        def stat(self, *, follow_symlinks):
+            assert not follow_symlinks
+            raise FileNotFoundError(self.name)
+    class Scan:
+        def __enter__(self):
+            return iter([Vanished()])
+        def __exit__(self, *args):
+            return False
+    with patch.object(client.os, "scandir", return_value=Scan()):
+        assert list(client._scan_children(tmp_path)) == []

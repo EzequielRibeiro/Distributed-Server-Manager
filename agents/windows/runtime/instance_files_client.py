@@ -1,6 +1,6 @@
 """Agent-owned safe file manager for Windows game-server instances."""
 from __future__ import annotations
-import base64,io,json,os,shutil,tarfile,tempfile,zipfile
+import base64,io,json,os,shutil,stat,tarfile,tempfile,zipfile
 from datetime import datetime,timezone
 from pathlib import Path
 from typing import Any
@@ -75,8 +75,44 @@ def _quota(root,policy,added,replacing=None):
  if limit is None:return
  previous=replacing.stat().st_size if replacing is not None and replacing.is_file() and not replacing.is_symlink() else 0;projected=_usage(root)-previous+max(0,int(added))
  if projected>limit:raise OSError(f"storage quota exceeded: {projected} > {limit}")
-def _entry(root,p):
- s=p.stat();return {"name":p.name,"path":p.relative_to(root).as_posix(),"directory":p.is_dir(),"size":None if p.is_dir() else s.st_size,"modified_at":int(s.st_mtime),"editable":p.is_file() and p.suffix.lower() in EDITABLE_SUFFIXES and s.st_size<=2*1024*1024}
+def _entry(root, path, info=None):
+    """One non-following stat for metadata; never expose links or reparse points."""
+    info = info if info is not None else path.lstat()
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+        return None
+    directory = stat.S_ISDIR(info.st_mode)
+    return {
+        "name": path.name,
+        "path": path.relative_to(root).as_posix(),
+        "directory": directory,
+        "size": None if directory else info.st_size,
+        "modified_at": int(info.st_mtime),
+        "editable": stat.S_ISREG(info.st_mode) and path.suffix.lower() in EDITABLE_SUFFIXES and info.st_size <= 2 * 1024 * 1024,
+    }
+
+
+def _scan_children(directory, virtual_names=None):
+    """Enumerate one directory, including the virtual DayZ root without readdir."""
+    if virtual_names is not None:
+        for name in virtual_names:
+            path = directory / name
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                yield path, info
+        return
+    with os.scandir(directory) as children:
+        for child in children:
+            try:
+                info = child.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                # A concurrent log rotation removed this name.
+                continue
+            yield directory / child.name, info
+
+
 def _filter_listing(entries, options):
     """Validate and apply customer listing filters before pagination."""
     if not isinstance(options, dict) or set(options) - {"query", "extension", "sort", "kind"}:
@@ -158,16 +194,24 @@ def _page_listing(result, payload):
     }}
 
 
-def _list(root,path,policy):
- d=_resolve(root,path)
- if not d.is_dir():raise ValueError("path is not a directory")
- out=[]
- for p in sorted(d.iterdir(),key=lambda x:(not x.is_dir(),x.name.lower(),x.name)):
-  if p.is_symlink():continue
-  try:_guard(p.relative_to(root),policy)
-  except PermissionError:continue
-  out.append(_entry(root,p))
- return {"path":d.relative_to(root).as_posix() or ".","entries":out,"usage_bytes":None,"limit_bytes":_limit(policy)}
+def _list(root, path, policy):
+    directory = _resolve(root, path)
+    _guard(directory.relative_to(root), policy)
+    if not directory.is_dir():
+        raise ValueError("path is not a directory")
+    entries = []
+    for child, info in _scan_children(directory):
+        try:
+            _guard(child.relative_to(root), policy)
+        except PermissionError:
+            continue
+        entry = _entry(root, child, info)
+        if entry is not None:
+            entries.append(entry)
+    entries.sort(key=lambda entry: (not entry["directory"], entry["name"].lower(), entry["name"]))
+    return {"path": directory.relative_to(root).as_posix() or ".", "entries": entries, "usage_bytes": None, "limit_bytes": _limit(policy)}
+
+
 def _read_text(root,path,policy):
  p=_resolve(root,path);rel=p.relative_to(root);_guard(rel,policy)
  if not p.is_file() or p.suffix.lower() not in EDITABLE_SUFFIXES:raise ValueError("file is not editable text")

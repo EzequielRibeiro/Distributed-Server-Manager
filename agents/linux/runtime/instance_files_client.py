@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import tarfile
 import tempfile
 from typing import Any
@@ -193,17 +194,42 @@ def _ensure_quota(root: Path, policy: dict[str, Any], added: int, *, replacing: 
         raise OSError(f"storage quota exceeded: {projected} > {limit}")
 
 
-def _entry(root: Path, path: Path) -> dict[str, Any]:
-    stat = path.stat()
-    rel = path.relative_to(root).as_posix()
+def _entry(root, path, info=None):
+    """One non-following stat for metadata; never expose links or reparse points."""
+    info = info if info is not None else path.lstat()
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+        return None
+    directory = stat.S_ISDIR(info.st_mode)
     return {
         "name": path.name,
-        "path": rel,
-        "directory": path.is_dir(),
-        "size": None if path.is_dir() else stat.st_size,
-        "modified_at": int(stat.st_mtime),
-        "editable": path.is_file() and path.suffix.lower() in EDITABLE_SUFFIXES and stat.st_size <= 2 * 1024 * 1024,
+        "path": path.relative_to(root).as_posix(),
+        "directory": directory,
+        "size": None if directory else info.st_size,
+        "modified_at": int(info.st_mtime),
+        "editable": stat.S_ISREG(info.st_mode) and path.suffix.lower() in EDITABLE_SUFFIXES and info.st_size <= 2 * 1024 * 1024,
     }
+
+
+def _scan_children(directory, virtual_names=None):
+    """Enumerate one directory, including the virtual DayZ root without readdir."""
+    if virtual_names is not None:
+        for name in virtual_names:
+            path = directory / name
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                yield path, info
+        return
+    with os.scandir(directory) as children:
+        for child in children:
+            try:
+                info = child.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                # A concurrent log rotation removed this name.
+                continue
+            yield directory / child.name, info
 
 
 def _filter_listing(entries, options):
@@ -290,23 +316,19 @@ def _page_listing(result, payload):
 def _list(root: Path, path_value: Any, policy: dict[str, Any]) -> dict[str, Any]:
     directory = _resolve(root, path_value)
     _guard_path_policy(directory.relative_to(root), policy)
-    if not directory.is_dir(): raise ValueError("path is not a directory")
-    # Virtual top level: do not expose or list the physical 0710 directory.
-    children = (
-        [root / name for name in DAYZ_CUSTOMER_FILE_DIRS if (root / name).is_dir()]
-        if policy.get("_restricted_dayz_root") and directory == root
-        else directory.iterdir()
-    )
+    if not directory.is_dir():
+        raise ValueError("path is not a directory")
+    virtual_names = DAYZ_CUSTOMER_FILE_DIRS if policy.get("_restricted_dayz_root") and directory == root else None
     entries = []
-    for child in sorted(children, key=lambda p: (not p.is_dir(), p.name.lower(), p.name)):
-        if child.is_symlink(): continue
-        rel = child.relative_to(root)
-        try: _guard_path_policy(rel, policy)
-        except PermissionError: continue
-        entries.append(_entry(root, child))
-    # A directory read must not traverse the whole game tree. The explicit
-    # "usage" action remains responsible for the costly quota measurement.
-    # Keep the response key for older consumers, but do not claim 0 bytes.
+    for child, info in _scan_children(directory, virtual_names):
+        try:
+            _guard_path_policy(child.relative_to(root), policy)
+        except PermissionError:
+            continue
+        entry = _entry(root, child, info)
+        if entry is not None:
+            entries.append(entry)
+    entries.sort(key=lambda entry: (not entry["directory"], entry["name"].lower(), entry["name"]))
     return {"path": directory.relative_to(root).as_posix() or ".", "entries": entries, "usage_bytes": None, "limit_bytes": _quota(policy)}
 
 
