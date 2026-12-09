@@ -206,6 +206,47 @@ def _entry(root: Path, path: Path) -> dict[str, Any]:
     }
 
 
+def _filter_listing(entries, options):
+    """Validate and apply customer listing filters before pagination."""
+    if not isinstance(options, dict) or set(options) - {"query", "extension", "sort", "kind"}:
+        raise ValueError("invalid directory listing filters")
+    query = options.get("query", "")
+    extension = options.get("extension", "")
+    sort = options.get("sort", "name")
+    kind = options.get("kind", "all")
+    if not isinstance(query, str) or len(query) > 200:
+        raise ValueError("invalid directory search")
+    if not isinstance(extension, str) or len(extension) > 32:
+        raise ValueError("invalid directory extension")
+    extension = extension.strip().lower().lstrip(".")
+    if extension and (not extension.isascii() or not all(c.isalnum() or c in "._-" for c in extension)):
+        raise ValueError("invalid directory extension")
+    if sort not in ("name", "modified", "size") or kind not in ("all", "files", "directories"):
+        raise ValueError("invalid directory listing order or kind")
+    query = query.strip().lower()
+    filtered = []
+    for entry in entries:
+        directory = entry["directory"]
+        name = entry["name"]
+        if kind == "files" and directory or kind == "directories" and not directory:
+            continue
+        if query and query not in name.lower():
+            continue
+        if extension and (directory or not name.lower().endswith("." + extension)):
+            continue
+        filtered.append(entry)
+    def key(entry):
+        directory = entry["directory"]
+        name = entry["name"]
+        value = 0
+        if sort == "modified":
+            value = -entry["modified_at"]
+        elif sort == "size" and not directory:
+            value = -(entry["size"] or 0)
+        return (not directory, value, name.lower(), name)
+    return sorted(filtered, key=key)
+
+
 def _page_listing(result, payload):
     """Opt-in v1 pagination; legacy callers still receive the complete list."""
     if not payload or "list_version" not in payload:
@@ -219,6 +260,22 @@ def _page_listing(result, payload):
     if type(limit) is not int or not 1 <= limit <= 200:
         raise ValueError("invalid directory listing limit")
     entries = result["entries"]
+    metadata = {}
+    if "filters" in payload:
+        import hashlib
+        entries = _filter_listing(entries, payload["filters"])
+        # Hash only the ordered names/types, not live file sizes or timestamps.
+        # Metadata changes that reorder the selected results change this token.
+        identity = [[e["name"], e["directory"]] for e in entries]
+        token = hashlib.sha256(json.dumps(identity, ensure_ascii=True, separators=(",", ":")).encode("ascii")).hexdigest()
+        previous = payload.get("snapshot")
+        if previous is not None and (not isinstance(previous, str) or len(previous) != 64
+                                     or any(c not in "0123456789abcdef" for c in previous)):
+            raise ValueError("invalid directory listing snapshot")
+        changed = previous is not None and previous != token
+        if changed:
+            offset = 0
+        metadata = {"filters_applied": True, "snapshot": token, "snapshot_changed": changed}
     total = len(entries)
     offset = min(offset, ((total - 1) // limit) * limit if total else 0)
     end = min(offset + limit, total)
@@ -226,6 +283,7 @@ def _page_listing(result, payload):
         "version": 1, "offset": offset, "limit": limit, "total": total,
         "next_offset": end if end < total else None,
         "previous_offset": max(0, offset - limit) if offset else None,
+        **metadata,
     }}
 
 

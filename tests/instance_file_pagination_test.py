@@ -64,3 +64,46 @@ def test_empty_and_shrunk_directory(client):
                                 {"list_version": 1, "offset": 500})
     assert page["entries"] == [100]
     assert page["pagination"]["previous_offset"] == 0
+
+
+def test_filtered_pages_and_snapshot(client, tmp_path):
+    for name in ("alpha.log", "Beta.LOG", "alpha.adm", "other.txt"):
+        (tmp_path / name).write_text(name)
+    (tmp_path / "alpha.log.dir").mkdir()
+    result = client._list(tmp_path, ".", {})
+    options = {"list_version": 1, "limit": 1,
+               "filters": {"query": "ALPHA", "extension": ".LOG", "sort": "name"}}
+    page = client._page_listing(result, options)
+    assert [e["name"] for e in page["entries"]] == ["alpha.log"]
+    assert page["pagination"]["total"] == 1
+    assert page["pagination"]["filters_applied"] is True
+    snapshot = page["pagination"]["snapshot"]
+    (tmp_path / "alpha2.log").touch()
+    result = client._list(tmp_path, ".", {})
+    page = client._page_listing(result, {**options, "snapshot": snapshot, "offset": 1})
+    assert page["pagination"]["snapshot_changed"] is True
+    assert page["pagination"]["offset"] == 0
+    second = client._page_listing(result, {**options, "snapshot": page["pagination"]["snapshot"], "offset": 1})
+    assert [e["name"] for e in second["entries"]] == ["alpha2.log"]
+    assert second["pagination"]["snapshot_changed"] is False
+
+
+def test_filter_sort_and_kind(client, tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b.log").write_bytes(b"x")
+    (tmp_path / "c.log").write_bytes(b"xxx")
+    result = client._list(tmp_path, ".", {})
+    page = client._page_listing(result, {"list_version": 1, "filters": {"kind": "files", "sort": "size"}})
+    assert [e["name"] for e in page["entries"]] == ["c.log", "b.log"]
+    page = client._page_listing(result, {"list_version": 1, "filters": {"kind": "directories"}})
+    assert [e["name"] for e in page["entries"]] == ["a"]
+
+
+@pytest.mark.parametrize("options", [
+    {"filters": []}, {"filters": {"sort": "bad"}},
+    {"filters": {"extension": "../log"}}, {"filters": {"query": 3}},
+    {"filters": {}, "snapshot": "bad"},
+])
+def test_invalid_filters(client, options):
+    with pytest.raises(ValueError):
+        client._page_listing({"entries": []}, {"list_version": 1, **options})
