@@ -179,6 +179,47 @@ def save_policy(agent_id, instance_id, proposal, expected, confirmed_hash):
         return _save_at(fd, agent_id, instance_id, proposal, expected, confirmed_hash, 0)
 
 
+def _read_audit_at(fd, agent_id, instance_id, owner):
+    if fd is None:
+        return None
+    _check_directory(fd, owner, True)
+    name = _filename(agent_id, instance_id).removesuffix(".json") + ".audit.json"
+    previous = None
+    try:
+        audit_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
+    except FileNotFoundError:
+        pass
+    else:
+        with os.fdopen(audit_fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner
+                    or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600
+                    or info.st_size > _MAX):
+                raise PermissionError("unsafe retention audit file")
+            data = stream.read(_MAX + 1)
+            after = os.fstat(stream.fileno())
+            if len(data) > _MAX or (info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                raise ValueError("retention audit changed during read")
+        previous = json.loads(data)
+        if (not isinstance(previous, dict) or set(previous) != {"receipt", "receipt_sha256"}
+                or previous["receipt_sha256"] != proposal_hash(previous["receipt"])):
+            raise ValueError("invalid retention audit digest")
+        receipt = previous["receipt"]
+        if (not isinstance(receipt, dict) or receipt.get("agent_id") != agent_id
+                or receipt.get("instance_id") != instance_id
+                or receipt.get("mode") != "dry_run" or receipt.get("execution_authorized") is not False
+                or receipt.get("closure_proven") is not False
+                or not isinstance(receipt.get("day_utc"), str)):
+            raise ValueError("invalid retention audit identity")
+    return previous
+
+
+def load_audit(agent_id, instance_id):
+    _filename(agent_id, instance_id)
+    with _store_dir(False) as fd:
+        return _read_audit_at(fd, agent_id, instance_id, 0)
+
+
 def _audit_at(fd, agent_id, instance_id, instance_root, now_ns, owner):
     """Publish the latest daily dry-run for a stored revision; no game mutations."""
     from datetime import datetime, timezone
@@ -195,33 +236,9 @@ def _audit_at(fd, agent_id, instance_id, instance_root, now_ns, owner):
             return {"status": "not_configured", "instance_id": instance_id,
                     "execution_authorized": False, "policy_persisted": False}
         revision = stored["proposal_sha256"]
-        previous = None
-        try:
-            audit_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
-        except FileNotFoundError:
-            pass
-        else:
-            with os.fdopen(audit_fd, "rb") as stream:
-                info = os.fstat(stream.fileno())
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner
-                        or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600
-                        or info.st_size > _MAX):
-                    raise PermissionError("unsafe retention audit file")
-                data = stream.read(_MAX + 1)
-                after = os.fstat(stream.fileno())
-                if len(data) > _MAX or (info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
-                    raise ValueError("retention audit changed during read")
-            previous = json.loads(data)
-            if (not isinstance(previous, dict) or set(previous) != {"receipt", "receipt_sha256"}
-                    or previous["receipt_sha256"] != proposal_hash(previous["receipt"])):
-                raise ValueError("invalid retention audit digest")
+        previous = _read_audit_at(fd, agent_id, instance_id, owner)
+        if previous is not None:
             receipt = previous["receipt"]
-            if (not isinstance(receipt, dict) or receipt.get("agent_id") != agent_id
-                    or receipt.get("instance_id") != instance_id
-                    or receipt.get("mode") != "dry_run" or receipt.get("execution_authorized") is not False
-                    or receipt.get("closure_proven") is not False
-                    or not isinstance(receipt.get("day_utc"), str)):
-                raise ValueError("invalid retention audit identity")
             if receipt["day_utc"] > day:
                 raise ValueError("audit clock moved backwards")
             if receipt["day_utc"] == day and receipt.get("proposal_sha256") == revision:

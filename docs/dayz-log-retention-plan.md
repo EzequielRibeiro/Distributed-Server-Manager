@@ -197,3 +197,32 @@ wall time. The Controller can retrieve the latest preview for the currently
 assigned Agent after reload, with its operation ID and digest shown separately
 from any edited form. No browser-local persistent storage is used. No stored
 policy or remote privileged write is authorized.
+
+
+## Increment 11 — dedicated protected policy helper
+
+The root-only protocol supports show, save and audit-show for one identity
+(agent ID and instance ID pinned by the trusted local caller). It accepts
+bounded JSON over stdin, rejects duplicate keys/unknown fields, correlates a
+request ID, and never accepts filesystem paths or game commands. Save requires
+exact instance confirmation, reviewed digest, previous revision, mandatory
+existing update-admission lock (no provisioning) and inactive maintenance
+hold. The existing 0700/0600 store and monotonic investigation holds remain
+unchanged. Audit-show reads the last existing receipt and labels whether it
+matches the observed policy revision; it is not a transaction across two files.
+
+For standalone and Hybrid, the same helper source must be provisioned from a
+verified signed release into /usr/local/libexec/capivara-dayz-log-policy by
+root, with root-owned non-writable ancestors and regular single-link source
+files. The bundle comprises dayz_log_policy_helper.py plus the five named
+MODULES in that file. Invoke only with /usr/bin/python3 -I -S -B and the
+root-pinned --agent-id/--instance-id arguments. The helper refuses execution
+from the ordinary checkout/runtime and loads the named source files directly,
+not Python cache or customer-writable paths. Ownership is a runtime boundary,
+not a substitute for verification of the signed release.
+
+This increment intentionally does not install the bundle, grant polkit/sudo
+permissions, expose stdin to the Agent, or connect the web UI to a root
+process. Such transport needs separate reviewed identity enrollment and
+correlated request/response custody. Do not invoke the existing Hybrid
+writable runtime as root. No game file, service or permission is changed.
