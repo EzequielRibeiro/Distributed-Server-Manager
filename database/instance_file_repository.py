@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+from datetime import datetime
 from typing import Any, Iterator
 import uuid
 
@@ -14,6 +15,43 @@ VALID_ACTIONS = {
     "mkdir", "delete", "rename", "move", "extract", "settings_surface",
 }
 FINAL_STATES = {"completed", "failed"}
+
+
+# Only foreground reads may overtake fresh usage measurements. Never cross a
+# queued mutation or another non-usage operation. The database clock ages the
+# oldest request; malformed/mixed timestamp evidence falls back to FIFO.
+_QUEUE_LOOKAHEAD = 8
+_USAGE_MAX_DEFERRAL_SECONDS = 30
+_INTERACTIVE_READS = {"list", "read_text"}
+
+
+def _timestamp(value):
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    raise ValueError("invalid queue timestamp")
+
+
+def _select_file_command(rows):
+    if not rows:
+        return None
+    oldest = rows[0]
+    if oldest["action"] != "usage":
+        return oldest
+    try:
+        age = (_timestamp(oldest["queue_now"]) - _timestamp(oldest["created_at"])).total_seconds()
+    except (TypeError, ValueError, OverflowError):
+        return oldest
+    if not 0 <= age < _USAGE_MAX_DEFERRAL_SECONDS:
+        return oldest
+    for candidate in rows[1:_QUEUE_LOOKAHEAD]:
+        action = candidate["action"]
+        if action in _INTERACTIVE_READS:
+            return candidate
+        if action != "usage":
+            break
+    return oldest
 
 
 class InstanceFileRepository:
@@ -111,19 +149,25 @@ class InstanceFileRepository:
     def command_for_agent(self, agent_id: str) -> dict[str, Any] | None:
         ph = self.dialect.placeholder
         with self.session(transaction=True) as session:
-            row = session.execute(
-                "SELECT command_id FROM instance_file_commands "
-                f"WHERE agent_id={ph} AND status='queued' ORDER BY created_at ASC LIMIT 1",
+            rows = session.execute(
+                f"SELECT command_id,action,created_at,{self.dialect.current_timestamp} AS queue_now "
+                "FROM instance_file_commands "
+                f"WHERE agent_id={ph} AND status='queued' "
+                f"ORDER BY created_at ASC,command_id ASC LIMIT {_QUEUE_LOOKAHEAD}",
                 (agent_id,),
-            ).fetchone()
+            ).fetchall()
+            row = _select_file_command(rows)
             if row is None:
                 return None
             command_id = str(row["command_id"])
-            session.execute(
+            claimed = session.execute(
                 f"UPDATE instance_file_commands SET status='delivered',delivered_at={self.dialect.current_timestamp},updated_at={self.dialect.current_timestamp} "
-                f"WHERE command_id={ph} AND status='queued'",
-                (command_id,),
+                f"WHERE command_id={ph} AND agent_id={ph} AND status='queued'",
+                (command_id, agent_id),
             )
+            # The same queued command may have been claimed by another request.
+            if claimed.rowcount != 1:
+                return None
         state = self.snapshot(command_id)
         return {
             "command_id": state["command_id"],

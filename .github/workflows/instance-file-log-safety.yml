@@ -60,6 +60,7 @@ jobs:
           "$PY" -m pytest -q tests/instance_file_pagination_test.py
           "$PY" -m pytest -q tests/instance_file_page_cache_test.py
           "$PY" -m pytest -q tests/customer_instance_file_security_test.py
+          "$PY" -m pytest -q tests/instance_file_queue_priority_test.py
       - name: Exercise read-only diagnostics, holds and retention planning
         run: |
           PY="$RUNNER_TEMP/dsm-file-tests/bin/python"
