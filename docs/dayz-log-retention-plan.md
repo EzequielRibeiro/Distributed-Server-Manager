@@ -246,3 +246,27 @@ inodes; differing existing bundles fail closed pending reviewed replacement.
 No automatic replacement/upgrade, installation hook, polkit grant, timer
 enablement or remote transport is introduced. The provisioner is deliberately
 manual until its signed release and operational admission are authorized.
+
+
+## Increment 13 — optional local privileged transport
+
+The same six-file signed helper bundle now supports a single-request Unix
+socket mode. An explicit root-owned 0600 enrollment file at
+/etc/capivara-dsm/dayz-log-policy-transport.json pins service UID to one Agent
+ID and per-instance allowed actions (show/save/audit-show). Kernel SO_PEERCRED
+is used; a caller cannot supply UID. The client checks root socket ownership
+and root peer UID, correlates request/response IDs and rejects non-dry-run
+results. Input/output and deadlines are bounded. No path or lifecycle
+command is accepted. The service peer is trusted as an administrative
+transport, not proof of an end-user admin session: the Controller must still
+enforce global-admin authentication before queueing operations.
+
+The socket/service templates are examples only, not included in automatic
+installation or enabled. Default socket 0600 root:root is inaccessible to
+the unprivileged service; an explicitly reviewed service-group mapping and
+enrollment would be required. The existing policy store must already exist
+for the sandbox writable path; no permissions are automatically repaired.
+No polkit/sudo grant or runtime execution from writable Hybrid code.
+The new unprivileged client is not yet called by the DayZ operation handler
+or UI. Do not activate until signed bundle, identities, service mapping,
+Controller authorization and mixed-version handling have been homologated.

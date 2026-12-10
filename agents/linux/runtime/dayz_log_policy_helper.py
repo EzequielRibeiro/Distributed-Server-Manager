@@ -123,11 +123,108 @@ def _load_bundle():
             sys.modules["game_uptime_maintenance_hold"].observe)
 
 
+
+ENROLLMENT = Path("/etc/capivara-dsm/dayz-log-policy-transport.json")
+
+
+def _peer_enrollment(data, uid, request):
+    """Authorize a local service identity, not an end-user session."""
+    if (not isinstance(data, dict) or set(data) != {"schema_version", "peers"}
+            or type(data["schema_version"]) is not int or data["schema_version"] != 1
+            or not isinstance(data["peers"], dict) or len(data["peers"]) > 64):
+        raise ValueError("invalid transport enrollment")
+    if type(uid) is not int or uid <= 0:
+        raise PermissionError("unprivileged enrolled peer required")
+    peer = data["peers"].get(str(uid))
+    if (not isinstance(peer, dict) or set(peer) != {"agent_id", "instances"}
+            or not isinstance(peer["instances"], dict) or len(peer["instances"]) > 4096):
+        raise PermissionError("peer not enrolled")
+    agent = identity(peer["agent_id"])
+    if not isinstance(request, dict) or request.get("agent_id") != agent:
+        raise PermissionError("peer Agent mismatch")
+    instance = identity(request.get("instance_id"))
+    actions = peer["instances"].get(instance)
+    if (not isinstance(actions, list) or not actions or
+            any(type(a) is not str or a not in {"show", "save", "audit-show"} for a in actions)
+            or request.get("action") not in actions):
+        raise PermissionError("instance or action not enrolled")
+    return agent, instance
+
+
+def _read_enrollment():
+    for parent in reversed(ENROLLMENT.parents):
+        info = parent.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise PermissionError("unsafe enrollment directory")
+    fd = os.open(ENROLLMENT, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0 or before.st_nlink != 1
+                or stat.S_IMODE(before.st_mode) != 0o600 or before.st_size > MAX_REQUEST):
+            raise PermissionError("unsafe enrollment file")
+        raw = stream.read(MAX_REQUEST + 1)
+        after = os.fstat(stream.fileno())
+        if (before.st_size, before.st_ctime_ns, before.st_mtime_ns) != (after.st_size, after.st_ctime_ns, after.st_mtime_ns):
+            raise PermissionError("enrollment changed during read")
+    return parse_request(raw)
+
+
+def serve_peer(conn, *, enrollment, store, admission, observe, peer_uid=None):
+    """One bounded request per connected Unix socket, authenticated by kernel UID."""
+    import socket
+    import struct
+    import time
+    if peer_uid is None:
+        _, peer_uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+    # The total input deadline is bounded even for a trickling client.
+    expires = time.monotonic() + 5
+    raw = bytearray()
+    while True:
+        remaining = expires - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("request deadline exceeded")
+        conn.settimeout(remaining)
+        chunk = conn.recv(min(16384, MAX_REQUEST + 1 - len(raw)))
+        if not chunk:
+            break
+        raw.extend(chunk)
+        if len(raw) > MAX_REQUEST:
+            raise ValueError("request exceeds size limit")
+    request = parse_request(bytes(raw))
+    agent, instance = _peer_enrollment(enrollment, peer_uid, request)
+    result = execute(agent, instance, request, store=store, admission=admission, observe=observe)
+    response = json.dumps(result, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
+    if len(response) > MAX_REQUEST * 2:
+        raise ValueError("helper response exceeds size limit")
+    conn.settimeout(5)
+    conn.sendall(response)
+
+
+def socket_main():
+    import socket
+    store, admission, observe = _load_bundle()
+    # systemd Accept=yes passes the connected socket via StandardInput=socket.
+    with socket.fromfd(0, socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        try:
+            serve_peer(conn, enrollment=_read_enrollment(), store=store, admission=admission, observe=observe)
+            return 0
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+            # Do not leak host details to rejected peers. EOF is a failed request.
+            return 2
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--agent-id", required=True)
-    parser.add_argument("--instance-id", required=True)
+    parser.add_argument("--agent-id")
+    parser.add_argument("--instance-id")
+    parser.add_argument("--socket", action="store_true")
     args = parser.parse_args()
+    if args.socket:
+        if args.agent_id is not None or args.instance_id is not None:
+            parser.error("socket mode obtains identity from enrollment")
+        return socket_main()
+    if args.agent_id is None or args.instance_id is None:
+        parser.error("agent and instance IDs required")
     try:
         store, admission, observe = _load_bundle()
         request = parse_request(sys.stdin.buffer.read(MAX_REQUEST + 1))
