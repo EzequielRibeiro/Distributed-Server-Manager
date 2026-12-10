@@ -119,12 +119,15 @@ class ContentContractTest(unittest.TestCase):
   self.assertEqual(parse_workshop_package("221100:123456"),("221100","123456"))
   manifest='''"AppWorkshop"\n{\n "WorkshopItemDetails"\n {\n  "123456"\n  {\n   "timeupdated" "100"\n  }\n }\n}'''
   self.assertEqual(parse_workshop_manifest(manifest,"123456"),"100")
-  with tempfile.TemporaryDirectory() as td:
-   root=Path(td);path=root/"tools/steamcmd/steamapps/workshop/appworkshop_221100.acf";path.parent.mkdir(parents=True);path.write_text(manifest,encoding="utf-8")
+  with tempfile.TemporaryDirectory() as td, patch.dict("os.environ",{"CAPIVARA_STEAM_HOME":""}):
+   root=Path(td);self.enterContext(patch.object(Path,"home",return_value=root));path=root/"tools/steamcmd/steamapps/workshop/appworkshop_221100.acf";path.parent.mkdir(parents=True);path.write_text(manifest,encoding="utf-8")
    def opener(request,timeout=30):return _Response({"response":{"publishedfiledetails":[{"time_updated":101}]}})
-   detail=detect_content_update({"provider":"steam","content_type":"workshop","package_id":"221100:123456"},root,opener=opener,force_refresh=True)
+   detail=detect_content_update({"provider":"steam","content_type":"workshop","package_id":"221100:123456","installed_version":"100"},root,opener=opener,force_refresh=True)
    self.assertEqual(detail["state"],"update_available");self.assertEqual(detail["installed_revision"],"100");self.assertEqual(detail["available_revision"],"101");self.assertTrue(detail["rollback_supported"])
-   canonical=detect_content_update({"provider":"steam-workshop","content_type":"workshop","package_id":"221100:123456"},root,opener=opener,force_refresh=True);self.assertTrue(canonical["detector_supported"]);self.assertEqual(canonical["state"],"update_available")
+   canonical=detect_content_update({"provider":"steam-workshop","content_type":"workshop","package_id":"221100:123456","installed_version":"100"},root,opener=opener,force_refresh=True);self.assertTrue(canonical["detector_supported"]);self.assertEqual(canonical["state"],"update_available")
+   for receipt in ({},{"installed_version":"99"}):
+    unverified=detect_content_update({"provider":"steam-workshop","content_type":"workshop","package_id":"221100:123456",**receipt},root,opener=opener,force_refresh=True)
+    self.assertEqual(unverified["state"],"unknown");self.assertIsNone(unverified["installed_revision"]);self.assertEqual(unverified["available_revision"],"101")
  def test_non_workshop_content_detector_fails_closed(self):
   detail=detect_content_update({"provider":"http","content_type":"mod","package_id":"x"},Path("/tmp"));self.assertFalse(detail["detector_supported"]);self.assertEqual(detail["state"],"unsupported")
  def test_update_inventory_is_game_neutral_and_windows_parity_exists(self):
