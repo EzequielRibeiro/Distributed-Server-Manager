@@ -120,3 +120,55 @@ def test_retention_proposal_rejects_unauthorized_request(tmp_path, uid, agent):
         ["instance", "log-retention-preview", "fixture01", "--json"])
     assert code == 3, error
     assert not output
+
+
+
+@pytest.mark.parametrize("active", [True, None, False])
+def test_scheduled_audit_fences_maintenance(tmp_path, active):
+    from contextlib import contextmanager
+    import game_uptime_privileged_flock
+    import game_uptime_maintenance_hold
+    import dayz_log_policy_store
+
+    record = {"agent_id": "local", "game_id": "dayz", "instance_state_root": str(tmp_path),
+              "files_root": str(tmp_path)}
+    events = []
+
+    @contextmanager
+    def admission(*, provision):
+        assert provision is False
+        events.append("lock")
+        try:
+            yield
+        finally:
+            events.append("unlock")
+
+    with patch.object(game_uptime_privileged_flock, "exclusive_update_admission", admission), \
+         patch.object(game_uptime_maintenance_hold, "observe", return_value={"active": active}), \
+         patch.object(dayz_log_policy_store, "audit_policy", return_value={"status": "recorded"}) as audit:
+        code, output, error = run({"agent_id": "local"}, record, 0,
+            ["instance", "log-retention-audit", "fixture01", "--json"])
+    assert events == ["lock", "unlock"]
+    if active is False:
+        assert code == 0, error
+        assert json.loads(output)["status"] == "recorded"
+        audit.assert_called_once()
+    else:
+        assert code == 2, error
+        assert "maintenance hold" in error
+        audit.assert_not_called()
+
+
+def test_scheduled_audit_lock_unavailable(tmp_path):
+    import game_uptime_privileged_flock
+    import dayz_log_policy_store
+    record = {"agent_id": "local", "game_id": "dayz", "instance_state_root": str(tmp_path),
+              "files_root": str(tmp_path)}
+    with patch.object(game_uptime_privileged_flock, "exclusive_update_admission",
+                      side_effect=game_uptime_privileged_flock.PrivilegedHelperFenceUnavailable("lock_busy")), \
+         patch.object(dayz_log_policy_store, "audit_policy") as audit:
+        code, output, error = run({"agent_id": "local"}, record, 0,
+            ["instance", "log-retention-audit", "fixture01", "--json"])
+    assert code == 2 and "lock_busy" in error
+    assert not output
+    audit.assert_not_called()

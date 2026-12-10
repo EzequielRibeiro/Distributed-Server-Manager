@@ -124,3 +124,23 @@ outside the game service. Do not enable a timer until the installation's
 standalone/Hybrid command and maintenance fencing have been verified; avoid
 the backup window. No automatic timer installation, privileged web transport,
 cleanup executor or production change is included.
+
+
+## Increment 7 — optional standalone timer template
+
+The repository includes opt-in standalone service/timer examples under
+agents/linux/services. They are deliberately not added to automatic package
+installation, updater unit mapping, polkit, or enablement. An administrator
+must review the installed signed runtime, explicitly install the two units
+and enable only an exact owned instance when operationally authorized.
+The proposed 09:00 UTC (06:00 BRT) is not a confirmed backup-safe window;
+check backup duration and maintenance windows first. Do not install these
+examples on Hybrid without a separately reviewed signed-runtime mapping.
+
+The local audit now acquires the existing nonblocking update-admission lock
+without provisioning or repairing it and refuses active/uncertain maintenance
+hold. Failure to obtain this existing lock fails closed. The timer does not
+claim to serialize with backups; it runs at low CPU and IO priority with a
+120-second timeout, and is not automatically replayed after a missed day.
+Its writable systemd scope is the existing policy directory only. It does
+not grant the Dashboard or Agent new polkit permissions.

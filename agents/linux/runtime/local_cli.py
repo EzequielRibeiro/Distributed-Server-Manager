@@ -526,7 +526,13 @@ def _instance_log_policy(config: dict[str, Any], args) -> dict[str, Any]:
     agent_id = str(config.get("agent_id") or "")
     try:
         if args.instance_action == "log-retention-audit":
-            return audit_policy(agent_id, args.instance_id, state, time.time_ns())
+            from game_uptime_privileged_flock import exclusive_update_admission
+            from game_uptime_maintenance_hold import observe
+            # Never provision or repair a lock from scheduled maintenance.
+            with exclusive_update_admission(provision=False):
+                if observe()["active"] is not False:
+                    raise RuntimeError("retention audit blocked by maintenance hold")
+                return audit_policy(agent_id, args.instance_id, state, time.time_ns())
         if args.instance_action == "log-retention-save":
             if args.confirm != args.instance_id:
                 raise ValueError("confirmation must exactly match the instance ID")
