@@ -17,13 +17,13 @@ finally:
     sys.path.pop(0)
 
 
-def run(config, record, uid):
+def run(config, record, uid, arguments=None):
     stdout, stderr = StringIO(), StringIO()
     with patch.object(local_cli, "_read_config", return_value=config), \
          patch.object(local_cli.os, "geteuid", return_value=uid), \
          patch.object(instance_runtime, "get_instance", return_value=record), \
          redirect_stdout(stdout), redirect_stderr(stderr):
-        code = local_cli.main(["instance", "log-diagnostics", "fixture01", "--json"])
+        code = local_cli.main(arguments if arguments is not None else ["instance", "log-diagnostics", "fixture01", "--json"])
     return code, stdout.getvalue(), stderr.getvalue()
 
 
@@ -56,4 +56,67 @@ def test_diagnostics_rejects_unauthorized_or_wrong_root(tmp_path, uid, agent, ga
               "files_root": str(tmp_path if root_match else tmp_path / "other")}
     code, output, error = run({"agent_id": "local"}, record, uid)
     assert code == expected, error
+    assert not output
+
+
+def test_retention_proposal_holds_and_policy_are_read_only(tmp_path):
+    import os
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    held = "DayZServer_2026-01-01_01-00-00.RPT"
+    names = [held, "DayZServer_2026-01-01_02-00-00.RPT",
+             "DayZServer_2026-01-01_01-00-00.ADM", "server.cfg"]
+    for name in names:
+        (profiles / name).write_bytes(b"unchanged")
+    def snapshot():
+        return {p.name: (p.read_bytes(), p.stat().st_ino, p.stat().st_mode,
+                         p.stat().st_uid, p.stat().st_gid, p.stat().st_mtime_ns,
+                         p.stat().st_ctime_ns, os.listxattr(p))
+                for p in profiles.iterdir()}
+    before = snapshot()
+    record = {"agent_id": "local", "game_id": "dayz", "instance_state_root": str(tmp_path),
+              "files_root": str(tmp_path)}
+    args = ["instance", "log-retention-preview", "fixture01", "--json",
+            "--rpt-days", "14", "--rpt-count", "25", "--hold", held, "--hold", held]
+    code, output, error = run({"agent_id": "local"}, record, 0, args)
+    assert code == 0, error
+    result = json.loads(output)
+    assert result["policy"]["rpt"] == {"days": 14, "count": 25}
+    assert result["policy"]["adm"]["count"] is None
+    assert result["investigation_holds"] == [held]
+    assert result["administrative_logs_protected"] is True
+    assert result["execution_authorized"] is False
+    assert result["closure_proven"] is False
+    assert result["policy_persisted"] is False
+    assert result["retention"]["candidate_count"] == 0
+    reasons = result["retention"]["protected_by_reason"]
+    assert reasons["investigation_hold"]["count"] == 1
+    assert reasons["closure_unproven"]["count"] == 1
+    assert reasons["administrative_log_protected"]["count"] == 1
+    code, output, error = run({"agent_id": "local"}, record, 0, args)
+    assert code == 0, error
+    assert json.loads(output)["proposal_sha256"] == result["proposal_sha256"]
+    assert snapshot() == before
+
+
+@pytest.mark.parametrize("extra", [
+    ["--rpt-days", "0"], ["--log-count", "50001"],
+    ["--hold", "../private"], ["--hold", "a\\b"], ["--hold", "."],
+])
+def test_retention_proposal_rejects_invalid_inputs(tmp_path, extra):
+    record = {"agent_id": "local", "game_id": "dayz", "instance_state_root": str(tmp_path),
+              "files_root": str(tmp_path)}
+    code, output, error = run({"agent_id": "local"}, record, 0,
+        ["instance", "log-retention-preview", "fixture01", "--json", *extra])
+    assert code == 2, error
+    assert not output
+
+
+@pytest.mark.parametrize("uid,agent", [(1000, "local"), (0, "foreign")])
+def test_retention_proposal_rejects_unauthorized_request(tmp_path, uid, agent):
+    record = {"agent_id": agent, "game_id": "dayz", "instance_state_root": str(tmp_path),
+              "files_root": str(tmp_path)}
+    code, output, error = run({"agent_id": "local"}, record, uid,
+        ["instance", "log-retention-preview", "fixture01", "--json"])
+    assert code == 3, error
     assert not output

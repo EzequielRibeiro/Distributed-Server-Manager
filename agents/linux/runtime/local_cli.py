@@ -441,13 +441,11 @@ def _emit(payload: Any, *, as_json: bool) -> None:
         print(_human_scalar(payload))
 
 
-def _instance_log_diagnostics(config: dict[str, Any], instance_id: str) -> dict[str, Any]:
+def _owned_dayz_log_root(config: dict[str, Any], instance_id: str):
     """Administrator-only, read-only view of the owned DayZ profiles directory."""
     if os.geteuid() != 0:
         raise PermissionError("local log diagnostics requires root (sudo cap)")
     from instance_runtime import _owned
-    from dayz_log_diagnostics import summarize_log_generation, preview_retention
-    import time
 
     record = _owned(config, instance_id)
     if str(record.get("game_id") or "").lower() != "dayz":
@@ -456,6 +454,14 @@ def _instance_log_diagnostics(config: dict[str, Any], instance_id: str) -> dict[
     files = Path(str(record.get("files_root") or ""))
     if not state.is_absolute() or state != files or state.is_symlink():
         raise ValueError("DayZ private instance files root is missing or inconsistent")
+    return record, state
+
+
+def _instance_log_diagnostics(config: dict[str, Any], instance_id: str) -> dict[str, Any]:
+    from dayz_log_diagnostics import summarize_log_generation, preview_retention
+    import time
+
+    record, state = _owned_dayz_log_root(config, instance_id)
     arguments = record.get("arguments")
     if not isinstance(arguments, list):
         arguments = []
@@ -468,6 +474,47 @@ def _instance_log_diagnostics(config: dict[str, Any], instance_id: str) -> dict[
     summary["flags_source"] = "configured_instance_record"
     return {"instance_id": instance_id, "diagnostics": summary,
             "retention": preview, "execution_authorized": False}
+
+
+def _instance_log_retention_preview(config: dict[str, Any], args) -> dict[str, Any]:
+    """Evaluate an explicit per-instance proposal, without granting closure or deletion."""
+    import hashlib
+    import time
+    from dayz_log_retention import DEFAULT_RETENTION, _policy
+    from dayz_log_diagnostics import preview_retention
+
+    _, state = _owned_dayz_log_root(config, args.instance_id)
+    overrides = {}
+    for kind, (days, count) in DEFAULT_RETENTION.items():
+        requested_days = getattr(args, kind + "_days", None)
+        requested_count = getattr(args, kind + "_count", None)
+        overrides[kind] = (days if requested_days is None else requested_days,
+                           count if requested_count is None else requested_count)
+    effective = _policy(overrides)
+    holds = args.hold
+    if len(holds) > 256 or any(
+        not name or name in {".", ".."} or "/" in name or "\\" in name
+        or len(name.encode("utf-8")) > 255 or any(ord(c) < 32 or ord(c) == 127 for c in name)
+        for name in holds
+    ):
+        raise ValueError("invalid investigation hold filename or count")
+    proposal = {
+        "instance_id": args.instance_id,
+        "policy": {kind: {"days": days, "count": count}
+                   for kind, (days, count) in sorted(effective.items())},
+        "investigation_holds": sorted(set(holds)),
+        "administrative_logs_protected": True,
+    }
+    digest = hashlib.sha256(json.dumps(proposal, ensure_ascii=True, sort_keys=True,
+                                       separators=(",", ":")).encode("ascii")).hexdigest()
+    try:
+        preview = preview_retention(state, now_ns=time.time_ns(), overrides=effective,
+                                    investigation_holds=proposal["investigation_holds"])
+    except OSError as exc:
+        raise RuntimeError("DayZ profiles inventory unavailable") from exc
+    return {**proposal, "proposal_sha256": digest, "retention": preview,
+            "policy_persisted": False, "closure_proven": False,
+            "execution_authorized": False}
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -536,6 +583,15 @@ def _parser() -> argparse.ArgumentParser:
         item = instance_sub.add_parser(name)
         item.add_argument("instance_id")
         item.add_argument("--json", action="store_true", dest="as_json")
+    retention = instance_sub.add_parser("log-retention-preview")
+    retention.add_argument("instance_id")
+    retention.add_argument("--json", action="store_true", dest="as_json")
+    retention.add_argument("--hold", action="append", default=[], metavar="FILENAME",
+                           help="Protect this exact log filename in the preview; repeat as needed")
+    for kind in ("log", "rpt", "adm", "mdmp"):
+        retention.add_argument("--" + kind + "-days", type=int)
+        if kind != "adm":
+            retention.add_argument("--" + kind + "-count", type=int)
     recovery = instance_sub.add_parser("recover-serverpack")
     recovery.add_argument("instance_id")
     recovery.add_argument("--confirm", required=True, help="Repeat the exact instance ID")
@@ -613,6 +669,8 @@ def main(argv: list[str] | None = None) -> int:
                 payload = instance_status(config, args.instance_id)
             elif args.instance_action == "log-diagnostics":
                 payload = _instance_log_diagnostics(config, args.instance_id)
+            elif args.instance_action == "log-retention-preview":
+                payload = _instance_log_retention_preview(config, args)
             elif args.instance_action == "recover-serverpack":
                 if os.geteuid() != 0:
                     raise PermissionError("local Server Pack recovery requires root (sudo cap)")

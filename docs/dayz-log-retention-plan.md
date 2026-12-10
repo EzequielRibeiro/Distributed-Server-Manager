@@ -57,3 +57,25 @@ script and error logs. Startup cycles are a demonstrated contributor,
 not a complete root cause. Preserve admin logs; investigate recurrent
 starts and errors before changing native switches. No live deployment,
 configuration mutation or deletion was performed.
+
+
+## Increment 4 — explicit administrative policy preview
+
+For a future authorized installation, an administrator may propose retention
+per owned Linux DayZ instance, without applying or persisting it:
+
+    cap agent instance log-retention-preview INSTANCE_ID --rpt-days 14 --rpt-count 50 --json
+
+Optional --log-days, --log-count, --rpt-days, --rpt-count, --adm-days,
+--mdmp-days, --mdmp-count and repeated --hold FILENAME use the planner's
+validated limits. ADM cannot receive a count ceiling or be enabled for
+deletion through this command. Holds use exact filenames and protect
+matching entries in this preview only. Unknown families remain excluded.
+
+The JSON receipt contains the effective proposal, deterministic SHA-256 of
+the proposal, protection counts and bytes, policy_persisted=false,
+closure_proven=false and execution_authorized=false. No candidate is
+authorized by this receipt. No files, permissions or persistent policy
+are modified; it is not a scheduler or a cleanup executor. Persistent
+administrative policy, reliable closure evidence, authenticated UI,
+scheduled audit and race-safe authorized execution remain separate gates.
