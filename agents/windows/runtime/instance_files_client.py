@@ -91,10 +91,32 @@ def _entry(root, path, info=None):
     }
 
 
-def _scan_children(directory, virtual_names=None):
+# Bound work per paginated command; never return a misleading partial total.
+_MAX_PAGED_DIRECTORY_ENTRIES = 50000
+
+
+def _listing_scan_options(payload):
+    if not payload or "list_version" not in payload:
+        return None, None
+    # Validate the entire request before any directory enumeration.
+    _page_listing({"entries": []}, payload)
+    options = payload.get("filters", {})
+    query = options.get("query", "").strip().lower()
+    extension = options.get("extension", "").strip().lower().lstrip(".")
+    if not query and not extension:
+        return None, _MAX_PAGED_DIRECTORY_ENTRIES
+    def matches(name):
+        lowered = name.lower()
+        return (not query or query in lowered) and (not extension or lowered.endswith("." + extension))
+    return matches, _MAX_PAGED_DIRECTORY_ENTRIES
+
+
+def _scan_children(directory, virtual_names=None, *, name_matches=None, scan_limit=None):
     """Enumerate one directory, including the virtual DayZ root without readdir."""
     if virtual_names is not None:
         for name in virtual_names:
+            if name_matches is not None and not name_matches(name):
+                continue
             path = directory / name
             try:
                 info = path.lstat()
@@ -104,7 +126,11 @@ def _scan_children(directory, virtual_names=None):
                 yield path, info
         return
     with os.scandir(directory) as children:
-        for child in children:
+        for index, child in enumerate(children):
+            if scan_limit is not None and index >= scan_limit:
+                raise ValueError("directory listing exceeds safe scan limit; organize directory before retrying")
+            if name_matches is not None and not name_matches(child.name):
+                continue
             try:
                 info = child.stat(follow_symlinks=False)
             except FileNotFoundError:
@@ -225,13 +251,14 @@ def _page_listing(result, payload):
     }}
 
 
-def _list(root, path, policy):
+def _list(root, path, policy, payload=None):
     directory = _resolve(root, path)
     _guard(directory.relative_to(root), policy)
     if not directory.is_dir():
         raise ValueError("path is not a directory")
+    name_matches, scan_limit = _listing_scan_options(payload)
     entries = []
-    for child, info in _scan_children(directory):
+    for child, info in _scan_children(directory, name_matches=name_matches, scan_limit=scan_limit):
         try:
             _guard(child.relative_to(root), policy)
         except PermissionError:
@@ -239,7 +266,8 @@ def _list(root, path, policy):
         entry = _entry(root, child, info)
         if entry is not None:
             entries.append(entry)
-    entries.sort(key=lambda entry: (not entry["directory"], entry["name"].lower(), entry["name"]))
+    if not payload or ("filters" not in payload and "range_filters" not in payload) or "list_version" not in payload:
+        entries.sort(key=lambda entry: (not entry["directory"], entry["name"].lower(), entry["name"]))
     return {"path": directory.relative_to(root).as_posix() or ".", "entries": entries, "usage_bytes": None, "limit_bytes": _limit(policy)}
 
 
@@ -345,7 +373,7 @@ def execute(config,command):
   if isinstance(supplied.get("fields"),dict) and supplied.get("fields"):surface_spec["catalog_server_settings"]=supplied
   elif not isinstance(declaration.get("fields"),dict) or not declaration.get("fields"):surface_spec["catalog_server_settings"]=supplied
   return observed_surface(surface_spec)
- if action=="list":return _page_listing(_list(root,path,policy),payload)
+ if action=="list":return _page_listing(_list(root,path,policy,payload),payload)
  if action=="usage":return {"usage_bytes":_usage(root),"limit_bytes":_limit(policy)}
  if action=="read_text":return _read_text(root,path,policy)
  if action=="write_text":return _write_text(root,path,payload,policy)

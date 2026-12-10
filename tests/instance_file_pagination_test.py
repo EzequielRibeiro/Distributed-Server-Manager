@@ -178,3 +178,59 @@ def test_date_size_ranges_and_snapshot(client, tmp_path):
 def test_invalid_ranges(client, ranges):
     with pytest.raises(ValueError):
         client._page_listing({"entries": []}, {"list_version": 1, "filters": {}, "range_filters": ranges})
+
+
+def test_filtered_scan_skips_nonmatching_stat(client, tmp_path):
+    for i in range(200):
+        (tmp_path / f"log-{i:03d}.rpt").touch()
+    (tmp_path / "target.log").write_text("test")
+    (tmp_path / "target-dir.log").mkdir()
+    (tmp_path / ".dsm").mkdir()
+    (tmp_path / ".dsm" / "target.log").write_text("private")
+    (tmp_path / "target-alias.log").symlink_to(tmp_path / "target.log")
+    payload = {"list_version": 1, "filters": {"query": "target", "extension": "log"}}
+    expected = client._page_listing(client._list(tmp_path, ".", {}), payload)
+    real_scandir = client.os.scandir
+    stat_calls = []
+    class Entry:
+        def __init__(self, entry):
+            self.entry = entry
+            self.name = entry.name
+        def stat(self, *, follow_symlinks):
+            assert not follow_symlinks
+            stat_calls.append(self.name)
+            return self.entry.stat(follow_symlinks=False)
+    class Scan:
+        def __init__(self, directory):
+            self.scan = real_scandir(directory)
+        def __enter__(self):
+            return (Entry(e) for e in self.scan)
+        def __exit__(self, *args):
+            self.scan.close()
+    with patch.object(client.os, "scandir", side_effect=Scan):
+        actual = client._page_listing(client._list(tmp_path, ".", {}, payload), payload)
+    assert actual == expected
+    assert sorted(stat_calls) == ["target-alias.log", "target-dir.log", "target.log"]
+    assert [e["name"] for e in actual["entries"]] == ["target.log"]
+
+
+def test_paged_scan_limit_fails_closed_and_keeps_legacy(client, tmp_path):
+    for n in range(4):
+        (tmp_path / f"{n}.log").touch()
+    with patch.object(client, "_MAX_PAGED_DIRECTORY_ENTRIES", 3):
+        with pytest.raises(ValueError, match="safe scan limit"):
+            client._list(tmp_path, ".", {}, {"list_version": 1, "filters": {"query": "missing"}})
+        assert len(client._list(tmp_path, ".", {})["entries"]) == 4
+    with patch.object(client, "_scan_children", side_effect=AssertionError("invalid request scanned")):
+        with pytest.raises(ValueError):
+            client._list(tmp_path, ".", {}, {"list_version": 1, "limit": 201})
+
+
+def test_paged_scan_preserves_sorted_filter_result(client, tmp_path):
+    for name in ("z.log", "A.log", "a.log", "b.rpt"):
+        (tmp_path / name).write_text(name)
+    (tmp_path / "dir").mkdir()
+    legacy = client._list(tmp_path, ".", {})
+    for filters in ({"sort": "size"}, {"sort": "name"}, {"sort": "modified"}, {"extension": "log"}):
+        payload = {"list_version": 1, "filters": filters, "limit": 2}
+        assert client._page_listing(client._list(tmp_path, ".", {}, payload), payload) == client._page_listing(legacy, payload)
