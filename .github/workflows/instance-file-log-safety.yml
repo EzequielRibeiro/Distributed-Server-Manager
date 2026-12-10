@@ -70,3 +70,4 @@ jobs:
           "$PY" -m pytest -q tests/dayz_log_diagnostics_cli_test.py
           "$PY" -m pytest -q tests/dayz_log_policy_store_test.py
           "$PY" -m pytest -q tests/dayz_log_admin_proposal_test.py
+          "$PY" -m pytest -q tests/dayz_log_remote_preview_test.py

@@ -87,10 +87,45 @@ async function inviteTeam(){await request("/api/customer/instance/workspace/team
 async function loadUpgrade(){if(!can("contract.read"))return;const d=await request(`${api}/upgrade-options?instance_id=${encodeURIComponent(iid)}`),box=$("upgrade-list");box.replaceChildren();(d.profiles||[]).forEach(p=>{const c=document.createElement("div");c.className=`card upgrade-card ${p.current?"current":""}`;c.innerHTML=`<h3>${p.name||p.id}</h3><p>${p.cpu_cores||"—"} CPU · ${Number(p.memory_mb||0)/1024} GB RAM · ${Number(p.storage_mb||0)/1024} GB storage</p>`;if(p.upgrade&&can("contract.upgrade")){const b=document.createElement("button");b.className="btn primary";b.textContent="Selecionar upgrade";b.onclick=async()=>{await request(`${api}/upgrade`,{method:"POST",body:JSON.stringify({instance_id:iid,profile_id:p.id})});toast("Solicitação enviada ao Billing.")};c.append(b)}box.append(c)})}
 async function logout(){try{await fetch("/api/customer/auth/logout",{method:"POST",headers:customerHeaders(false),credentials:"same-origin",cache:"no-store"})}finally{location.href="/customer-login.html"}}
 
+
+let remoteProposal=null,remoteOperation=null,remoteEpoch=0,remoteBusy=false;
+const remoteUrl=()=>"/api/admin/instance/log-retention/preview?instance_id="+encodeURIComponent(iid);
+function resetRemotePreview(){
+ remoteEpoch++;remoteProposal=null;remoteOperation=null;
+ $("log-policy-remote").disabled=true;$("log-policy-remote-status").disabled=true;
+ $("log-policy-remote-note").textContent="";$("log-policy-remote-receipt").textContent="";
+}
+async function requestRemotePreview(){
+ if(remoteBusy||!remoteProposal||remoteOperation)return;
+ const epoch=remoteEpoch;remoteBusy=true;$("log-policy-remote").disabled=true;
+ try{
+  const data=await request(remoteUrl(),{method:"POST",headers:{"X-Capivara-Auth-Area":"controller"},body:JSON.stringify(remoteProposal)});
+  if(epoch!==remoteEpoch)return;
+  if(data.execution_authorized!==false||data.proposal_sha256!==remoteProposal.proposal_sha256||!data.operation_id)throw Error("Resposta incompatível");
+  remoteOperation=data.operation_id;
+  $("log-policy-remote-note").textContent="Prévia solicitada: "+remoteOperation+". Consulte o resultado.";
+  $("log-policy-remote-status").disabled=false;
+ }catch(error){if(epoch===remoteEpoch)$("log-policy-remote-note").textContent="Falha ao solicitar: "+error.message}
+ finally{remoteBusy=false;if(remoteProposal&&!remoteOperation)$("log-policy-remote").disabled=false}
+}
+async function consultRemotePreview(){
+ if(remoteBusy||!remoteOperation)return;
+ const epoch=remoteEpoch;remoteBusy=true;$("log-policy-remote-status").disabled=true;
+ try{
+  const data=await request(remoteUrl()+"&operation_id="+encodeURIComponent(remoteOperation),{headers:{"X-Capivara-Auth-Area":"controller"}});
+  if(epoch!==remoteEpoch)return;
+  if(data.execution_authorized!==false||data.operation_id!==remoteOperation||data.proposal_sha256!==remoteProposal.proposal_sha256)throw Error("Recibo incompatível");
+  $("log-policy-remote-note").textContent=data.status==="completed"?"Prévia recebida. Política instalada e fechamento não verificados; nenhuma exclusão autorizada.":data.message||("Estado: "+data.status);
+  $("log-policy-remote-receipt").textContent=data.retention?JSON.stringify(data.retention,null,2):"";
+ }catch(error){if(epoch===remoteEpoch)$("log-policy-remote-note").textContent="Falha ao consultar: "+error.message}
+ finally{remoteBusy=false;if(remoteOperation)$("log-policy-remote-status").disabled=false}
+}
+
 let logPolicyLoaded=false,logPolicyInFlight=false;
 const logPolicyKinds=["log","rpt","adm","mdmp"];
 const logPolicyUrl=()=>"/api/admin/instance/log-retention/proposal?instance_id="+encodeURIComponent(iid);
 function clearLogPolicyReceipt(){
+ resetRemotePreview();
  const output=$("log-policy-receipt");if(output)output.textContent="";
  const status=$("log-policy-status");if(status)status.textContent="Proposta alterada. Prepare novamente.";
 }
@@ -115,7 +150,8 @@ async function loadLogPolicyPanel(){
 async function prepareLogPolicy(event){
  event.preventDefault();
  const button=$("log-policy-prepare"),output=$("log-policy-receipt"),status=$("log-policy-status"),form=$("log-policy-form");
- if(!logPolicyLoaded||button.disabled)return;
+ if(!logPolicyLoaded||button.disabled||remoteBusy)return;
+ resetRemotePreview();
  const policy={};for(const kind of logPolicyKinds)policy[kind]={days:Number($("log-policy-"+kind+"-days").value),count:kind==="adm"?null:Number($("log-policy-"+kind+"-count").value)};
  const holds=$("log-policy-holds").value.split(/\r?\n/).filter(Boolean);
  const proposal={instance_id:iid,policy,investigation_holds:holds};
@@ -124,11 +160,12 @@ async function prepareLogPolicy(event){
  try{
   const data=await request(logPolicyUrl(),{method:"POST",headers:{"X-Capivara-Auth-Area":"controller"},body:JSON.stringify(proposal)});
   if(data.mode!=="proposal_only"||data.execution_authorized!==false||data.policy_persisted!==false||data.inventory_available!==false||data.remote_execution_available!==false)throw Error("Resposta de proposta inválida");
-  status.textContent="Proposta validada. Não salva; nenhuma execução remota ou simulação no Agent.";
+  remoteProposal={...proposal,proposal_sha256:data.proposal_sha256};$("log-policy-remote").disabled=false;
+  status.textContent="Proposta validada. Não salva. Prévia remota opcional.";
   output.textContent="SHA-256: "+data.proposal_sha256+"\n\nPrévia local (somente Agent standalone Linux autorizado):\n"+data.local_preview_command+"\n\n"+JSON.stringify(data.proposal,null,2);
  }catch(error){status.textContent="Não foi possível preparar a proposta: "+error.message}
  finally{inputs.forEach(n=>n.disabled=false)}
 }
 
-function wire(){$("log-policy-form")?.addEventListener("submit",prepareLogPolicy);$("log-policy-form")?.addEventListener("input",clearLogPolicyReceipt);document.querySelectorAll("[data-view]").forEach(b=>b.onclick=()=>setView(b.dataset.view));$("start").onclick=()=>control("start");$("stop").onclick=()=>control("stop");$("restart").onclick=()=>control("restart");$("console-send").onclick=sendConsole;$("console-command").onkeydown=e=>{if(e.key==="Enter")sendConsole()};$("startup-save").onclick=saveStartup;$("settings-save").onclick=()=>saveServerSettings().catch(error=>{toast(`Falha ao salvar configuração: ${error.message}`);const note=$("settings-note");if(note)note.textContent=`Não foi possível salvar: ${error.message}`});$("file-up").onclick=()=>{if(filePath!=="."){const a=filePath.split("/");a.pop();filePath=a.join("/")||".";loadFiles()}};const applyFileFilters=()=>{let ranges;try{ranges=fileRangeFilters()}catch(error){toast(error.message);return}filePageRanges=ranges;filePageFilters={query:$("file-search").value.trim(),extension:$("file-extension").value.trim(),sort:$("file-sort").value,kind:$("file-kind").value};filePageOffset=0;filePageSnapshot=null;loadFiles()};$("file-filter-form")?.addEventListener("submit",event=>{event.preventDefault();applyFileFilters()});$("file-filter-reset")?.addEventListener("click",()=>{$("file-filter-form").reset();applyFileFilters()});$("file-refresh")?.addEventListener("click",()=>{invalidateFilePages();filePageSnapshot=null;filePageOffset=0;loadFiles()});$("file-mkdir").onclick=mkdir;$("file-upload").onchange=upload;$("file-editor-save").onclick=saveFile;$("file-editor-close").onclick=()=>$("file-editor-wrap").classList.add("hidden");$("backup-create").onclick=()=>backupAction("create");$("backup-save").onclick=saveBackupPolicy;$("invite-open").onclick=()=>{$("team-user").value="";$("team-email").value="";permissionForm($("permission-grid"),{});$("team-modal").classList.remove("hidden")};$("team-save").onclick=()=>$("team-user").value?saveGrants():inviteTeam();$("team-remove").onclick=removeTeam;$("team-close").onclick=()=>$("team-modal").classList.add("hidden");$("logout").onclick=logout;const retry=$("provision-retry");if(retry)retry.onclick=()=>retryProvision().catch(e=>toast(`Não foi possível reiniciar a instalação: ${e.message}`))}
+function wire(){$("log-policy-remote")?.addEventListener("click",requestRemotePreview);$("log-policy-remote-status")?.addEventListener("click",consultRemotePreview);$("log-policy-form")?.addEventListener("submit",prepareLogPolicy);$("log-policy-form")?.addEventListener("input",clearLogPolicyReceipt);document.querySelectorAll("[data-view]").forEach(b=>b.onclick=()=>setView(b.dataset.view));$("start").onclick=()=>control("start");$("stop").onclick=()=>control("stop");$("restart").onclick=()=>control("restart");$("console-send").onclick=sendConsole;$("console-command").onkeydown=e=>{if(e.key==="Enter")sendConsole()};$("startup-save").onclick=saveStartup;$("settings-save").onclick=()=>saveServerSettings().catch(error=>{toast(`Falha ao salvar configuração: ${error.message}`);const note=$("settings-note");if(note)note.textContent=`Não foi possível salvar: ${error.message}`});$("file-up").onclick=()=>{if(filePath!=="."){const a=filePath.split("/");a.pop();filePath=a.join("/")||".";loadFiles()}};const applyFileFilters=()=>{let ranges;try{ranges=fileRangeFilters()}catch(error){toast(error.message);return}filePageRanges=ranges;filePageFilters={query:$("file-search").value.trim(),extension:$("file-extension").value.trim(),sort:$("file-sort").value,kind:$("file-kind").value};filePageOffset=0;filePageSnapshot=null;loadFiles()};$("file-filter-form")?.addEventListener("submit",event=>{event.preventDefault();applyFileFilters()});$("file-filter-reset")?.addEventListener("click",()=>{$("file-filter-form").reset();applyFileFilters()});$("file-refresh")?.addEventListener("click",()=>{invalidateFilePages();filePageSnapshot=null;filePageOffset=0;loadFiles()});$("file-mkdir").onclick=mkdir;$("file-upload").onchange=upload;$("file-editor-save").onclick=saveFile;$("file-editor-close").onclick=()=>$("file-editor-wrap").classList.add("hidden");$("backup-create").onclick=()=>backupAction("create");$("backup-save").onclick=saveBackupPolicy;$("invite-open").onclick=()=>{$("team-user").value="";$("team-email").value="";permissionForm($("permission-grid"),{});$("team-modal").classList.remove("hidden")};$("team-save").onclick=()=>$("team-user").value?saveGrants():inviteTeam();$("team-remove").onclick=removeTeam;$("team-close").onclick=()=>$("team-modal").classList.add("hidden");$("logout").onclick=logout;const retry=$("provision-retry");if(retry)retry.onclick=()=>retryProvision().catch(e=>toast(`Não foi possível reiniciar a instalação: ${e.message}`))}
 if(!iid){document.body.textContent="Instância não informada.";return}wire();loadOverview().catch(e=>toast(e.message));setInterval(()=>{if(document.visibilityState==="visible")loadOverview().catch(()=>{})},15000)})();

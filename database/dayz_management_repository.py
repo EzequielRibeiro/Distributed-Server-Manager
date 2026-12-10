@@ -9,7 +9,8 @@ from alert_repository import AlertSession,dialect_for_backend
 from backend import DatabaseBackend
 from core.agent_health import utc_timestamp
 
-VALID_ACTIONS={"discover_missions","change_mission","wipe","apply_battleye_directory"}
+ADMIN_PREVIEW_ACTION="log_retention_preview"
+VALID_ACTIONS={"discover_missions","change_mission","wipe","apply_battleye_directory",ADMIN_PREVIEW_ACTION}
 ACTIVE_STATES={"queued","delivered"}
 FINAL_STATES={"completed","failed","canceled"}
 MUTATING_ACTIONS={"change_mission","wipe","apply_battleye_directory"}
@@ -45,6 +46,11 @@ class DayZManagementRepository:
             if instance is None:raise KeyError(instance_id)
             if str(instance["agent_id"] or "")!=agent_id:raise PermissionError("Instance belongs to another Agent")
             if str(instance["game_id"] or "").lower()!="dayz":raise ValueError("DayZ operation requires a DayZ instance")
+            if action == ADMIN_PREVIEW_ACTION:
+                # Serialize cooperating preview producers per instance; do not change its data.
+                s.execute(f"UPDATE instances SET agent_id=agent_id WHERE id={ph} AND agent_id={ph}", (instance_id,agent_id))
+                pending=s.execute(f"SELECT operation_id FROM dayz_operations WHERE instance_id={ph} AND action={ph} AND status IN ('queued','delivered') LIMIT 1",(instance_id,action)).fetchone()
+                if pending is not None:raise DayZOperationConflict("a log preview is already pending")
             if action in MUTATING_ACTIONS:
                 now=utc_timestamp();future=_stamp(due)>_stamp(now)
                 timing="(status='delivered' OR (status='queued' AND scheduled_at<={0}))".format(ph)
@@ -70,7 +76,7 @@ class DayZManagementRepository:
     def command_for_agent(self,agent_id:str)->dict[str,Any]|None:
         ph=self.dialect.placeholder;now=utc_timestamp()
         with self.session() as s:
-            row=s.execute("SELECT operation_id FROM dayz_operations "+f"WHERE agent_id={ph} AND status IN ('queued','delivered') AND scheduled_at<={ph} ORDER BY scheduled_at,created_at LIMIT 1",(str(agent_id),now)).fetchone()
+            row=s.execute("SELECT operation_id FROM dayz_operations "+f"WHERE agent_id={ph} AND status IN ('queued','delivered') AND scheduled_at<={ph} ORDER BY CASE WHEN action='log_retention_preview' THEN 1 ELSE 0 END,scheduled_at,created_at LIMIT 1",(str(agent_id),now)).fetchone()
         if row is None:return None
         state=self.snapshot(str(row["operation_id"]))
         return {k:state.get(k) for k in ("operation_id","agent_id","instance_id","action","scheduled_at","payload")}
@@ -85,6 +91,7 @@ class DayZManagementRepository:
         current=self.snapshot(oid)
         if str(current.get("agent_id") or "")!=str(agent_id):raise PermissionError("DayZ operation belongs to another Agent")
         if str(result.get("instance_id") or "")!=str(current.get("instance_id") or ""):raise ValueError("DayZ operation instance mismatch")
+        if current.get("action")==ADMIN_PREVIEW_ACTION and result.get("action")!=ADMIN_PREVIEW_ACTION:raise ValueError("preview action mismatch")
         status=str(result.get("status") or "").lower()
         if status not in {"completed","failed"}:raise ValueError("invalid DayZ operation result status")
         now=utc_timestamp();ph=self.dialect.placeholder;error=str(result.get("error") or "").strip()[:2000] or None
@@ -98,7 +105,7 @@ class DayZManagementRepository:
         return self.snapshot(operation_id)
     def list_for_instance(self,instance_id:str,limit:int=25)->list[dict[str,Any]]:
         ph=self.dialect.placeholder
-        with self.session() as s:rows=s.execute(f"SELECT operation_id FROM dayz_operations WHERE instance_id={ph} ORDER BY created_at DESC LIMIT {max(1,min(int(limit),100))}",(str(instance_id),)).fetchall()
+        with self.session() as s:rows=s.execute(f"SELECT operation_id FROM dayz_operations WHERE instance_id={ph} AND action<>'log_retention_preview' ORDER BY created_at DESC LIMIT {max(1,min(int(limit),100))}",(str(instance_id),)).fetchall()
         return [self.snapshot(str(row["operation_id"])) for row in rows]
 
 __all__=["DayZManagementRepository","DayZOperationConflict","VALID_ACTIONS"]

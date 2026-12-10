@@ -163,3 +163,23 @@ be checked locally before an administrator saves a policy. Controller and
 Agent validation parity is tested. Remote privileged transport and Hybrid
 mapping remain outstanding; never invoke an Agent/Controller-writable
 runtime as root. No production installation or permission change.
+
+
+## Increment 9 — unprivileged authenticated remote preview
+
+The Controller global-admin form can submit the reviewed proposal to the
+existing authenticated DayZ operations transport. The new typed action is
+excluded from Customer operation lists and cancellation, gives ordinary
+DayZ operations priority and rejects a second pending preview per instance.
+The Agent and Hybrid worker use the same unprivileged Linux handler; no
+permission repair, root helper, stored-policy access, or lifecycle action is
+allowed. A missing permission or unsupported old Agent produces failure.
+The Controller correlates instance, current Agent, operation and digest,
+checks the aggregate-only receipt and rejects claims of authorized candidates.
+Only supplied holds are evaluated; existing stored holds remain unknown and
+all entries remain non-executable. Queue history records requester and result.
+This is not remote policy save, timer control or trusted closure evidence.
+The preview currently runs synchronously in the existing DayZ operation
+cycle; the 50,000-entry bound is not a wall-time/heartbeat guarantee.
+Full browser/HTTP, old-version handling and Hybrid operational testing remain
+required; no production changes or automatic deletion.

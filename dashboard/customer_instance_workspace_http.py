@@ -16,7 +16,9 @@ from minecraft_version_update_service import MinecraftVersionUpdateService
 from minecraft_runtime_migration_service import MinecraftRuntimeMigrationService
 from instance_activity_repository import InstanceActivityRepository
 from json_serialization import to_json_compatible
-from admin_dayz_log_policy import PATH as LOG_POLICY_PROPOSAL_PATH, prepare_proposal
+from admin_dayz_log_policy import (PATH as LOG_POLICY_PROPOSAL_PATH, REMOTE_PATH as LOG_POLICY_REMOTE_PATH,
+                                   prepare_proposal, queue_remote_preview, remote_preview_status)
+from dayz_management_repository import DayZManagementRepository
 
 PREFIX = "/api/customer/instance/workspace"
 ROUTES = {
@@ -390,6 +392,16 @@ def install_customer_instance_workspace(legacy, authenticate):
             if write and not isinstance(body, dict):
                 raise ValueError("proposal body must be an object")
             instance_id = one(parsed, "instance_id")
+            if parsed.path == LOG_POLICY_REMOTE_PATH:
+                operations = DayZManagementRepository(backend())
+                operations.initialize()
+                if write:
+                    data = queue_remote_preview(user=user, repo=service().repo, operations=operations,
+                                                instance_id=instance_id, payload=body)
+                else:
+                    data = remote_preview_status(user=user, repo=service().repo, operations=operations,
+                                                 instance_id=instance_id, operation_id=one(parsed, "operation_id"))
+                return send(self, 202 if write else 200, data)
             data = prepare_proposal(user=user, repo=service().repo,
                                     instance_id=instance_id, payload=body)
             send(self, 200, data)
@@ -399,7 +411,7 @@ def install_customer_instance_workspace(legacy, authenticate):
     def get(self):
         parsed = urlparse(self.path)
         path = parsed.path
-        if path == LOG_POLICY_PROPOSAL_PATH:
+        if path in {LOG_POLICY_PROPOSAL_PATH, LOG_POLICY_REMOTE_PATH}:
             return log_policy_proposal(self, parsed, write=False)
         if path not in ROUTES:
             return previous_get(self)
@@ -456,7 +468,7 @@ def install_customer_instance_workspace(legacy, authenticate):
     def post(self):
         parsed = urlparse(self.path)
         path = parsed.path
-        if path == LOG_POLICY_PROPOSAL_PATH:
+        if path in {LOG_POLICY_PROPOSAL_PATH, LOG_POLICY_REMOTE_PATH}:
             return log_policy_proposal(self, parsed, write=True)
         if path not in {PREFIX + "/console", PREFIX + "/upgrade", PREFIX + "/files", PREFIX + "/backups", PREFIX + "/server-settings/refresh", PREFIX + "/minecraft-update/preflight", PREFIX + "/minecraft-update", PREFIX + "/minecraft-runtime/preflight", PREFIX + "/minecraft-runtime"}:
             return previous_post(self)

@@ -211,7 +211,7 @@ def install_customer_dayz_http(legacy,authenticate):
             elif action=="cancel":
                 operation_id=str(body.get("operation_id") or "").strip()
                 current=repo.snapshot(operation_id)
-                if str(current.get("instance_id") or "")!=instance_id:raise PermissionError("operation belongs to another instance")
+                if str(current.get("instance_id") or "")!=instance_id or current.get("action")=="log_retention_preview":raise PermissionError("operation unavailable in customer workspace")
                 queued=repo.cancel(operation_id)
             else:raise ValueError("unsupported DayZ customer action")
             return send(self,202,{"operation":queued,"view":view(user,instance_id)})

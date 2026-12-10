@@ -76,3 +76,69 @@ def prepare_proposal(*, user, repo, instance_id, payload=None):
             "local_preview_command": shlex.join(args), "inventory_available": False,
             "policy_persisted": False, "remote_execution_available": False,
             "execution_authorized": False, "closure_proven": False}
+
+
+REMOTE_PATH = "/api/admin/instance/log-retention/preview"
+REMOTE_ACTION = "log_retention_preview"
+
+
+def queue_remote_preview(*, user, repo, operations, instance_id, payload):
+    context = _authorize(user, repo, instance_id)
+    if not isinstance(payload, dict) or set(payload) != {"instance_id", "policy", "investigation_holds", "proposal_sha256"}:
+        raise ValueError("reviewed proposal required")
+    reviewed = prepare_proposal(user=user, repo=repo, instance_id=instance_id,
+        payload={k: payload[k] for k in ("instance_id", "policy", "investigation_holds")})
+    if payload["proposal_sha256"] != reviewed["proposal_sha256"]:
+        raise ValueError("proposal changed; prepare again")
+    queued = operations.enqueue(agent_id=str(context["agent_id"]), instance_id=instance_id,
+        action=REMOTE_ACTION, requested_by=str(user.get("username") or "admin"),
+        payload={"proposal": reviewed["proposal"], "proposal_sha256": reviewed["proposal_sha256"]})
+    return {"operation_id": queued["operation_id"], "status": queued["status"],
+            "proposal_sha256": reviewed["proposal_sha256"], "execution_authorized": False}
+
+
+def remote_preview_status(*, user, repo, operations, instance_id, operation_id):
+    context = _authorize(user, repo, instance_id)
+    if not isinstance(operation_id, str) or not re.fullmatch(r"dayz-op-[0-9a-f]{32}", operation_id):
+        raise ValueError("invalid operation ID")
+    row = operations.snapshot(operation_id)
+    if (row.get("instance_id") != instance_id or row.get("action") != REMOTE_ACTION
+            or row.get("agent_id") != context["agent_id"]):
+        raise PermissionError("preview operation identity mismatch")
+    digest = (row.get("payload") or {}).get("proposal_sha256")
+    result = {"operation_id": operation_id, "status": row["status"],
+              "proposal_sha256": digest, "execution_authorized": False}
+    if row["status"] == "completed":
+        envelope = row.get("result") or {}
+        body = envelope.get("result")
+        if (not isinstance(body, dict) or envelope.get("action") != REMOTE_ACTION
+                or envelope.get("operation_id") != operation_id or envelope.get("instance_id") != instance_id
+                or body.get("mode") != "dry_run" or body.get("proposal_sha256") != digest
+                or any(body.get(k) is not False for k in ("policy_persisted", "stored_policy_checked",
+                                                         "closure_proven", "execution_authorized"))):
+            raise ValueError("unverified Agent preview")
+        receipt = body.get("retention")
+        if (not isinstance(receipt, dict) or receipt.get("mode") != "dry_run"
+                or receipt.get("execution_authorized") is not False
+                or type(receipt.get("candidate_count")) is not int or receipt["candidate_count"] != 0
+                or type(receipt.get("candidate_bytes")) is not int or receipt["candidate_bytes"] != 0):
+            raise ValueError("unverified retention receipt")
+        counters = ("observed_at_ns", "matched_entries", "ignored_entries")
+        if any(type(receipt.get(k)) is not int or receipt[k] < 0 for k in counters):
+            raise ValueError("invalid retention counters")
+        reasons = receipt.get("protected_by_reason")
+        allowed = {"investigation_hold", "administrative_log_protected", "future_timestamp", "closure_unproven"}
+        if not isinstance(reasons, dict) or set(reasons) - allowed:
+            raise ValueError("invalid protection reasons")
+        for bucket in reasons.values():
+            if not isinstance(bucket, dict) or set(bucket) != {"count", "bytes"} or any(type(n) is not int or n < 0 for n in bucket.values()):
+                raise ValueError("invalid protection counters")
+        if sum(b["count"] for b in reasons.values()) != receipt["matched_entries"]:
+            raise ValueError("inconsistent protection counters")
+        result["retention"] = {k: receipt[k] for k in counters}
+        result["retention"].update({"candidate_count": 0, "candidate_bytes": 0, "protected_by_reason": reasons})
+        result["stored_policy_checked"] = False
+        result["closure_proven"] = False
+    elif row["status"] == "failed":
+        result["message"] = "Agent preview failed or is unsupported; inspect Agent version and access."
+    return result
