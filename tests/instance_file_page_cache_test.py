@@ -6,11 +6,12 @@ from pathlib import Path
 import pytest
 
 
-def test_page_cache_expiration_invalidation_and_singleflight():
+@pytest.mark.parametrize("script_name", ["customer-instance-v2.js", "controller-instance-core.js"])
+def test_page_cache_expiration_invalidation_and_singleflight(script_name):
     node = shutil.which("node")
     if not node:
         pytest.skip("node unavailable")
-    source = Path(__file__).resolve().parents[1] / "dashboard/web/customer-instance-v2.js"
+    source = Path(__file__).resolve().parents[1] / "dashboard/web" / script_name
     script = r"""
 const fs=require("fs"),vm=require("vm"),assert=require("assert/strict");
 const source=fs.readFileSync(process.argv[1],"utf8");
@@ -48,11 +49,12 @@ vm.runInContext(code+"\nthis.list=fileCommand;this.invalidate=invalidateFilePage
     subprocess.run([node, "-e", script, str(source)], check=True, timeout=20)
 
 
-def test_range_controls_utc_and_legacy_notice():
+@pytest.mark.parametrize("script_name", ["customer-instance-v2.js", "controller-instance-core.js"])
+def test_range_controls_utc_and_legacy_notice(script_name):
     node = shutil.which("node")
     if not node:
         pytest.skip("node unavailable")
-    source = Path(__file__).resolve().parents[1] / "dashboard/web/customer-instance-v2.js"
+    source = Path(__file__).resolve().parents[1] / "dashboard/web" / script_name
     script = r"""
 const fs=require("fs"),vm=require("vm"),assert=require("assert/strict");
 const source=fs.readFileSync(process.argv[1],"utf8"),start=source.indexOf("function fileRangeFilters()"),end=source.indexOf("\n",start);
@@ -67,3 +69,14 @@ assert.ok(source.includes("page.ranges_applied!==true"));
 assert.ok(source.includes("datas e tamanhos não foram filtrados"));
 """
     subprocess.run([node, "-e", script, str(source)], check=True, timeout=20)
+
+
+
+def test_file_manager_controls_present_in_both_surfaces():
+    root = Path(__file__).resolve().parents[1] / "dashboard/web"
+    controls = ("file-page-prev", "file-page-next", "file-page-label", "file-filter-form",
+                "file-refresh", "file-date-from", "file-date-to", "file-size-min", "file-size-max")
+    for name in ("customer-instance.html", "controller-instance.html"):
+        html = (root / name).read_text(encoding="utf-8")
+        for control in controls:
+            assert html.count(f'id="{control}"') == 1, (name, control)
