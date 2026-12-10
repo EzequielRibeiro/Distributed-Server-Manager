@@ -441,6 +441,35 @@ def _emit(payload: Any, *, as_json: bool) -> None:
         print(_human_scalar(payload))
 
 
+def _instance_log_diagnostics(config: dict[str, Any], instance_id: str) -> dict[str, Any]:
+    """Administrator-only, read-only view of the owned DayZ profiles directory."""
+    if os.geteuid() != 0:
+        raise PermissionError("local log diagnostics requires root (sudo cap)")
+    from instance_runtime import _owned
+    from dayz_log_diagnostics import summarize_log_generation, preview_retention
+    import time
+
+    record = _owned(config, instance_id)
+    if str(record.get("game_id") or "").lower() != "dayz":
+        raise ValueError("log diagnostics currently supports DayZ on Linux")
+    state = Path(str(record.get("instance_state_root") or ""))
+    files = Path(str(record.get("files_root") or ""))
+    if not state.is_absolute() or state != files or state.is_symlink():
+        raise ValueError("DayZ private instance files root is missing or inconsistent")
+    arguments = record.get("arguments")
+    if not isinstance(arguments, list):
+        arguments = []
+    now_ns = time.time_ns()
+    try:
+        summary = summarize_log_generation(state, now_ns=now_ns, startup_args=arguments)
+        preview = preview_retention(state, now_ns=now_ns)
+    except OSError as exc:
+        raise RuntimeError("DayZ profiles inventory unavailable") from exc
+    summary["flags_source"] = "configured_instance_record"
+    return {"instance_id": instance_id, "diagnostics": summary,
+            "retention": preview, "execution_authorized": False}
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="cap", description="Capivara Linux Agent local CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -503,7 +532,7 @@ def _parser() -> argparse.ArgumentParser:
     instance_sub = instance.add_subparsers(dest="instance_action", required=True)
     instance_list = instance_sub.add_parser("list")
     instance_list.add_argument("--json", action="store_true", dest="as_json")
-    for name in ("status", "doctor"):
+    for name in ("status", "doctor", "log-diagnostics"):
         item = instance_sub.add_parser(name)
         item.add_argument("instance_id")
         item.add_argument("--json", action="store_true", dest="as_json")
@@ -582,6 +611,8 @@ def main(argv: list[str] | None = None) -> int:
                 payload = {"instances": local_instances(config)}
             elif args.instance_action == "status":
                 payload = instance_status(config, args.instance_id)
+            elif args.instance_action == "log-diagnostics":
+                payload = _instance_log_diagnostics(config, args.instance_id)
             elif args.instance_action == "recover-serverpack":
                 if os.geteuid() != 0:
                     raise PermissionError("local Server Pack recovery requires root (sudo cap)")

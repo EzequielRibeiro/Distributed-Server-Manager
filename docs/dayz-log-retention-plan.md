@@ -33,3 +33,27 @@ Modification dates cannot be treated as creation or restart evidence.
 The separate retention preview reports protection reasons and never accepts
 closure claims or permits execution. Neither component is yet wired to a live
 Agent or scheduler. The live audit is blocked by remote host availability.
+
+## Increment 3 — administrative Linux Agent CLI
+
+After installation of a future authorized release, as root run:
+
+    cap agent instance log-diagnostics INSTANCE_ID --json
+
+The command requires root, checks local Agent ownership and the private DayZ
+files root, and uses the configured instance arguments (not the live process
+command line). It exposes no customer HTTP action, accepts no arbitrary path,
+does not grant closure evidence and cannot delete files.
+
+Read-only VPS observation (2026-12-09 BRT): 4473 direct log files, about
+255 MiB. Families: RPT 1501, timestamped script LOG 1321, ADM 573,
+timestamped error LOG 470, timestamped crash LOG 408, MDMP 199,
+untimestamped error.log 1. The latter LOG families are diagnostic only and
+remain outside the current retention allowlist pending lifecycle validation.
+Journal records show 74 service starts on Dec 3 and 36 on Dec 4 (UTC);
+20 main-process exits and failure records on Dec 4. The active process
+had -adminlog, no -dologs or -netlog observed, and open ADM, RPT,
+script and error logs. Startup cycles are a demonstrated contributor,
+not a complete root cause. Preserve admin logs; investigate recurrent
+starts and errors before changing native switches. No live deployment,
+configuration mutation or deletion was performed.
