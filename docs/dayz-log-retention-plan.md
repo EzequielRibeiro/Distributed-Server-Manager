@@ -287,3 +287,5 @@ operation ID, with digest and dry-run validation. No permission to delete.
 The endpoint requires an explicitly enrolled local socket/helper for real
 operations. UI buttons, capability negotiation, signed installation, actual
 systemd/HTTP/browser and Hybrid proof remain pending. No activation.
+
+The Controller instance Files panel exposes policy and audit requests, result retrieval and explicit dry-run save. Save requires a requested show receipt, a prepared proposal and exact instance confirmation plus a confirmation dialog. Historical result retrieval does not unlock save. A lost save response invalidates the observed revision. No provisioning or capability negotiation is performed by these controls.
