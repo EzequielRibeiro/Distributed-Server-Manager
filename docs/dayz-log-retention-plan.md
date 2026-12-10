@@ -144,3 +144,22 @@ claim to serialize with backups; it runs at low CPU and IO priority with a
 120-second timeout, and is not automatically replayed after a missed day.
 Its writable systemd scope is the existing policy directory only. It does
 not grant the Dashboard or Agent new polkit permissions.
+
+
+## Increment 8 — Controller administrative proposal preparation
+
+The Controller instance Files view offers a DayZ policy proposal form after
+an authenticated global administrator Controller session is accepted by the
+new endpoint. The endpoint deliberately has no generic-auth or Customer
+fallback, validates instance identity, assigned Agent, game, all limits and
+holds, and computes the exact Agent-compatible proposal digest. The defaults
+are labelled as defaults, not the current saved host policy. The interface
+shows a quoted standalone Linux preview command, not a save command.
+
+This is not a remote policy editor, inventory, scheduling control or audit
+reader. No policy is persisted by the endpoint; no filesystem access, Agent
+command or deletion is authorized. Existing investigation holds must still
+be checked locally before an administrator saves a policy. Controller and
+Agent validation parity is tested. Remote privileged transport and Hybrid
+mapping remain outstanding; never invoke an Agent/Controller-writable
+runtime as root. No production installation or permission change.

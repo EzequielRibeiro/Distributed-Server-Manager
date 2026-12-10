@@ -16,6 +16,7 @@ from minecraft_version_update_service import MinecraftVersionUpdateService
 from minecraft_runtime_migration_service import MinecraftRuntimeMigrationService
 from instance_activity_repository import InstanceActivityRepository
 from json_serialization import to_json_compatible
+from admin_dayz_log_policy import PATH as LOG_POLICY_PROPOSAL_PATH, prepare_proposal
 
 PREFIX = "/api/customer/instance/workspace"
 ROUTES = {
@@ -375,9 +376,31 @@ def install_customer_instance_workspace(legacy, authenticate):
             },
         )
 
+    def log_policy_proposal(self, parsed, *, write):
+        # Explicit Controller cookie; no customer or generic authentication fallback.
+        user = session_user_from_headers(self.headers, area="controller")
+        if user is None:
+            self.unauthorized()
+            return
+        if user.get("role") != "admin":
+            self.forbidden()
+            return
+        try:
+            body = self.read_json_body() if write else None
+            if write and not isinstance(body, dict):
+                raise ValueError("proposal body must be an object")
+            instance_id = one(parsed, "instance_id")
+            data = prepare_proposal(user=user, repo=service().repo,
+                                    instance_id=instance_id, payload=body)
+            send(self, 200, data)
+        except Exception as exc:
+            error(self, exc)
+
     def get(self):
         parsed = urlparse(self.path)
         path = parsed.path
+        if path == LOG_POLICY_PROPOSAL_PATH:
+            return log_policy_proposal(self, parsed, write=False)
         if path not in ROUTES:
             return previous_get(self)
         stream_area = one(parsed, "auth_area", "") if path == PREFIX + "/console/stream" else None
@@ -433,6 +456,8 @@ def install_customer_instance_workspace(legacy, authenticate):
     def post(self):
         parsed = urlparse(self.path)
         path = parsed.path
+        if path == LOG_POLICY_PROPOSAL_PATH:
+            return log_policy_proposal(self, parsed, write=True)
         if path not in {PREFIX + "/console", PREFIX + "/upgrade", PREFIX + "/files", PREFIX + "/backups", PREFIX + "/server-settings/refresh", PREFIX + "/minecraft-update/preflight", PREFIX + "/minecraft-update", PREFIX + "/minecraft-runtime/preflight", PREFIX + "/minecraft-runtime"}:
             return previous_post(self)
         user = require_user(self)

@@ -52,6 +52,7 @@ jobs:
       - name: Validate file manager and log module syntax
         run: |
           node --check dashboard/web/customer-instance-v2.js
+          node --check dashboard/web/controller-instance-core.js
           python -m py_compile agents/linux/runtime/instance_files_client.py agents/windows/runtime/instance_files_client.py agents/linux/runtime/dayz_log_diagnostics.py agents/linux/runtime/dayz_log_retention.py agents/linux/runtime/local_cli.py
       - name: Exercise large listings, filters, snapshots and browser cache
         run: |
@@ -68,3 +69,4 @@ jobs:
           "$PY" -m pytest -q tests/dayz_log_retention_test.py
           "$PY" -m pytest -q tests/dayz_log_diagnostics_cli_test.py
           "$PY" -m pytest -q tests/dayz_log_policy_store_test.py
+          "$PY" -m pytest -q tests/dayz_log_admin_proposal_test.py
