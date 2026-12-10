@@ -67,3 +67,4 @@ jobs:
           "$PY" -m pytest -q tests/dayz_log_diagnostics_test.py
           "$PY" -m pytest -q tests/dayz_log_retention_test.py
           "$PY" -m pytest -q tests/dayz_log_diagnostics_cli_test.py
+          "$PY" -m pytest -q tests/dayz_log_policy_store_test.py

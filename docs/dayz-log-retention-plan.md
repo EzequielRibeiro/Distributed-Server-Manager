@@ -79,3 +79,26 @@ authorized by this receipt. No files, permissions or persistent policy
 are modified; it is not a scheduler or a cleanup executor. Persistent
 administrative policy, reliable closure evidence, authenticated UI,
 scheduled audit and race-safe authorized execution remain separate gates.
+
+
+## Increment 5 — persistent administrative dry-run policy
+
+Only after an authorized installation, repeat the complete reviewed proposal
+to save it. The preview itself remains nonpersistent.
+
+    cap agent instance log-retention-preview INSTANCE_ID --rpt-days 14 --json
+    cap agent instance log-retention-save INSTANCE_ID --rpt-days 14 --confirm INSTANCE_ID --expected absent --proposal-sha256 REVIEWED_SHA256 --json
+    cap agent instance log-retention-show INSTANCE_ID --json
+
+On subsequent saves, use the previous stored proposal SHA-256 as --expected,
+and repeat all desired settings and all existing holds. Omitting a setting
+uses the default, not an implicit merge. Existing investigation holds cannot
+be removed by this interface. Review the entire proposal before confirming.
+
+The store is a separate root-owned 0700 directory under /etc with 0600 files
+named by agent/instance identity. It uses no-follow opens, bounded reads,
+revision checks, atomic replace and fsync. Unsafe existing modes are rejected,
+not repaired. Only policy metadata is written; no instance files are edited.
+Show evaluates the saved policy without accepting closure evidence. The mode
+is always dry_run; execution_authorized is always false. This is a local CLI
+increment, not yet a Controller UI, scheduler or cleanup executor.

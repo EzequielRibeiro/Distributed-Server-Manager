@@ -517,6 +517,37 @@ def _instance_log_retention_preview(config: dict[str, Any], args) -> dict[str, A
             "execution_authorized": False}
 
 
+def _instance_log_policy(config: dict[str, Any], args) -> dict[str, Any]:
+    from dayz_log_policy_store import load_policy, save_policy
+    from dayz_log_diagnostics import preview_retention
+    import time
+
+    _, state = _owned_dayz_log_root(config, args.instance_id)
+    agent_id = str(config.get("agent_id") or "")
+    try:
+        if args.instance_action == "log-retention-save":
+            if args.confirm != args.instance_id:
+                raise ValueError("confirmation must exactly match the instance ID")
+            receipt = _instance_log_retention_preview(config, args)
+            proposal = {key: receipt[key] for key in (
+                "instance_id", "policy", "investigation_holds", "administrative_logs_protected")}
+            stored = save_policy(agent_id, args.instance_id, proposal, args.expected, args.proposal_sha256)
+            return {**stored, "policy_persisted": True, "closure_proven": False,
+                    "retention": receipt["retention"]}
+        stored = load_policy(agent_id, args.instance_id)
+        if stored is None:
+            return {"instance_id": args.instance_id, "policy_persisted": False,
+                    "proposal_sha256": "absent", "execution_authorized": False}
+        proposal = stored["proposal"]
+        overrides = {kind: (values["days"], values["count"])
+                     for kind, values in proposal["policy"].items()}
+        preview = preview_retention(state, now_ns=time.time_ns(), overrides=overrides,
+                                    investigation_holds=proposal["investigation_holds"])
+        return {**stored, "policy_persisted": True, "closure_proven": False, "retention": preview}
+    except OSError as exc:
+        raise RuntimeError("administrative retention policy storage unavailable") from exc
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="cap", description="Capivara Linux Agent local CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -583,15 +614,23 @@ def _parser() -> argparse.ArgumentParser:
         item = instance_sub.add_parser(name)
         item.add_argument("instance_id")
         item.add_argument("--json", action="store_true", dest="as_json")
-    retention = instance_sub.add_parser("log-retention-preview")
-    retention.add_argument("instance_id")
-    retention.add_argument("--json", action="store_true", dest="as_json")
-    retention.add_argument("--hold", action="append", default=[], metavar="FILENAME",
-                           help="Protect this exact log filename in the preview; repeat as needed")
-    for kind in ("log", "rpt", "adm", "mdmp"):
-        retention.add_argument("--" + kind + "-days", type=int)
-        if kind != "adm":
-            retention.add_argument("--" + kind + "-count", type=int)
+    for action in ("log-retention-preview", "log-retention-save"):
+        retention = instance_sub.add_parser(action)
+        retention.add_argument("instance_id")
+        retention.add_argument("--json", action="store_true", dest="as_json")
+        retention.add_argument("--hold", action="append", default=[], metavar="FILENAME",
+                               help="Protect this exact filename; repeat as needed")
+        for kind in ("log", "rpt", "adm", "mdmp"):
+            retention.add_argument("--" + kind + "-days", type=int)
+            if kind != "adm":
+                retention.add_argument("--" + kind + "-count", type=int)
+        if action == "log-retention-save":
+            retention.add_argument("--confirm", required=True)
+            retention.add_argument("--expected", required=True, help="Previous proposal SHA-256 or absent")
+            retention.add_argument("--proposal-sha256", required=True, help="Reviewed preview SHA-256")
+    retention_show = instance_sub.add_parser("log-retention-show")
+    retention_show.add_argument("instance_id")
+    retention_show.add_argument("--json", action="store_true", dest="as_json")
     recovery = instance_sub.add_parser("recover-serverpack")
     recovery.add_argument("instance_id")
     recovery.add_argument("--confirm", required=True, help="Repeat the exact instance ID")
@@ -671,6 +710,8 @@ def main(argv: list[str] | None = None) -> int:
                 payload = _instance_log_diagnostics(config, args.instance_id)
             elif args.instance_action == "log-retention-preview":
                 payload = _instance_log_retention_preview(config, args)
+            elif args.instance_action in {"log-retention-save", "log-retention-show"}:
+                payload = _instance_log_policy(config, args)
             elif args.instance_action == "recover-serverpack":
                 if os.geteuid() != 0:
                     raise PermissionError("local Server Pack recovery requires root (sudo cap)")
