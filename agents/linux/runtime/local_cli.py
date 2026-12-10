@@ -518,13 +518,15 @@ def _instance_log_retention_preview(config: dict[str, Any], args) -> dict[str, A
 
 
 def _instance_log_policy(config: dict[str, Any], args) -> dict[str, Any]:
-    from dayz_log_policy_store import load_policy, save_policy
+    from dayz_log_policy_store import load_policy, save_policy, audit_policy
     from dayz_log_diagnostics import preview_retention
     import time
 
     _, state = _owned_dayz_log_root(config, args.instance_id)
     agent_id = str(config.get("agent_id") or "")
     try:
+        if args.instance_action == "log-retention-audit":
+            return audit_policy(agent_id, args.instance_id, state, time.time_ns())
         if args.instance_action == "log-retention-save":
             if args.confirm != args.instance_id:
                 raise ValueError("confirmation must exactly match the instance ID")
@@ -628,9 +630,10 @@ def _parser() -> argparse.ArgumentParser:
             retention.add_argument("--confirm", required=True)
             retention.add_argument("--expected", required=True, help="Previous proposal SHA-256 or absent")
             retention.add_argument("--proposal-sha256", required=True, help="Reviewed preview SHA-256")
-    retention_show = instance_sub.add_parser("log-retention-show")
-    retention_show.add_argument("instance_id")
-    retention_show.add_argument("--json", action="store_true", dest="as_json")
+    for action in ("log-retention-show", "log-retention-audit"):
+        retention_show = instance_sub.add_parser(action)
+        retention_show.add_argument("instance_id")
+        retention_show.add_argument("--json", action="store_true", dest="as_json")
     recovery = instance_sub.add_parser("recover-serverpack")
     recovery.add_argument("instance_id")
     recovery.add_argument("--confirm", required=True, help="Repeat the exact instance ID")
@@ -710,7 +713,7 @@ def main(argv: list[str] | None = None) -> int:
                 payload = _instance_log_diagnostics(config, args.instance_id)
             elif args.instance_action == "log-retention-preview":
                 payload = _instance_log_retention_preview(config, args)
-            elif args.instance_action in {"log-retention-save", "log-retention-show"}:
+            elif args.instance_action in {"log-retention-save", "log-retention-show", "log-retention-audit"}:
                 payload = _instance_log_policy(config, args)
             elif args.instance_action == "recover-serverpack":
                 if os.geteuid() != 0:

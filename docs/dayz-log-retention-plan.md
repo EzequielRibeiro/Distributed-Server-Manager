@@ -102,3 +102,25 @@ not repaired. Only policy metadata is written; no instance files are edited.
 Show evaluates the saved policy without accepting closure evidence. The mode
 is always dry_run; execution_authorized is always false. This is a local CLI
 increment, not yet a Controller UI, scheduler or cleanup executor.
+
+
+## Increment 6 — bounded local audit entry point
+
+After a future authorized install and explicit policy save:
+
+    cap agent instance log-retention-audit INSTANCE_ID --json
+
+This command records one latest dry-run receipt per instance, UTC day and
+policy revision (replays return the same receipt). A changed revision on the
+same day replaces the latest receipt; this is not an append-only history.
+The receipt is root-owned 0600, atomically written in the existing protected
+policy directory, carries the policy digest, its own SHA-256, protection
+counts/bytes and execution_authorized=false. No policy means no scan or
+receipt write. Unknown closure means zero candidates, not zero log usage.
+Clock rollback across days and unsafe existing audit files fail closed.
+
+The command is suitable for an explicitly authorized per-instance scheduler
+outside the game service. Do not enable a timer until the installation's
+standalone/Hybrid command and maintenance fencing have been verified; avoid
+the backup window. No automatic timer installation, privileged web transport,
+cleanup executor or production change is included.
