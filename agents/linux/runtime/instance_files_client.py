@@ -234,7 +234,7 @@ def _scan_children(directory, virtual_names=None):
 
 def _filter_listing(entries, options):
     """Validate and apply customer listing filters before pagination."""
-    if not isinstance(options, dict) or set(options) - {"query", "extension", "sort", "kind"}:
+    if not isinstance(options, dict) or set(options) - {"query", "extension", "sort", "kind", "modified_from", "modified_before", "min_bytes", "max_bytes"}:
         raise ValueError("invalid directory listing filters")
     query = options.get("query", "")
     extension = options.get("extension", "")
@@ -249,6 +249,21 @@ def _filter_listing(entries, options):
         raise ValueError("invalid directory extension")
     if sort not in ("name", "modified", "size") or kind not in ("all", "files", "directories"):
         raise ValueError("invalid directory listing order or kind")
+    # UTC epoch seconds and byte counts; reject booleans and coercion.
+    bounds = {}
+    for key in ("modified_from", "modified_before", "min_bytes", "max_bytes"):
+        if key not in options:
+            continue
+        value = options[key]
+        if type(value) is not int or not 0 <= value <= 9007199254740991:
+            raise ValueError("invalid directory listing range")
+        bounds[key] = value
+    if ("modified_from" in bounds and "modified_before" in bounds
+            and bounds["modified_from"] >= bounds["modified_before"]):
+        raise ValueError("invalid directory modification range")
+    if ("min_bytes" in bounds and "max_bytes" in bounds
+            and bounds["min_bytes"] > bounds["max_bytes"]):
+        raise ValueError("invalid directory size range")
     query = query.strip().lower()
     filtered = []
     for entry in entries:
@@ -260,6 +275,16 @@ def _filter_listing(entries, options):
             continue
         if extension and (directory or not name.lower().endswith("." + extension)):
             continue
+        if "modified_from" in bounds and entry["modified_at"] < bounds["modified_from"]:
+            continue
+        if "modified_before" in bounds and entry["modified_at"] >= bounds["modified_before"]:
+            continue
+        if "min_bytes" in bounds or "max_bytes" in bounds:
+            size = entry["size"]
+            if directory or type(size) is not int or size < 0:
+                continue
+            if size < bounds.get("min_bytes", 0) or size > bounds.get("max_bytes", 9007199254740991):
+                continue
         filtered.append(entry)
     def key(entry):
         directory = entry["directory"]
@@ -287,9 +312,13 @@ def _page_listing(result, payload):
         raise ValueError("invalid directory listing limit")
     entries = result["entries"]
     metadata = {}
-    if "filters" in payload:
+    if "filters" in payload or "range_filters" in payload:
         import hashlib
-        entries = _filter_listing(entries, payload["filters"])
+        filters = payload.get("filters", {})
+        ranges = payload.get("range_filters", {})
+        if not isinstance(filters, dict) or not isinstance(ranges, dict) or set(ranges) - {"modified_from", "modified_before", "min_bytes", "max_bytes"}:
+            raise ValueError("invalid directory listing filters")
+        entries = _filter_listing(entries, {**filters, **ranges})
         # Hash only the ordered names/types, not live file sizes or timestamps.
         # Metadata changes that reorder the selected results change this token.
         identity = [[e["name"], e["directory"]] for e in entries]
@@ -302,6 +331,8 @@ def _page_listing(result, payload):
         if changed:
             offset = 0
         metadata = {"filters_applied": True, "snapshot": token, "snapshot_changed": changed}
+        if "range_filters" in payload:
+            metadata["ranges_applied"] = True
     total = len(entries)
     offset = min(offset, ((total - 1) // limit) * limit if total else 0)
     end = min(offset + limit, total)

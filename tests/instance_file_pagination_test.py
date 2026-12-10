@@ -140,3 +140,41 @@ def test_rotated_entries_are_skipped(client, tmp_path):
             return False
     with patch.object(client.os, "scandir", return_value=Scan()):
         assert list(client._scan_children(tmp_path)) == []
+
+def test_date_size_ranges_and_snapshot(client, tmp_path):
+    import os
+    for name, size, timestamp in (("a.log", 0, 100), ("b.log", 5, 200), ("c.log", 10, 300)):
+        path = tmp_path / name
+        path.write_bytes(b"x" * size)
+        os.utime(path, (timestamp, timestamp))
+    (tmp_path / "dir").mkdir()
+    result = client._list(tmp_path, ".", {})
+    ranges = {"modified_from": 100, "modified_before": 300, "min_bytes": 0, "max_bytes": 5}
+    options = {"list_version": 1, "limit": 1, "filters": {}, "range_filters": ranges}
+    first = client._page_listing(result, options)
+    assert first["pagination"]["ranges_applied"] is True
+    assert first["pagination"]["total"] == 2
+    assert [e["name"] for e in first["entries"]] == ["a.log"]
+    second = client._page_listing(result, {**options, "offset": 1, "snapshot": first["pagination"]["snapshot"]})
+    assert [e["name"] for e in second["entries"]] == ["b.log"]
+    assert not second["pagination"]["snapshot_changed"]
+    (tmp_path / "b.log").write_bytes(b"too large")
+    os.utime(tmp_path / "b.log", (200, 200))
+    changed = client._page_listing(client._list(tmp_path, ".", {}), {**options, "offset": 1, "snapshot": first["pagination"]["snapshot"]})
+    assert changed["pagination"]["snapshot_changed"]
+    assert changed["pagination"]["offset"] == 0
+    assert changed["pagination"]["total"] == 1
+    legacy = client._page_listing(result, {"list_version": 1, "filters": {}})
+    assert "ranges_applied" not in legacy["pagination"]
+
+
+@pytest.mark.parametrize("ranges", [
+    {"min_bytes": True}, {"max_bytes": "3"}, {"min_bytes": -1},
+    {"max_bytes": 9007199254740992}, {"min_bytes": 10, "max_bytes": 1},
+    {"modified_from": 300, "modified_before": 300},
+    {"modified_before": 1.5}, {"modified_from": None},
+    {"query": "bad"}, [], None,
+])
+def test_invalid_ranges(client, ranges):
+    with pytest.raises(ValueError):
+        client._page_listing({"entries": []}, {"list_version": 1, "filters": {}, "range_filters": ranges})
