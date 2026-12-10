@@ -10,6 +10,7 @@ import stat
 import uuid
 
 from dayz_log_retention import DEFAULT_RETENTION, _policy
+from dayz_log_diagnostics import preview_retention
 
 _DIR = "capivara-dayz-log-policy"
 _FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -181,7 +182,6 @@ def save_policy(agent_id, instance_id, proposal, expected, confirmed_hash):
 def _audit_at(fd, agent_id, instance_id, instance_root, now_ns, owner):
     """Publish the latest daily dry-run for a stored revision; no game mutations."""
     from datetime import datetime, timezone
-    from dayz_log_diagnostics import preview_retention
 
     _check_directory(fd, owner, True)
     if type(now_ns) is not int or now_ns <= 0:
