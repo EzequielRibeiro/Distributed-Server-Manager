@@ -89,3 +89,71 @@ def test_tampered_receipt_rejected(fixture):
     ops.snapshot.return_value["result"]["result"]["request_id"]="foreign"
     with pytest.raises(ValueError,match="uncorrelated"):
         policy_status(user=ADMIN,repo=repo,operations=ops,instance_id=ID,action="show",operation_id=OID)
+
+
+
+def test_sql_policy_queue(fixture):
+    import sqlite3
+    sys.path[:0]=[str(ROOT/"database"),str(ROOT)]
+    try:
+        from dayz_management_repository import DayZManagementRepository,DayZOperationConflict
+        from dayz_management_schema import dayz_management_ddl
+    finally:
+        del sys.path[:2]
+    db=sqlite3.connect(":memory:");db.row_factory=sqlite3.Row
+    db.executescript("CREATE TABLE agents(id TEXT PRIMARY KEY,status TEXT);"
+                     "CREATE TABLE instances(id TEXT PRIMARY KEY,agent_id TEXT,game_id TEXT);"
+                     "INSERT INTO agents VALUES ('agent-a','active'),('agent-b','active');"
+                     "INSERT INTO instances VALUES ('fixture','agent-a','dayz');"+dayz_management_ddl("sqlite"))
+    db.commit()
+    class Backend:
+        name="sqlite"
+        @contextmanager
+        def connect(self):yield db
+        @contextmanager
+        def transaction(self):
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                yield db
+    repo,_,record,_,send,_=fixture
+    ops=DayZManagementRepository(Backend())
+    try:
+        show={"action":"show","instance_id":ID}
+        oid=queue_policy(user=ADMIN,repo=repo,operations=ops,instance_id=ID,payload=show)["operation_id"]
+        assert queue_policy(user=ADMIN,repo=repo,operations=ops,instance_id=ID,payload=show)["operation_id"]==oid
+        assert ops.list_for_instance(ID)==[]
+        assert ops.command_for_agent("agent-b") is None
+        normal=ops.enqueue(agent_id=AGENT,instance_id=ID,action="discover_missions")
+        assert ops.command_for_agent(AGENT)["operation_id"]==normal["operation_id"]
+        ops.apply_result(AGENT,{"operation_id":normal["operation_id"],"instance_id":ID,"status":"completed","action":"discover_missions"})
+        command=ops.command_for_agent(AGENT)
+        assert command["operation_id"]==oid
+        report={"operation_id":oid,"instance_id":ID,"action":command["action"],"status":"completed",
+                "result":handle_policy({"agent_id":AGENT},record,ID,command,send=send)}
+        with pytest.raises(PermissionError):ops.apply_result("agent-b",report)
+        with pytest.raises(ValueError):ops.apply_result(AGENT,{**report,"action":"wipe"})
+        ops.apply_result(AGENT,report)
+        result=policy_status(user=ADMIN,repo=repo,operations=ops,instance_id=ID,action="show")
+        assert result["proposal_sha256"]=="absent"
+        assert len(ops.list_for_instance(ID))==1
+        checked=prepare_proposal(user=ADMIN,repo=repo,instance_id=ID)
+        payload={k:checked["proposal"][k] for k in ("instance_id","policy","investigation_holds")}
+        save={**payload,"action":"save","expected":"absent","confirm":ID,"proposal_sha256":checked["proposal_sha256"]}
+        sid=queue_policy(user=ADMIN,repo=repo,operations=ops,instance_id=ID,payload=save)["operation_id"]
+        ops.mark_delivered(sid)
+        db.execute("UPDATE dayz_operations SET created_at=? WHERE operation_id=?",("2020-01-01T00:00:00Z",sid));db.commit()
+        assert ops.command_for_agent(AGENT)["operation_id"]==sid
+        assert ops.snapshot(sid)["status"]=="delivered"
+        assert queue_policy(user=ADMIN,repo=repo,operations=ops,instance_id=ID,payload=save)["operation_id"]==sid
+        with pytest.raises(DayZOperationConflict):
+            queue_policy(user=ADMIN,repo=repo,operations=ops,instance_id=ID,payload={**save,"expected":"b"*64})
+    finally:db.close()
+
+
+def test_policy_controls_and_customer_boundary():
+    html=(ROOT/"dashboard/web/controller-instance.html").read_text()
+    js=(ROOT/"dashboard/web/controller-instance-core.js").read_text()
+    customer=(ROOT/"dashboard/customer_dayz_http.py").read_text()
+    assert 'id="log-store-save" type="button" class="btn primary" disabled' in html
+    assert 'storeShowVerified=false' in js and 'window.confirm(' in js
+    assert 'current.get("action") in {"log_policy_show","log_policy_save","log_policy_audit_show"}' in customer
