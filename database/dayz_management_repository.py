@@ -10,12 +10,14 @@ from backend import DatabaseBackend
 from core.agent_health import utc_timestamp
 
 ADMIN_PREVIEW_ACTION="log_retention_preview"
+ADMIN_POLICY_ACTIONS={"log_policy_show","log_policy_save","log_policy_audit_show"}
+ADMIN_ACTIONS=ADMIN_POLICY_ACTIONS|{ADMIN_PREVIEW_ACTION}
 PREVIEW_TTL_SECONDS=300
 
 
 def _preview_cutoff():
     return (datetime.now(timezone.utc)-timedelta(seconds=PREVIEW_TTL_SECONDS)).isoformat().replace("+00:00","Z")
-VALID_ACTIONS={"discover_missions","change_mission","wipe","apply_battleye_directory",ADMIN_PREVIEW_ACTION}
+VALID_ACTIONS={"discover_missions","change_mission","wipe","apply_battleye_directory"}|ADMIN_ACTIONS
 ACTIVE_STATES={"queued","delivered"}
 FINAL_STATES={"completed","failed","canceled"}
 MUTATING_ACTIONS={"change_mission","wipe","apply_battleye_directory"}
@@ -49,11 +51,19 @@ class DayZManagementRepository:
             if agent is None or str(agent["status"] or "").lower()!="active":raise ValueError("Agent must be active")
             # SQLiteBackend transactions already acquire BEGIN IMMEDIATE.
             # On server databases lock the identity before checking or enqueuing previews.
-            lock_suffix=" FOR UPDATE" if action==ADMIN_PREVIEW_ACTION and self.dialect.name!="sqlite" else ""
+            lock_suffix=" FOR UPDATE" if action in ADMIN_ACTIONS and self.dialect.name!="sqlite" else ""
             instance=s.execute(f"SELECT agent_id,game_id FROM instances WHERE id={ph}"+lock_suffix,(instance_id,)).fetchone()
             if instance is None:raise KeyError(instance_id)
             if str(instance["agent_id"] or "")!=agent_id:raise PermissionError("Instance belongs to another Agent")
             if str(instance["game_id"] or "").lower()!="dayz":raise ValueError("DayZ operation requires a DayZ instance")
+            if action in ADMIN_POLICY_ACTIONS:
+                # Never expire a potentially committed write as a proven failure.
+                pending=s.execute(f"SELECT * FROM dayz_operations WHERE instance_id={ph} AND action={ph} AND status IN ('queued','delivered') LIMIT 1"+lock_suffix,(instance_id,action)).fetchone()
+                if pending is not None:
+                    existing=dict(pending)
+                    if existing["agent_id"]==agent_id and json.loads(existing["payload_json"])==body:
+                        return {"operation_id":existing["operation_id"],"status":existing["status"]}
+                    raise DayZOperationConflict("a different policy operation is already pending")
             if action == ADMIN_PREVIEW_ACTION:
                 # Expire only read-only previews, never lifecycle operations.
                 now=utc_timestamp()
@@ -91,7 +101,7 @@ class DayZManagementRepository:
         ph=self.dialect.placeholder;now=utc_timestamp()
         with self.session(transaction=True) as s:
             s.execute(f"UPDATE dayz_operations SET status='failed',last_error='preview_expired',completed_at={ph},updated_at={ph} WHERE agent_id={ph} AND action={ph} AND status IN ('queued','delivered') AND created_at<={ph}",(now,now,str(agent_id),ADMIN_PREVIEW_ACTION,_preview_cutoff()))
-            row=s.execute("SELECT operation_id FROM dayz_operations "+f"WHERE agent_id={ph} AND status IN ('queued','delivered') AND scheduled_at<={ph} ORDER BY CASE WHEN action='log_retention_preview' THEN 1 ELSE 0 END,scheduled_at,created_at LIMIT 1",(str(agent_id),now)).fetchone()
+            row=s.execute("SELECT operation_id FROM dayz_operations "+f"WHERE agent_id={ph} AND status IN ('queued','delivered') AND scheduled_at<={ph} ORDER BY CASE WHEN action='log_retention_preview' THEN 1 ELSE 0 END,CASE WHEN action IN ('log_policy_show','log_policy_save','log_policy_audit_show') THEN 1 ELSE 0 END,scheduled_at,created_at LIMIT 1",(str(agent_id),now)).fetchone()
         if row is None:return None
         state=self.snapshot(str(row["operation_id"]))
         return {k:state.get(k) for k in ("operation_id","agent_id","instance_id","action","scheduled_at","payload")}
@@ -99,6 +109,13 @@ class DayZManagementRepository:
         ph=self.dialect.placeholder
         with self.session() as s:
             row=s.execute(f"SELECT operation_id FROM dayz_operations WHERE agent_id={ph} AND instance_id={ph} AND action={ph} ORDER BY created_at DESC,operation_id DESC LIMIT 1",(agent_id,instance_id,ADMIN_PREVIEW_ACTION)).fetchone()
+        return self.snapshot(row["operation_id"]) if row is not None else None
+
+    def latest_admin_policy(self,agent_id:str,instance_id:str,action:str):
+        if action not in ADMIN_POLICY_ACTIONS:raise ValueError("invalid policy action")
+        ph=self.dialect.placeholder
+        with self.session() as s:
+            row=s.execute(f"SELECT operation_id FROM dayz_operations WHERE agent_id={ph} AND instance_id={ph} AND action={ph} ORDER BY created_at DESC,operation_id DESC LIMIT 1",(agent_id,instance_id,action)).fetchone()
         return self.snapshot(row["operation_id"]) if row is not None else None
 
     def mark_delivered(self,operation_id:str)->dict[str,Any]:
@@ -112,7 +129,7 @@ class DayZManagementRepository:
         current=self.snapshot(oid)
         if str(current.get("agent_id") or "")!=str(agent_id):raise PermissionError("DayZ operation belongs to another Agent")
         if str(result.get("instance_id") or "")!=str(current.get("instance_id") or ""):raise ValueError("DayZ operation instance mismatch")
-        if current.get("action")==ADMIN_PREVIEW_ACTION and result.get("action")!=ADMIN_PREVIEW_ACTION:raise ValueError("preview action mismatch")
+        if current.get("action") in ADMIN_ACTIONS and result.get("action")!=current.get("action"):raise ValueError("preview action mismatch")
         status=str(result.get("status") or "").lower()
         if status not in {"completed","failed"}:raise ValueError("invalid DayZ operation result status")
         now=utc_timestamp();ph=self.dialect.placeholder;error=str(result.get("error") or "").strip()[:2000] or None
@@ -129,7 +146,7 @@ class DayZManagementRepository:
         return self.snapshot(operation_id)
     def list_for_instance(self,instance_id:str,limit:int=25)->list[dict[str,Any]]:
         ph=self.dialect.placeholder
-        with self.session() as s:rows=s.execute(f"SELECT operation_id FROM dayz_operations WHERE instance_id={ph} AND action<>'log_retention_preview' ORDER BY created_at DESC LIMIT {max(1,min(int(limit),100))}",(str(instance_id),)).fetchall()
+        with self.session() as s:rows=s.execute(f"SELECT operation_id FROM dayz_operations WHERE instance_id={ph} AND action<>'log_retention_preview' AND action NOT IN ('log_policy_show','log_policy_save','log_policy_audit_show') ORDER BY created_at DESC LIMIT {max(1,min(int(limit),100))}",(str(instance_id),)).fetchall()
         return [self.snapshot(str(row["operation_id"])) for row in rows]
 
 __all__=["DayZManagementRepository","DayZOperationConflict","VALID_ACTIONS"]

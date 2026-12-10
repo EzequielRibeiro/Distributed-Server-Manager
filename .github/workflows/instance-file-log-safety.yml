@@ -80,3 +80,4 @@ jobs:
           "$PY" -m pytest -q tests/dayz_log_policy_helper_test.py
           "$PY" -m pytest -q tests/dayz_log_policy_provision_test.py
           "$PY" -m pytest -q tests/dayz_log_policy_transport_test.py
+          "$PY" -m pytest -q tests/dayz_log_policy_remote_test.py

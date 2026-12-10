@@ -247,6 +247,9 @@ def handle_command(config:dict[str,Any],command:dict[str,Any])->dict[str,Any]:
         if action=="log_retention_preview":
             from dayz_log_remote_preview import remote_preview
             result=remote_preview(config,record,iid,command)
+        elif action in {"log_policy_show","log_policy_save","log_policy_audit_show"}:
+            from dayz_log_policy_remote import handle_policy
+            result=handle_policy(config,record,iid,command)
         elif action=="discover_missions":result=discover_missions(_record_with_prepared_maps(record,iid))
         elif action=="change_mission":result=_change_mission(config,record,iid,payload)
         elif action=="apply_battleye_directory":

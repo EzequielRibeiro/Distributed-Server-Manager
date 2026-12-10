@@ -17,7 +17,8 @@ from minecraft_runtime_migration_service import MinecraftRuntimeMigrationService
 from instance_activity_repository import InstanceActivityRepository
 from json_serialization import to_json_compatible
 from admin_dayz_log_policy import (PATH as LOG_POLICY_PROPOSAL_PATH, REMOTE_PATH as LOG_POLICY_REMOTE_PATH,
-                                   prepare_proposal, queue_remote_preview, remote_preview_status)
+                                   prepare_proposal, queue_remote_preview, remote_preview_status,
+                                   POLICY_PATH, queue_policy, policy_status)
 from dayz_management_repository import DayZManagementRepository
 
 PREFIX = "/api/customer/instance/workspace"
@@ -392,6 +393,19 @@ def install_customer_instance_workspace(legacy, authenticate):
             if write and not isinstance(body, dict):
                 raise ValueError("proposal body must be an object")
             instance_id = one(parsed, "instance_id")
+            if parsed.path == POLICY_PATH:
+                operations = DayZManagementRepository(backend())
+                operations.initialize()
+                if write:
+                    if self.headers.get("X-Capivara-Auth-Area") != "controller":
+                        raise PermissionError("explicit Controller request required")
+                    data = queue_policy(user=user, repo=service().repo, operations=operations,
+                                        instance_id=instance_id, payload=body)
+                else:
+                    data = policy_status(user=user, repo=service().repo, operations=operations,
+                                         instance_id=instance_id, action=one(parsed,"action"),
+                                         operation_id=one(parsed,"operation_id"))
+                return send(self, 202 if write else 200, data)
             if parsed.path == LOG_POLICY_REMOTE_PATH:
                 operations = DayZManagementRepository(backend())
                 operations.initialize()
@@ -411,7 +425,7 @@ def install_customer_instance_workspace(legacy, authenticate):
     def get(self):
         parsed = urlparse(self.path)
         path = parsed.path
-        if path in {LOG_POLICY_PROPOSAL_PATH, LOG_POLICY_REMOTE_PATH}:
+        if path in {LOG_POLICY_PROPOSAL_PATH, LOG_POLICY_REMOTE_PATH, POLICY_PATH}:
             return log_policy_proposal(self, parsed, write=False)
         if path not in ROUTES:
             return previous_get(self)
@@ -468,7 +482,7 @@ def install_customer_instance_workspace(legacy, authenticate):
     def post(self):
         parsed = urlparse(self.path)
         path = parsed.path
-        if path in {LOG_POLICY_PROPOSAL_PATH, LOG_POLICY_REMOTE_PATH}:
+        if path in {LOG_POLICY_PROPOSAL_PATH, LOG_POLICY_REMOTE_PATH, POLICY_PATH}:
             return log_policy_proposal(self, parsed, write=True)
         if path not in {PREFIX + "/console", PREFIX + "/upgrade", PREFIX + "/files", PREFIX + "/backups", PREFIX + "/server-settings/refresh", PREFIX + "/minecraft-update/preflight", PREFIX + "/minecraft-update", PREFIX + "/minecraft-runtime/preflight", PREFIX + "/minecraft-runtime"}:
             return previous_post(self)

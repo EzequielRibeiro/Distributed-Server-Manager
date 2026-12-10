@@ -270,3 +270,20 @@ No polkit/sudo grant or runtime execution from writable Hybrid code.
 The new unprivileged client is not yet called by the DayZ operation handler
 or UI. Do not activate until signed bundle, identities, service mapping,
 Controller authorization and mixed-version handling have been homologated.
+
+
+## Increment 14 — remote policy operation API
+
+The global-administrator Controller endpoint now accepts typed show, save
+and audit-show actions through the authenticated DayZ operations channel.
+All three are excluded from Customer history and cancellation. Save checks
+reviewed proposal digest, exact instance confirmation and expected revision;
+the Agent rejects a first delivery more than 300s after its scheduled time.
+The Controller deliberately does not expire pending writes as failed, since
+a lost response may hide a committed metadata change. Consult the actual
+stored policy before repeating a save. Pending offline operations may need
+reconciliation. Responses are correlated to Agent, instance, action and
+operation ID, with digest and dry-run validation. No permission to delete.
+The endpoint requires an explicitly enrolled local socket/helper for real
+operations. UI buttons, capability negotiation, signed installation, actual
+systemd/HTTP/browser and Hybrid proof remain pending. No activation.

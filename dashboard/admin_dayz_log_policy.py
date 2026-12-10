@@ -149,3 +149,122 @@ def remote_preview_status(*, user, repo, operations, instance_id, operation_id):
         result["message"] = ("Prévia expirada; prepare uma nova proposta." if row.get("last_error") == "preview_expired"
                              else "Agent preview failed or is unsupported; inspect Agent version and access.")
     return result
+
+
+POLICY_PATH = "/api/admin/instance/log-retention/policy"
+POLICY_ACTIONS = {"show":"log_policy_show","save":"log_policy_save","audit-show":"log_policy_audit_show"}
+
+
+def queue_policy(*, user, repo, operations, instance_id, payload):
+    context=_authorize(user,repo,instance_id)
+    if not isinstance(payload,dict) or not isinstance(payload.get("action"),str) or payload["action"] not in POLICY_ACTIONS:
+        raise ValueError("invalid administrative policy action")
+    action=payload["action"]
+    fields={"action","instance_id"}
+    body={}
+    if action=="save":
+        fields|={"policy","investigation_holds","proposal_sha256","expected","confirm"}
+    if set(payload)!=fields or payload["instance_id"]!=instance_id:
+        raise ValueError("invalid policy request fields")
+    if action=="save":
+        reviewed=prepare_proposal(user=user,repo=repo,instance_id=instance_id,
+             payload={k:payload[k] for k in ("instance_id","policy","investigation_holds")})
+        expected=payload["expected"]
+        if (payload["confirm"]!=instance_id or payload["proposal_sha256"]!=reviewed["proposal_sha256"]
+                or (expected!="absent" and (not isinstance(expected,str) or not re.fullmatch(r"[0-9a-f]{64}",expected)))):
+            raise ValueError("reviewed digest, revision and instance confirmation required")
+        body={"proposal":reviewed["proposal"],"proposal_sha256":reviewed["proposal_sha256"],
+              "expected":expected,"confirm":instance_id}
+    queued=operations.enqueue(agent_id=str(context["agent_id"]),instance_id=instance_id,
+             action=POLICY_ACTIONS[action],requested_by=str(user.get("username") or "admin"),payload=body)
+    return {"operation_id":queued["operation_id"],"status":queued["status"],"action":action,
+            "execution_authorized":False}
+
+
+def _checked_policy(value, user, repo, instance_id, agent_id):
+    if not isinstance(value,dict) or set(value)!={"schema_version","agent_id","mode","proposal","proposal_sha256","execution_authorized"}:
+        raise ValueError("invalid stored policy receipt")
+    if (type(value["schema_version"]) is not int or value["schema_version"]!=1 or value["agent_id"]!=agent_id
+            or value["mode"]!="dry_run" or value["execution_authorized"] is not False):
+        raise ValueError("invalid stored policy identity")
+    proposal=value["proposal"]
+    if not isinstance(proposal,dict) or set(proposal)!={"instance_id","policy","investigation_holds","administrative_logs_protected"}:
+        raise ValueError("invalid stored proposal")
+    reviewed=prepare_proposal(user=user,repo=repo,instance_id=instance_id,
+         payload={k:proposal[k] for k in ("instance_id","policy","investigation_holds")})
+    if reviewed["proposal"]!=proposal or reviewed["proposal_sha256"]!=value["proposal_sha256"] or proposal["administrative_logs_protected"] is not True:
+        raise ValueError("stored proposal digest mismatch")
+    return value
+
+
+def policy_status(*, user, repo, operations, instance_id, action, operation_id=None):
+    context=_authorize(user,repo,instance_id)
+    if action not in POLICY_ACTIONS:
+        raise ValueError("invalid policy action")
+    agent=str(context["agent_id"])
+    if operation_id:
+        if not isinstance(operation_id,str) or not re.fullmatch(r"dayz-op-[0-9a-f]{32}",operation_id):
+            raise ValueError("invalid operation ID")
+        row=operations.snapshot(operation_id)
+    else:
+        row=operations.latest_admin_policy(agent,instance_id,POLICY_ACTIONS[action])
+        if row is None:
+            return {"status":"not_requested","action":action,"operation_id":None,"execution_authorized":False}
+        operation_id=row["operation_id"]
+    if row.get("agent_id")!=agent or row.get("instance_id")!=instance_id or row.get("action")!=POLICY_ACTIONS[action]:
+        raise PermissionError("policy operation identity mismatch")
+    result={"status":row["status"],"action":action,"operation_id":operation_id,"execution_authorized":False}
+    if row["status"]!="completed":
+        if row["status"]=="failed":
+            result["message"]="Operação não confirmada. Consulte a política armazenada antes de repetir uma gravação."
+        return result
+    envelope=row.get("result") or {}
+    receipt=envelope.get("result")
+    if (not isinstance(receipt,dict) or envelope.get("operation_id")!=operation_id
+            or envelope.get("instance_id")!=instance_id or envelope.get("action")!=POLICY_ACTIONS[action]
+            or receipt.get("agent_id")!=agent or receipt.get("instance_id")!=instance_id
+            or receipt.get("request_id")!=operation_id or receipt.get("action")!=action
+            or receipt.get("mode")!="dry_run" or receipt.get("execution_authorized") is not False
+            or type(receipt.get("schema_version")) is not int or receipt["schema_version"]!=1):
+        raise ValueError("uncorrelated policy receipt")
+    if type(receipt.get("policy_persisted")) is not bool:
+        raise ValueError("invalid persistence flag")
+    if action in {"show","save"}:
+        policy=receipt.get("policy")
+        revision=receipt.get("proposal_sha256")
+        if receipt["policy_persisted"]:
+            checked=_checked_policy(policy,user,repo,instance_id,agent)
+            if checked["proposal_sha256"]!=revision:
+                raise ValueError("policy revision mismatch")
+        elif policy is not None or revision!="absent":
+            raise ValueError("invalid absent policy receipt")
+        if action=="save" and (not receipt["policy_persisted"] or revision!=(row.get("payload") or {}).get("proposal_sha256")):
+            raise ValueError("save not confirmed")
+        result.update(policy=policy,proposal_sha256=revision,policy_persisted=receipt["policy_persisted"])
+    else:
+        audit=receipt.get("audit")
+        revision=receipt.get("observed_proposal_sha256")
+        if (receipt["policy_persisted"] and (not isinstance(revision,str) or not re.fullmatch(r"[0-9a-f]{64}",revision))) or (not receipt["policy_persisted"] and revision!="absent"):
+            raise ValueError("invalid audit policy revision")
+        matches=receipt.get("audit_matches_observed_policy")
+        if type(matches) is not bool:
+            raise ValueError("invalid audit match flag")
+        if audit is not None:
+            if not isinstance(audit,dict) or set(audit)!={"receipt","receipt_sha256"}:
+                raise ValueError("invalid audit receipt")
+            body=audit["receipt"]
+            if (not isinstance(body,dict) or body.get("agent_id")!=agent or body.get("instance_id")!=instance_id
+                    or body.get("mode")!="dry_run" or body.get("execution_authorized") is not False
+                    or body.get("closure_proven") is not False):
+                raise ValueError("invalid audit identity")
+            digest=hashlib.sha256(json.dumps(body,ensure_ascii=True,sort_keys=True,separators=(",",":")).encode("ascii")).hexdigest()
+            retention=body.get("retention")
+            if (audit["receipt_sha256"]!=digest or not isinstance(retention,dict)
+                    or retention.get("execution_authorized") is not False
+                    or type(retention.get("candidate_count")) is not int or retention["candidate_count"]!=0
+                    or type(retention.get("candidate_bytes")) is not int or retention["candidate_bytes"]!=0):
+                raise ValueError("invalid audit evidence")
+        if matches!=bool(receipt["policy_persisted"] and audit and audit["receipt"].get("proposal_sha256")==revision):
+            raise ValueError("audit revision mismatch")
+        result.update(audit=audit,observed_proposal_sha256=revision,audit_matches_observed_policy=matches)
+    return result
