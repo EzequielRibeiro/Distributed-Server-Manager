@@ -42,14 +42,16 @@ class DayZManagementRepository:
         with self.session(transaction=True) as s:
             agent=s.execute(f"SELECT status FROM agents WHERE id={ph}",(agent_id,)).fetchone()
             if agent is None or str(agent["status"] or "").lower()!="active":raise ValueError("Agent must be active")
-            instance=s.execute(f"SELECT agent_id,game_id FROM instances WHERE id={ph}",(instance_id,)).fetchone()
+            # SQLiteBackend transactions already acquire BEGIN IMMEDIATE.
+            # On server databases lock the identity before checking or enqueuing previews.
+            lock_suffix=" FOR UPDATE" if action==ADMIN_PREVIEW_ACTION and self.dialect.name!="sqlite" else ""
+            instance=s.execute(f"SELECT agent_id,game_id FROM instances WHERE id={ph}"+lock_suffix,(instance_id,)).fetchone()
             if instance is None:raise KeyError(instance_id)
             if str(instance["agent_id"] or "")!=agent_id:raise PermissionError("Instance belongs to another Agent")
             if str(instance["game_id"] or "").lower()!="dayz":raise ValueError("DayZ operation requires a DayZ instance")
             if action == ADMIN_PREVIEW_ACTION:
-                # Serialize cooperating preview producers per instance; do not change its data.
-                s.execute(f"UPDATE instances SET agent_id=agent_id WHERE id={ph} AND agent_id={ph}", (instance_id,agent_id))
-                pending=s.execute(f"SELECT operation_id FROM dayz_operations WHERE instance_id={ph} AND action={ph} AND status IN ('queued','delivered') LIMIT 1",(instance_id,action)).fetchone()
+                # Locking read on server DBs also avoids a stale MySQL snapshot.
+                pending=s.execute(f"SELECT operation_id FROM dayz_operations WHERE instance_id={ph} AND action={ph} AND status IN ('queued','delivered') LIMIT 1"+lock_suffix,(instance_id,action)).fetchone()
                 if pending is not None:raise DayZOperationConflict("a log preview is already pending")
             if action in MUTATING_ACTIONS:
                 now=utc_timestamp();future=_stamp(due)>_stamp(now)

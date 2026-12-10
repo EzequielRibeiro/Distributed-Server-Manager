@@ -100,3 +100,71 @@ def test_customer_boundary_and_priority():
     assert "CASE WHEN action='log_retention_preview' THEN 1 ELSE 0 END" in repository
     assert 'current.get("action")=="log_retention_preview"' in customer
     assert 'elif action=="log_retention_preview"' not in customer
+
+
+
+def test_real_sql_queue_priority_and_access_boundary(tmp_path):
+    from contextlib import contextmanager
+    import sqlite3
+    sys.path[:0] = [str(ROOT / "database"), str(ROOT)]
+    try:
+        from dayz_management_repository import DayZManagementRepository, DayZOperationConflict
+        from dayz_management_schema import dayz_management_ddl
+    finally:
+        del sys.path[:2]
+
+    class FixtureBackend:
+        name = "sqlite"
+
+        def __init__(self):
+            self.db = sqlite3.connect(":memory:")
+            self.db.row_factory = sqlite3.Row
+            self.db.executescript("CREATE TABLE agents(id TEXT PRIMARY KEY,status TEXT);"
+                                  "CREATE TABLE instances(id TEXT PRIMARY KEY,agent_id TEXT,game_id TEXT);"
+                                  "INSERT INTO agents VALUES ('agent-a','active'),('agent-b','active');"
+                                  "INSERT INTO instances VALUES ('fixture','agent-a','dayz');"
+                                  + dayz_management_ddl("sqlite"))
+            self.db.commit()
+
+        @contextmanager
+        def connect(self):
+            yield self.db
+
+        @contextmanager
+        def transaction(self):
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                yield self.db
+
+    backend = FixtureBackend()
+    try:
+        _, _, repo, body, _ = fixture(tmp_path)
+        ops = DayZManagementRepository(backend)
+        queued = queue_remote_preview(user=ADMIN, repo=repo, operations=ops, instance_id=ID, payload=body)
+        oid = queued["operation_id"]
+        with pytest.raises(DayZOperationConflict):
+            queue_remote_preview(user=ADMIN, repo=repo, operations=ops, instance_id=ID, payload=body)
+        assert ops.list_for_instance(ID) == []
+        assert ops.command_for_agent("agent-b") is None
+        ordinary = ops.enqueue(agent_id=AGENT, instance_id=ID, action="discover_missions")
+        assert ops.command_for_agent(AGENT)["operation_id"] == ordinary["operation_id"]
+        ops.mark_delivered(ordinary["operation_id"])
+        ops.apply_result(AGENT, {"operation_id": ordinary["operation_id"], "instance_id": ID,
+                                 "status": "completed", "action": "discover_missions"})
+        command = ops.command_for_agent(AGENT)
+        assert command["operation_id"] == oid
+        ops.mark_delivered(oid)
+        report = {"operation_id": oid, "instance_id": ID, "action": "log_retention_preview",
+                  "status": "completed", "result": remote_preview({"agent_id": AGENT},
+                      repo.instance_context.return_value, ID, command)}
+        with pytest.raises(PermissionError):
+            ops.apply_result("agent-b", report)
+        with pytest.raises(ValueError):
+            ops.apply_result(AGENT, {**report, "action": "wipe"})
+        ops.apply_result(AGENT, report)
+        checked = remote_preview_status(user=ADMIN, repo=repo, operations=ops, instance_id=ID, operation_id=oid)
+        assert checked["retention"]["candidate_count"] == 0
+        assert [x["operation_id"] for x in ops.list_for_instance(ID)] == [ordinary["operation_id"]]
+        assert ops.command_for_agent(AGENT) is None
+    finally:
+        backend.db.close()
