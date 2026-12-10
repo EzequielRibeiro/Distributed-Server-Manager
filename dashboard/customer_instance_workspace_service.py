@@ -20,9 +20,23 @@ from instance_file_repository import InstanceFileRepository
 from configuration_repository import ConfigurationRepository
 from runtime_secret_repository import RuntimeSecretOutbox
 from instance_workspace_policy import INSTANCE_PERMISSIONS,content_ui_sections,effective_content_policy,enforce_managed_content_mutation,require_permission,validate_server_settings,validate_startup_values
+from instance_activity_repository import InstanceActivityRepository
 from instance_workspace_repository import InstanceWorkspaceRepository
 from runtime_instance_projection import project_runtime_state
 from runtime_workspace_catalog import allowed_runtimes,contract_entitlements,runtime_workspace_capabilities
+
+def confirm_customer_risk(backend, user, context, instance_id, payload, action, target=None):
+    if payload.get("confirm_risk") is not True:
+        raise ValueError("Confirme a responsabilidade pelo backup antes de prosseguir.")
+    InstanceActivityRepository(backend).record(
+        instance_id=instance_id, customer_id=context.get("customer_id"),
+        username=str(user.get("username") or user.get("id") or ""),
+        role=str(user.get("role") or ""), activity="BACKUP_RESPONSIBILITY_CONFIRMED",
+        category="operation", result="confirmed", target_type=action, target_name=target,
+        details={"summary": f"{user.get('username') or 'Usuário'} confirmou a responsabilidade pelo backup para {action}.",
+                 "changes": {"operation": action, "backup_responsibility_confirmed": True}},
+    )
+
 
 def _json(value,default):
  if isinstance(value,(dict,list)):return value
@@ -82,7 +96,7 @@ class CustomerInstanceWorkspaceService:
      ).fetchall()
      agents={str(row["id"]):_json(row["metadata_json"],{}) for row in rows}
    finally:session.close()
-  instance_total=backup_total=0
+  instance_total=backup_total=physical_total=0
   complete=True
   for item in instances:
    metadata=agents.get(str(item.get("agent_id") or ""),{})
@@ -96,14 +110,21 @@ class CustomerInstanceWorkspaceService:
        or type(backup_value) is not int or backup_value<0):
     complete=False
     continue
+   physical=sample.get("storage_used_bytes")
+   if type(physical) is not int or physical<instance_value+backup_value:
+    if any(sample.get(key) is not None for key in ("managed_staging_bytes","temporary_recovery_bytes")):
+     complete=False
+     continue
+    physical=instance_value+backup_value
    instance_total+=instance_value
    backup_total+=backup_value
+   physical_total+=physical
   return {
    "status":"ok" if complete else "incomplete",
    "instance_count":len(instances),
    "instance_used_bytes":instance_total if complete else None,
    "backup_used_bytes":backup_total if complete else None,
-   "total_used_bytes":(instance_total+backup_total) if complete else None,
+   "total_used_bytes":physical_total if complete else None,
   }
 
  def _runtime_projection(self,context):
@@ -324,8 +345,11 @@ class CustomerInstanceWorkspaceService:
   self.require(user,instance_id,"files.read");state=self.files.snapshot(str(command_id or ""))
   if str(state.get("instance_id") or "")!=str(instance_id):raise PermissionError("file command belongs to another instance")
   return state
- def backup_policy(self,user,instance_id):self.require(user,instance_id,"backup.read");return self.repo.backup_policy(instance_id)
- def save_backup_policy(self,user,instance_id,body):self.require(user,instance_id,"backup.create");return self.repo.save_backup_policy(instance_id,enabled=bool(body.get("enabled",True)),schedule_time=body.get("schedule_time") or "04:00",schedule_timezone=body.get("schedule_timezone") or "UTC",healthy_only=True)
+ def backup_policy(self,user,instance_id):
+  self.require(user,instance_id,"backup.read")
+  policy=self.repo.backup_policy(instance_id)
+  return {**policy,"retention_status":self.backups.retention_status(instance_id,policy.get("retention_mode"))}
+ def save_backup_policy(self,user,instance_id,body):self.require(user,instance_id,"backup.create");return self.repo.save_backup_policy(instance_id,enabled=bool(body.get("enabled",True)),schedule_time=body.get("schedule_time") or "04:00",schedule_timezone=body.get("schedule_timezone") or "UTC",healthy_only=True,retention_mode=body.get("retention_mode"))
  def backup_jobs(self,user,instance_id):self.require(user,instance_id,"backup.read");self.backups.initialize();return annotate_backup_jobs(self.backups.list_effective_jobs(instance_id=instance_id,limit=100))
  def backup_catalog(self,user,instance_id):
   """Per-instance physical inventory from the authenticated owning Agent.
@@ -359,10 +383,13 @@ class CustomerInstanceWorkspaceService:
           "total_bytes":inventory.get("total_bytes"),
           "checked_at":inventory.get("checked_at"),
           "truncated":bool(inventory.get("truncated"))}
- def request_backup(self,user,instance_id,action,backup_id=None):
+ def request_backup(self,user,instance_id,action,backup_id=None,*,confirm_risk=False):
   action=str(action or "").lower();required={"create":"backup.create","restore":"backup.restore","delete":"backup.delete"}.get(action)
   if required is None:raise ValueError("invalid backup action")
-  self.require(user,instance_id,required);self.backups.initialize()
+  self.require(user,instance_id,required)
+  if action in {"delete","restore"} and confirm_risk is not True:
+   raise ValueError("explicit backup responsibility confirmation required")
+  self.backups.initialize()
   if action=="delete":
    target=str(backup_id or "").strip()
    if not target:raise ValueError("backup ID required for customer deletion")

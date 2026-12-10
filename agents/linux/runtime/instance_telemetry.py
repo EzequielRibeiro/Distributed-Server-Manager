@@ -522,12 +522,23 @@ def collect_instance_telemetry(config: dict[str, Any]) -> list[dict[str, Any]]:
         # Shared game installations outside state_root are not customer usage.
         state_root = record.get("instance_state_root")
         files_root = record.get("files_root")
-        state_usage = _storage_used(state_root) if state_root else None
+        measured = None
+        if state_root:
+            from backup_storage_accounting import measure_instance_storage
+            try:
+                measured = measure_instance_storage(Path(state_root))
+            except (OSError, ValueError):
+                pass
+        state_usage = sum(measured.values()) if measured is not None else None
         if (state_usage is None and game_id in {"dayz", "dayz.stable"}
                 and record.get("adapter") == "systemd"
                 and state_root == files_root == f"/var/lib/capivara-instances/{instance_id}"
                 and os.environ.get("CAPIVARA_AGENT_MODE") != "hybrid"):
             state_usage = _protected_storage_used(instance_id)
+        if state_usage is None and os.environ.get("CAPIVARA_AGENT_MODE") == "hybrid":
+            from hybrid_private_storage import request_storage_usage
+            measured = request_storage_usage(config, record, STATE_DIR, breakdown=True)
+            state_usage = sum(measured.values()) if measured is not None else None
         files_usage = _storage_used(files_root) if files_root else None
         if state_usage is not None:
             storage_used = state_usage
@@ -550,7 +561,7 @@ def collect_instance_telemetry(config: dict[str, Any]) -> list[dict[str, Any]]:
         # tree. Count physical archives, including historical/unindexed files.
         # Report unknown rather than a misleading partial quota when scanning
         # fails (permission, symlink, hardlink, or incomplete tree).
-        private_usage = storage_used
+        private_usage = measured["operational"] if measured is not None and storage_used is not None else storage_used
         backup_usage = None
         backup_count = None
         manifest_only_count = None
@@ -572,7 +583,7 @@ def collect_instance_telemetry(config: dict[str, Any]) -> list[dict[str, Any]]:
                 backup_directory = (backup_base / instance_id).resolve()
                 private_directory = Path(str(state_root or files_root or record.get("path") or "")).resolve()
                 if backup_directory.is_relative_to(private_directory):
-                    private_usage = max(0, storage_used - backup_usage)
+                    private_usage = max(0, private_usage - backup_usage)
                 else:
                     storage_used += backup_usage
         except (OSError, ValueError, RuntimeError):
@@ -583,6 +594,8 @@ def collect_instance_telemetry(config: dict[str, Any]) -> list[dict[str, Any]]:
             "instance_id": instance_id,
             "instance_storage_used_bytes": private_usage,
             "backup_storage_used_bytes": backup_usage,
+            "managed_staging_bytes": measured["staging"] if measured is not None else None,
+            "temporary_recovery_bytes": measured["recovery"] if measured is not None else None,
             "backup_storage_file_count": backup_count,
             "backup_manifest_only_count": manifest_only_count,
             "backup_invalid_count": invalid_count,

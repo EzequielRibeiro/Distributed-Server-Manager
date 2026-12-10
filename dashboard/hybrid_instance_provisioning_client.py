@@ -11,6 +11,7 @@ import sys
 from typing import Any
 
 from agent_instance_provisioning_repository import AgentInstanceProvisioningRepository
+from hybrid_runtime_config import ensure_hybrid_runtime_config as _runtime_config
 from instance_provisioning_projection import project_agent_provisioning
 
 
@@ -128,23 +129,6 @@ def _provider_environment(root: Path) -> dict[str, str]:
             result[key] = value
 
     return result
-
-
-def _runtime_config(root: Path, agent_id: str) -> tuple[Path, dict[str, Any]]:
-    state_root = _state_root(root)
-    storage_root = root / "runtime" / "hybrid-instance-storage"
-    state_root.mkdir(parents=True, exist_ok=True)
-    storage_root.mkdir(parents=True, exist_ok=True)
-    config = {
-        "agent_id": str(agent_id),
-        "instance_storage_root": str(storage_root),
-        "heartbeat_interval_seconds": 30,
-        "degraded_after_seconds": 60,
-        "offline_after_seconds": 120,
-    }
-    config_path = state_root / "agent.json"
-    _write_json(config_path, config)
-    return config_path, config
 
 
 def _stage(root: Path, agent_id: str, command: dict[str, Any]) -> bool:

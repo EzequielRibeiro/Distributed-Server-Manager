@@ -14,14 +14,18 @@ def function_body(name):
  return ast.unparse(matches[0])
 
 class FinalizationOrderTests(unittest.TestCase):
- def test_commit_restores_then_stops_before_commit(self):
+ def test_commit_checks_service_state_without_lifecycle(self):
   src=function_body("commit")
-  self.assertLess(src.index("_restore_initial_running_state("),src.index("_ensure_stopped_after_candidate_failure("))
-  self.assertLess(src.index("_ensure_stopped_after_candidate_failure("),src.index('minecraft_serverpack_swap_phase('))
- def test_finalize_archives_before_restoring_service(self):
+  self.assertLess(src.index("adapter.status("),src.index("minecraft_serverpack_swap_phase("))
+  self.assertNotIn("_restore_initial_running_state(",src)
+  self.assertNotIn("_ensure_stopped_after_candidate_failure(",src)
+
+ def test_finalize_archives_and_confirms_service_state_without_lifecycle(self):
   src=function_body("finalize")
-  self.assertLess(src.index("_ensure_stopped_after_candidate_failure("),src.index('minecraft_serverpack_swap_phase('))
-  self.assertLess(src.index('minecraft_serverpack_swap_phase('),src.index("_restore_initial_running_state("))
+  self.assertLess(src.index("minecraft_serverpack_swap_phase("),src.index("adapter.status("))
+  self.assertNotIn("_restore_initial_running_state(",src)
+  self.assertNotIn("_ensure_stopped_after_candidate_failure(",src)
+
  def test_finalize_rejects_unknown_archive_status(self):
   src=function_body("finalize")
   self.assertIn("'archived'",src)

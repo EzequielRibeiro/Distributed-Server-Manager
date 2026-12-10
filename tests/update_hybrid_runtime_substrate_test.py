@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -26,7 +28,7 @@ class UpdateHybridRuntimeSubstrateTest(unittest.TestCase):
             UPDATE,
         )
         self.assertIn(
-            'DSM_ROOT="${INSTALL_DIR}" bash "${INSTALLER}"',
+            'DSM_ROOT="${INSTALL_DIR}" timeout --kill-after=2s 90s bash "${INSTALLER}"',
             UPDATE,
         )
 
@@ -83,13 +85,36 @@ class UpdateHybridRuntimeSubstrateTest(unittest.TestCase):
         function = UPDATE[start:end]
 
         self.assertIn(
-            'if [[ ! -f "${AGENT_CONFIG}" ]]',
+            'if ! has_hybrid_runtime',
             function,
         )
         self.assertIn(
             "return 0",
             function,
         )
+
+    def test_hybrid_marker_covers_first_heartbeat_and_legacy_installs(self):
+        function = UPDATE[UPDATE.index("has_hybrid_runtime() {"):
+                          UPDATE.index("reconcile_hybrid_runtime_substrate() {")]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = root / "config/agent.conf"
+            config.parent.mkdir()
+            for role, expected in (("controller", 1), ('"hybrid"', 0)):
+                config.write_text(f"DSM_NODE_ROLE={role}\n", encoding="utf-8")
+                check = subprocess.run(
+                    ["bash", "-c", function + 'INSTALL_DIR="$1"; has_hybrid_runtime', "_", temp],
+                    check=False,
+                )
+                self.assertEqual(check.returncode, expected)
+            config.unlink()
+            legacy = root / "runtime/hybrid-agent-state/agent.json"
+            legacy.parent.mkdir(parents=True)
+            legacy.write_text("{}", encoding="utf-8")
+            subprocess.run(
+                ["bash", "-c", function + 'INSTALL_DIR="$1"; has_hybrid_runtime', "_", temp],
+                check=True,
+            )
 
     def test_rollback_reconciles_restored_hybrid_substrate(self):
         start = UPDATE.index("rollback() {")
@@ -100,16 +125,16 @@ class UpdateHybridRuntimeSubstrateTest(unittest.TestCase):
             rollback,
         )
         self.assertIn(
-            'RESTORED_HYBRID_CONFIG="${INSTALL_DIR}/runtime/hybrid-agent-state/agent.json"',
+            'if has_hybrid_runtime',
             rollback,
         )
         self.assertIn(
-            'DSM_ROOT="${INSTALL_DIR}" bash "${RESTORED_HYBRID_INSTALLER}"',
+            'DSM_ROOT="${INSTALL_DIR}" timeout --kill-after=2s 90s bash "${RESTORED_HYBRID_INSTALLER}"',
             rollback,
         )
 
         reconcile = rollback.index(
-            'DSM_ROOT="${INSTALL_DIR}" bash "${RESTORED_HYBRID_INSTALLER}"'
+            'DSM_ROOT="${INSTALL_DIR}" timeout --kill-after=2s 90s bash "${RESTORED_HYBRID_INSTALLER}"'
         )
         daemon_reload = rollback.index(
             "systemctl daemon-reload",

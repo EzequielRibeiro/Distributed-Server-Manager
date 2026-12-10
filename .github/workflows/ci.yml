@@ -134,7 +134,7 @@ jobs:
           python3 -m unittest tests/phase22_customer_dayz_regression_test.py
           python3 -m unittest tests/infrastructure_role_transition_test.py
           python3 -m unittest tests/infrastructure_role_cli_test.py
-          python3 -m unittest tests/hybrid_local_reconciliation_test.py
+          python3 -m unittest tests/hybrid_local_reconciliation_test.py tests/hybrid_instance_provisioning_client_test.py tests/update_hybrid_runtime_substrate_test.py
           python3 -m unittest tests/controller_to_hybrid_placement_test.py
           python3 -m unittest tests/infrastructure_role_dashboard_test.py
           python3 -m unittest tests/hybrid_agent_worker_test.py tests/server_settings_runtime_test.py
@@ -172,6 +172,9 @@ jobs:
       - name: Test reproducible release build
         run: bash tests/release_build_test.sh
 
+      - name: Verify legacy bridge preserves release directory modes
+        run: python3 tests/legacy_updater_bridge_test.py
+
       - name: Test Linux Agent package
         run: bash tests/agent_package_test.sh
 
@@ -180,3 +183,6 @@ jobs:
 
       - name: Phase 22 final end-to-end gate
         run: bash tests/phase22_final_e2e.sh
+
+      - name: Validate and activate final Controller and Agent packages
+        run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash tests/private_linux_package_smoke_test.sh

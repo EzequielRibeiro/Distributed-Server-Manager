@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Provider/game-neutral YARA-X gate for Universal Content."""
 from __future__ import annotations
-import json,os,shutil,stat,subprocess,time
+import json,os,shutil,stat,subprocess,tempfile,time
 from pathlib import Path
 from typing import Any
 try:
@@ -191,7 +191,90 @@ def _validate_target_tree(target:Path)->str|None:
    if count>100000 or total>128*1024*1024*1024:return "content scan tree exceeds safety limits"
  return None
 
-def scan_content(path:Path|str,context:dict[str,Any]|None=None)->dict[str,Any]:
+
+def _managed_alias_eligible(path:Path,record:dict[str,Any]|None,context:dict[str,Any]|None)->bool:
+ """Only previously applied, clean, local DayZ Workshop content is eligible."""
+ if not isinstance(record,dict):return False
+ ctx=_safe_context(context);cid=ctx["content_id"];iid=ctx["instance_id"]
+ prefix="steam-workshop:"
+ number=cid.removeprefix(prefix)
+ if (ctx["game_id"]!="dayz" or ctx["provider"]!="steam-workshop"
+     or not cid.startswith(prefix) or not number.isascii() or not number.isdigit()
+     or record.get("instance_id")!=iid or record.get("content_id")!=cid
+     or record.get("game_id")!="dayz" or record.get("provider")!="steam-workshop"
+     or record.get("content_type")!="workshop" or record.get("target")!="workshop/"+cid
+     or str(record.get("managed_path") or "")!=str(path)
+     or record.get("applied_security_state",record.get("security_state"))!="clean"
+     or not record.get("installed_version") or not record.get("applied_checksum")
+     or type(record.get("applied_revision")) is not int or record["applied_revision"]<=0):
+  return False
+ try:
+  from instance_runtime import get_instance
+  instance=get_instance(iid)
+  if (not isinstance(instance,dict) or not ctx["agent_id"]
+      or instance.get("agent_id")!=ctx["agent_id"] or instance.get("instance_id")!=iid
+      or instance.get("game_id")!="dayz"):return False
+  root=Path(str(instance.get("instance_state_root") or ""))
+  return bool(root.is_absolute() and root.resolve(strict=True)==root
+      and root.is_dir() and path==root/"content"/"workshop"/cid
+      and path.resolve(strict=True)==path and path.is_dir()
+      and (path/"addons").is_symlink())
+ except (OSError,ValueError,RuntimeError,ImportError):
+  return False
+
+def _managed_alias_snapshot(target:Path)->tuple[dict[str,tuple],list[str]]:
+ """Enumerate real files, never traverse the single verified DSM alias.
+
+ The scanner receives all physical paths, not a recursive walk that might
+ follow a link. Compare identities before and after scanning; reject missing
+ per-file scan receipts. This is not a replacement for runtime isolation.
+ """
+ if target.resolve(strict=True)!=target or not stat.S_ISDIR(target.lstat().st_mode):
+  raise ValueError("unsafe managed scan root")
+ root_info=target.lstat();snapshot={};files=[];total=0;alias_seen=False
+ def metadata(path,info):
+  return (info.st_dev,info.st_ino,info.st_mode,info.st_uid,info.st_gid,
+          info.st_nlink,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+ def walk_error(error):
+  raise error
+ for current,dirs,names in os.walk(target,followlinks=False,onerror=walk_error):
+  base=Path(current);info=base.lstat()
+  if not stat.S_ISDIR(info.st_mode) or info.st_dev!=root_info.st_dev:
+   raise ValueError("unsafe directory in managed scan tree")
+  snapshot[str(base)]=metadata(base,info)
+  for name in list(dirs)+names:
+   item=base/name;info=item.lstat()
+   if info.st_dev!=root_info.st_dev:raise ValueError("cross-device managed scan entry")
+   if stat.S_ISLNK(info.st_mode):
+    # This compatibility alias is root-created by the privileged DSM
+    # materializer; archive/source scans never receive this allowance.
+    if (item!=target/"addons" or info.st_uid!=0 or os.readlink(item)!="Addons"
+        or not stat.S_ISDIR((target/"Addons").lstat().st_mode)
+        or (target/"Addons").lstat().st_dev!=root_info.st_dev
+        or any(p.name.casefold()=="addons" and p.name not in {"addons","Addons"}
+               for p in target.iterdir())):
+     raise ValueError("content scan tree contains an unapproved symbolic link")
+    alias_seen=True
+    snapshot[str(item)]=metadata(item,info)+("Addons",)
+    if name in dirs:dirs.remove(name)
+   elif stat.S_ISDIR(info.st_mode) and name in dirs:
+    continue
+   elif stat.S_ISREG(info.st_mode) and name in names:
+    raw=str(item)
+    if raw!=raw.strip() or any(ord(c)<32 or ord(c)==127 for c in raw):
+     raise ValueError("unsafe file name in managed scan list")
+    raw.encode("utf-8",errors="strict")
+    if not os.access(item,os.R_OK):raise OSError("managed scan file is unreadable")
+    total+=info.st_size;files.append(raw);snapshot[raw]=metadata(item,info)
+   else:
+    raise ValueError("content scan tree contains a non-regular file")
+   if len(snapshot)+len(dirs)>200000 or len(files)>100000 or total>128*1024*1024*1024:
+    raise ValueError("content scan tree exceeds safety limits")
+ if not alias_seen or not files:raise ValueError("managed alias or physical payload is unavailable")
+ return snapshot,sorted(files)
+
+
+def scan_content(path:Path|str,context:dict[str,Any]|None=None,*,managed_record:dict[str,Any]|None=None)->dict[str,Any]:
  started=time.monotonic();original=Path(path);target_kind="directory" if original.is_dir() else "file"
  _emit_scan(context,"YARAX_SCAN_STARTED",target_kind=target_kind)
  def finish(verdict:dict[str,Any])->dict[str,Any]:
@@ -204,32 +287,56 @@ def scan_content(path:Path|str,context:dict[str,Any]|None=None)->dict[str,Any]:
  if original.is_symlink():return finish(_verdict("blocked",reason="content scan target is a symbolic link"))
  target=original.resolve();binary=_binary();rules_path=_rules_path();rules=_rule_files(rules_path)
  if not target.exists():return finish(_verdict("scan_failed",reason="content scan target is unavailable"))
- unsafe=_validate_target_tree(target)
- if unsafe:return finish(_verdict("blocked",reason=unsafe))
+ managed=_managed_alias_eligible(original,managed_record,context)
+ snapshot=None;scan_files=[]
+ if managed:
+  try:snapshot,scan_files=_managed_alias_snapshot(target)
+  except ValueError as exc:return finish(_verdict("blocked",reason=str(exc)))
+  except OSError as exc:return finish(_verdict("scan_failed",reason=f"managed content inspection failed: {exc}"))
+ else:
+  unsafe=_validate_target_tree(target)
+  if unsafe:return finish(_verdict("blocked",reason=unsafe))
  if not binary:return finish(_verdict("scan_failed",reason="YARA-X engine is unavailable"))
  if not rules:return finish(_verdict("scan_failed",reason="YARA-X rules are unavailable"))
  args=[binary,"scan","--output-format=ndjson","-m","-g","--timeout",str(SCAN_TIMEOUT)]
- if target.is_dir():args.append("--recursive")
- args.extend((str(rules_path),str(target)))
  try:
-  completed=subprocess.run(args,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=SCAN_TIMEOUT+5,check=False)
- except (OSError,subprocess.TimeoutExpired) as exc:return finish(_verdict("scan_failed",reason=f"YARA-X scan failed: {exc}"))
+  if managed:
+   # YARA-X 1.20.0 supports a file-backed --scan-list and emits an
+   # NDJSON result even for files without matches. No link is sent to it.
+   with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8",prefix="dsm-yarax-",suffix=".list") as listing:
+    listing.write("\n".join(scan_files)+"\n");listing.flush()
+    completed=subprocess.run([*args,"--scan-list",str(rules_path),listing.name],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=SCAN_TIMEOUT+5,check=False)
+   if _managed_alias_snapshot(target)!=(snapshot,scan_files):
+    return finish(_verdict("scan_failed",reason="managed scan tree changed during verification"))
+  else:
+   if target.is_dir():args.append("--recursive")
+   args.extend((str(rules_path),str(target)))
+   completed=subprocess.run(args,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=SCAN_TIMEOUT+5,check=False)
+ except (OSError,ValueError,subprocess.TimeoutExpired) as exc:return finish(_verdict("scan_failed",reason=f"YARA-X scan failed: {exc}"))
  if completed.returncode!=0:return finish(_verdict("scan_failed",reason=(completed.stderr or completed.stdout or f"YARA-X exited with {completed.returncode}")[-1000:]))
- matches=[];blocked=False
+ matches=[];blocked=False;covered=set();expected=set(scan_files)
  for line in (completed.stdout or "").splitlines():
   if not line.strip():continue
   try:item=json.loads(line)
   except json.JSONDecodeError:return finish(_verdict("scan_failed",reason="YARA-X returned invalid NDJSON"))
+  if managed:
+   if (not isinstance(item,dict) or not isinstance(item.get("path"),str)
+       or item["path"] not in expected or item["path"] in covered
+       or not isinstance(item.get("rules"),list)
+       or any(not isinstance(rule,dict) for rule in item["rules"])):
+    return finish(_verdict("scan_failed",reason="invalid managed scan file receipt"))
+   covered.add(item["path"])
   if not isinstance(item,dict):continue
   for rule in item.get("rules") or []:
    if not isinstance(rule,dict):continue
    match=_safe_rule_match(item,rule,target);tags=match["tags"]
    blocked=blocked or bool(_BLOCK_TAGS.intersection(tags));matches.append(match)
  if matches:return finish(_verdict("blocked" if blocked else "suspicious",reason="YARA-X matched content",matches=matches))
+ if managed and covered!=expected:return finish(_verdict("scan_failed",reason="incomplete managed scan file coverage"))
  return finish(_verdict("clean"))
 
-def require_clean(path:Path|str,context:dict[str,Any]|None=None)->dict[str,Any]:
- result=scan_content(path,context=context)
+def require_clean(path:Path|str,context:dict[str,Any]|None=None,*,managed_record:dict[str,Any]|None=None)->dict[str,Any]:
+ result=scan_content(path,context=context,managed_record=managed_record) if managed_record is not None else scan_content(path,context=context)
  if result["security_state"]!="clean":raise ContentSecurityRejected(result)
  return result
 

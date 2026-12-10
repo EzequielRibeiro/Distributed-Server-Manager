@@ -715,7 +715,8 @@ run_update_database_recovery_command() (
         OPTIONS+=(--confirm-restore)
     fi
     umask 077
-    python3 "${MANAGER}" --root "${INSTALL_DIR}" "${ACTION}" "${OPTIONS[@]}" "$@"
+    # The manager can come from the authenticated release payload.
+    python3 -B "${MANAGER}" --root "${INSTALL_DIR}" "${ACTION}" "${OPTIONS[@]}" "$@"
 )
 
 verify_database_recovery_admission() {
@@ -1072,7 +1073,7 @@ stop_game_instance()
         case " ${ENVIRONMENT} " in
             *" CAPIVARA_ENVIRONMENT_ID=minecraft.java."*)
                 timeout --kill-after=2s "$((GAME_INSTANCE_TIMEOUT + 2))s" \
-                    python3 "${SCRIPT_DIR}/update-manager/minecraft-native-stop.py" "${UNIT}" "${GAME_INSTANCE_TIMEOUT}"
+                    python3 -B "${SCRIPT_DIR}/update-manager/minecraft-native-stop.py" "${UNIT}" "${GAME_INSTANCE_TIMEOUT}"
                 return $?
                 ;;
             *" CAPIVARA_ENVIRONMENT_ID=minecraft.bedrock."*) ;;
@@ -1474,7 +1475,7 @@ migrate_database() {
         echo "Gerenciador de banco ausente | Database manager missing: ${MANAGER}"
         exit 1
     fi
-    python3 "${MANAGER}" --root "${INSTALL_DIR}" migrate
+    python3 -B "${MANAGER}" --root "${INSTALL_DIR}" migrate
 }
 
 # =============================================================
@@ -1592,9 +1593,16 @@ update_systemd() {
 # Reconciliar substrato privilegiado Hybrid durante upgrade
 # Reconcile privileged Hybrid substrate during upgrade
 # =============================================================
+has_hybrid_runtime() {
+    # The installation role is available before the first successful heartbeat.
+    # Also accept the historical marker on older installations.
+    local config="${INSTALL_DIR}/config/agent.conf"
+    [[ -f "${INSTALL_DIR}/runtime/hybrid-agent-state/agent.json" ]] ||
+        grep -Eq "^[[:space:]]*DSM_NODE_ROLE=(hybrid|\"hybrid\"|'hybrid')[[:space:]]*$" "${config}" 2>/dev/null
+}
+
 reconcile_hybrid_runtime_substrate() {
     local INSTALLER="${INSTALL_DIR}/installer/install_hybrid_runtime_substrate.sh"
-    local AGENT_CONFIG="${INSTALL_DIR}/runtime/hybrid-agent-state/agent.json"
 
     if [[ "${SYSTEMD_ENABLED}" -ne 1 ]]
     then
@@ -1602,8 +1610,7 @@ reconcile_hybrid_runtime_substrate() {
         return 0
     fi
 
-    # The persisted embedded-Agent config is the only supported Hybrid marker.
-    if [[ ! -f "${AGENT_CONFIG}" ]]
+    if ! has_hybrid_runtime
     then
         echo "Substrato Hybrid não aplicável a esta instalação."
         return 0
@@ -1795,7 +1802,7 @@ validate_runtime_readiness() {
     "${INSTALL_DIR}/bin/cap" --help >/dev/null
     echo "[OK] CLI cap"
 
-    python3 "${INSTALL_DIR}/database/manager.py" --root "${INSTALL_DIR}" check >/dev/null
+    python3 -B "${INSTALL_DIR}/database/manager.py" --root "${INSTALL_DIR}" check >/dev/null
     echo "[OK] Database (${DSM_DATABASE_DRIVER})"
 
     if [[ "${DASHBOARD_RESTORED}" -eq 1 ]]
@@ -2228,6 +2235,9 @@ main() {
     # Recheck immediately before stopping any writer/game. This does not
     # replace the future common exclusive transaction admission lock.
     require_dsm928_recovery_clear
+    if has_hybrid_runtime; then
+        /usr/bin/python3 -I -B "${SCRIPT_DIR}/agents/linux/runtime/permission_lock_cutover.py" check hybrid-linux
+    fi
     UPDATE_TRANSACTION_STARTED=1
     # Quiesce the Controller/Workers first. Otherwise a live reconciler can
     # restart a managed game in the gap after its graceful stop (observed on
@@ -2401,6 +2411,23 @@ rollback() {
         fi
     done
     stop_services || return 1
+    # Revoke future starts before restoring files, then prove no helper
+    # remains active or queued. Never interrupt an in-flight archive.
+    if [[ "${SYSTEMD_ENABLED}" -eq 1 ]] &&
+       [[ -e "${SYSTEMD_DIR}/dsm-hybrid-agent-backup-create@.service" ||
+          -e /etc/polkit-1/rules.d/49-capivara-hybrid-private-backup.rules ||
+          -d /usr/local/libexec/capivara-dsm-hybrid-private ]]; then
+        rm -f /etc/polkit-1/rules.d/49-capivara-hybrid-private-backup.rules \
+              "${SYSTEMD_DIR}/dsm-dashboard-worker.service.d/41-hybrid-backup-create.conf" \
+              "${SYSTEMD_DIR}/dsm-hybrid-agent-backup-create@.service" || return 1
+        update_systemctl daemon-reload || return 1
+        local hybrid_helpers hybrid_jobs
+        hybrid_helpers="$(update_systemctl list-units --all --full --plain --no-legend \
+            --state=activating,active,deactivating,reloading,refreshing,maintenance \
+            'dsm-hybrid-agent-backup-create@*.service')" || return 1
+        hybrid_jobs="$(update_systemctl list-jobs --no-legend 'dsm-hybrid-agent-backup-create@*.service')" || return 1
+        [[ -z "${hybrid_helpers}" && -z "${hybrid_jobs}" ]] || return 1
+    fi
     restore_database_backup || return 1
     park_preserved_data || return 1
     rm -rf "${INSTALL_DIR}" || return 1
@@ -2453,9 +2480,8 @@ rollback() {
     if [[ "${SYSTEMD_ENABLED}" -eq 1 ]]
     then
         local RESTORED_HYBRID_INSTALLER="${INSTALL_DIR}/installer/install_hybrid_runtime_substrate.sh"
-        local RESTORED_HYBRID_CONFIG="${INSTALL_DIR}/runtime/hybrid-agent-state/agent.json"
 
-        if [[ -f "${RESTORED_HYBRID_CONFIG}" ]]
+        if has_hybrid_runtime
         then
             [[ -f "${RESTORED_HYBRID_INSTALLER}" ]] || {
                 echo "Restored Hybrid installation is missing its substrate installer." >&2

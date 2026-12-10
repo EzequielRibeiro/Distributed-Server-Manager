@@ -1,11 +1,15 @@
 """Maintenance transaction checkpoint must remain bound to its registered install."""
 import json
+import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agents.linux.runtime import maintenance_game_update as maintenance
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'agents/linux/runtime'))
+import maintenance_game_update as maintenance
 
 
 class MaintenanceCheckpointBindingTests(unittest.TestCase):
@@ -18,6 +22,11 @@ class MaintenanceCheckpointBindingTests(unittest.TestCase):
         self.other = self.root / "other"
         self.other.mkdir()
         self.instance = "test-dayz"
+        config = self.root / "agent.json"
+        config.write_text(json.dumps({"agent_id": "agent-test"}), encoding="utf-8")
+        context = patch.dict(os.environ, {"CAPIVARA_AGENT_CONFIG": str(config)})
+        context.start()
+        self.addCleanup(context.stop)
         self.record = {"instance_id": self.instance, "agent_id": "agent-test",
                        "game_id": "dayz", "working_directory": str(self.install)}
         self.payload = {"kind": "CapivaraMaintenanceGameUpdateTransaction",

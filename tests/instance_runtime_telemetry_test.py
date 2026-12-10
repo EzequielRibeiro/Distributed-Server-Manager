@@ -253,12 +253,16 @@ class InstanceRuntimeTelemetryTest(unittest.TestCase):
             "instance_state_root": "/instance",
             "ports": {"signaling": {"port": 24006, "protocol": "tcp"}},
         }
-        with tempfile.TemporaryDirectory() as backup_root:
+        with tempfile.TemporaryDirectory() as backup_root, tempfile.TemporaryDirectory() as state_root:
+            runtime = Path(state_root, "runtime")
+            runtime.mkdir()
+            (runtime / "world").write_bytes(b"a" * 234)
+            Path(state_root, "state").write_bytes(b"b" * 1000)
+            record.update(instance_state_root=state_root, files_root=str(runtime))
             with patch.dict(telemetry.os.environ, {"CAPIVARA_BACKUP_ROOT": backup_root}):
-                with patch.object(telemetry.instance_runtime, "list_instances", return_value=[{"instance_id": "bedrock-001"}]),              patch.object(telemetry.instance_runtime, "get_instance", return_value=record),              patch.object(telemetry.instance_runtime, "status", return_value={"observed_state": "running"}),              patch.object(telemetry, "_systemd_main_pid", return_value=None),              patch.object(telemetry, "_systemd_resources", return_value=(None, None)),              patch.object(telemetry, "_systemd_network", return_value=(None, None)),              patch.object(telemetry, "_bedrock_query", return_value={"latency_ms": 1.2}),              patch.object(telemetry, "_storage_used", return_value=1234) as storage:
+                with patch.object(telemetry.instance_runtime, "list_instances", return_value=[{"instance_id": "bedrock-001"}]),              patch.object(telemetry.instance_runtime, "get_instance", return_value=record),              patch.object(telemetry.instance_runtime, "status", return_value={"observed_state": "running"}),              patch.object(telemetry, "_systemd_main_pid", return_value=None),              patch.object(telemetry, "_systemd_resources", return_value=(None, None)),              patch.object(telemetry, "_systemd_network", return_value=(None, None)),              patch.object(telemetry, "_bedrock_query", return_value={"latency_ms": 1.2}):
                     samples = telemetry.collect_instance_telemetry({})
         self.assertEqual(samples[0]["storage_used_bytes"], 1234)
-        self.assertEqual(["/instance", "/instance/runtime"], [call.args[0] for call in storage.call_args_list])
 
     def test_collect_does_not_report_partial_storage_when_state_root_unreadable(self):
         record = {

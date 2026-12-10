@@ -186,7 +186,7 @@ install_controller_ca(){
 }
 install_runtime_dependencies
 install_controller_ca
-for cmd in python3 install systemctl getent groupadd useradd id setfacl; do command -v "$cmd" >/dev/null || fail "comando necessário ausente: $cmd"; done
+for cmd in python3 install systemctl getent groupadd useradd id setfacl flock stat; do command -v "$cmd" >/dev/null || fail "comando necessário ausente: $cmd"; done
 [[ -n "${PACKAGE_DIR}" ]] || PACKAGE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; PACKAGE_DIR="$(cd "${PACKAGE_DIR}" && pwd)"
 
 mapfile -t COMMON_FILES < <(
@@ -220,6 +220,7 @@ mapfile -t PROFILE_FILES < <(
 for required in manifest.json VERSION agent/common/identity.py agent/privileged/materialize_instance.py agent/privileged/reconcile_firewall.py agent/privileged/reconcile_runtime_identity.py agent/privileged/uninstall_agent.py agent/privileged/console_journal_reader.py agent/privileged/prepare_customer_files.py agent/privileged/restore_instance_backup.py agent/privileged/create_instance_backup.py agent/policy/49-capivara-agent-instance-units.rules agent/updater/updater.py services/capivara-agent.service services/capivara-agent-console-reader.service services/capivara-agent-update.service services/capivara-agent-update.path services/capivara-agent-materialize@.service services/capivara-agent-firewall@.service services/capivara-agent-backup-restore@.service services/capivara-agent-backup-create@.service services/capivara-agent-runtime-identity.service services/capivara-agent-uninstall.service services/capivara-agent-uninstall.path; do [[ -f "${PACKAGE_DIR}/${required}" ]] || fail "arquivo obrigatório ausente: ${required}"; done
 for file in "${RUNTIME_FILES[@]}"; do [[ -f "${PACKAGE_DIR}/agent/runtime/${file}" ]] || fail "arquivo obrigatório ausente: agent/runtime/${file}"; done
 for sub in adapters materializers; do for file in __init__.py base.py registry.py systemd.py; do [[ -f "${PACKAGE_DIR}/agent/runtime/${sub}/${file}" ]] || fail "arquivo obrigatório ausente: agent/runtime/${sub}/${file}"; done; done
+[[ -f "${PACKAGE_DIR}/agent/runtime/materializers/instance_state_access.py" ]] || fail "arquivo obrigatório ausente: agent/runtime/materializers/instance_state_access.py"
 for file in "${PROFILE_FILES[@]}"; do [[ -f "${PACKAGE_DIR}/agent/runtime/profiles/${file}" ]] || fail "arquivo obrigatório ausente: agent/runtime/profiles/${file}"; done
 python3 - "${PACKAGE_DIR}" <<'PY'
 import hashlib,json,pathlib,sys
@@ -230,15 +231,39 @@ for rel in manifest.get('required_files',[]):
  p=root/rel; expected=(manifest.get('files',{}).get(rel) or {}).get('sha256')
  if not p.is_file() or not expected or hashlib.sha256(p.read_bytes()).hexdigest()!=expected: raise SystemExit(f'arquivo/hash inválido: {rel}')
 PY
+# Share the official updater mutex through installation. In particular, a
+# package refresh cannot race the offline namespace exchange.
+python3 -I -B "${PACKAGE_DIR}/agent/runtime/game_uptime_privileged_flock.py" --provision-updater-admission \
+  || fail "admissão do instalador indisponível"
+ADMISSION_PATH=/var/lib/capivara-dsm-928/updater-admission.lock
+exec {INSTALL_ADMISSION_FD}<"${ADMISSION_PATH}" || fail "lock de admissão indisponível"
+flock -n -x "${INSTALL_ADMISSION_FD}" || fail "manutenção de backup ou atualização em andamento"
+[[ ! -L "${ADMISSION_PATH}" && "$(stat -Lc '%d:%i' "/proc/$$/fd/${INSTALL_ADMISSION_FD}")" == "$(stat -Lc '%d:%i' "${ADMISSION_PATH}")" ]] \
+  || fail "inode de admissão foi substituído"
+BACKUP_LOCK_NAMESPACE=$(python3 -I -B "${PACKAGE_DIR}/agent/runtime/permission_lock_cutover.py" check standalone-linux) \
+  || fail "migração de locks pendente ou seleção de backup sem evidência"
+if [[ "${BACKUP_LOCK_NAMESPACE}" == protected-v1 ]]; then
+  python3 -I -B - "${PACKAGE_DIR}" <<'PYCONTRACT' || fail "pacote incompatível com protected-v1"
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+sys.path.insert(0, str(root / "agent/runtime"))
+from permission_lock_migration import require_package_contract
+require_package_contract(json.loads((root / "manifest.json").read_text()), "protected-v1")
+PYCONTRACT
+fi
 VERSION=$(tr -d '\r\n' <"${PACKAGE_DIR}/VERSION")
 if [[ -e "${CLI_PATH}" || -L "${CLI_PATH}" ]]; then EXISTING="$(readlink -f "${CLI_PATH}" 2>/dev/null || true)"; OLD="${INSTALL_ROOT}/runtime/local_cli.py"; NEW="${INSTALL_ROOT}/runtime/cap_dispatch.py"; [[ "${EXISTING}" == "${OLD}" || "${EXISTING}" == "${NEW}" ]] || fail "${CLI_PATH} já existe e não pertence ao Capivara Agent"; fi
 ensure_agent_account
 install -d -m 0755 -o root -g root "${INSTALL_ROOT}" "${INSTALL_ROOT}/runtime" "${INSTALL_ROOT}/runtime/adapters" "${INSTALL_ROOT}/runtime/materializers" "${INSTALL_ROOT}/runtime/profiles" "${INSTALL_ROOT}/privileged" "${INSTALL_ROOT}/common" "${INSTALL_ROOT}/updater"
 install -d -m 0711 -o root -g root "${INSTANCE_STORAGE_ROOT}"
 install -d -m 0755 -o root -g root "${SECURITY_CONFIG_DIR}" "${SECURITY_CONFIG_DIR}/yara-rules"
-install -d -m 0700 -o capivara-agent -g capivara-agent "${CONFIG_DIR}" "${STATE_DIR}" "${STATE_DIR}/game-data" "${STATE_DIR}/game-data-jobs" "${STATE_DIR}/game-data-jobs/history" "${STATE_DIR}/game-data-state" "${STATE_DIR}/update-history" "${STATE_DIR}/instances" "${STATE_DIR}/instance-results" "${STATE_DIR}/instance-command-history" "${STATE_DIR}/events" "${STATE_DIR}/instance-provisioning" "${STATE_DIR}/instance-provisioning/history" "${STATE_DIR}/instance-workspaces" "${STATE_DIR}/privileged-materialization" "${STATE_DIR}/privileged-firewall" "${STATE_DIR}/instance-locks" "${STATE_DIR}/instance-operations" "${STATE_DIR}/metrics" "${STATE_DIR}/storage-pool-migrations" "${STATE_DIR}/storage-pool-migrations/history" "${STATE_DIR}/privileged-backup-restore" "${STATE_DIR}/privileged-backup-create" "${STATE_DIR}/backup-create-locks" "${STATE_DIR}/backups" "${STATE_DIR}/uninstall"
+install -d -m 0700 -o capivara-agent -g capivara-agent "${CONFIG_DIR}" "${STATE_DIR}" "${STATE_DIR}/game-data" "${STATE_DIR}/game-data-jobs" "${STATE_DIR}/game-data-jobs/history" "${STATE_DIR}/game-data-state" "${STATE_DIR}/update-history" "${STATE_DIR}/instances" "${STATE_DIR}/instance-results" "${STATE_DIR}/instance-command-history" "${STATE_DIR}/events" "${STATE_DIR}/instance-provisioning" "${STATE_DIR}/instance-provisioning/history" "${STATE_DIR}/instance-workspaces" "${STATE_DIR}/privileged-materialization" "${STATE_DIR}/privileged-firewall" "${STATE_DIR}/instance-locks" "${STATE_DIR}/instance-operations" "${STATE_DIR}/metrics" "${STATE_DIR}/storage-pool-migrations" "${STATE_DIR}/storage-pool-migrations/history" "${STATE_DIR}/privileged-backup-restore" "${STATE_DIR}/privileged-backup-create" "${STATE_DIR}/backups" "${STATE_DIR}/uninstall"
+if [[ "${BACKUP_LOCK_NAMESPACE}" == legacy ]]; then
+  install -d -m 0700 -o capivara-agent -g capivara-agent "${STATE_DIR}/backup-create-locks"
+fi
 for file in "${RUNTIME_FILES[@]}"; do mode=0644; case "$file" in agent.py|local_cli.py|cap_dispatch.py|controller_cli.py|game_data_executor.py|provisioning_executor.py|storage_pool_migration_executor.py) mode=0755;; esac; install -m "$mode" "${PACKAGE_DIR}/agent/runtime/${file}" "${INSTALL_ROOT}/runtime/${file}"; done
 for sub in adapters materializers; do for file in __init__.py base.py registry.py systemd.py; do install -m 0644 "${PACKAGE_DIR}/agent/runtime/${sub}/${file}" "${INSTALL_ROOT}/runtime/${sub}/${file}"; done; done
+install -m 0644 "${PACKAGE_DIR}/agent/runtime/materializers/instance_state_access.py" "${INSTALL_ROOT}/runtime/materializers/instance_state_access.py"
 for file in "${PROFILE_FILES[@]}"; do install -m 0644 "${PACKAGE_DIR}/agent/runtime/profiles/${file}" "${INSTALL_ROOT}/runtime/profiles/${file}"; done
 install -m 0755 "${PACKAGE_DIR}/agent/privileged/materialize_instance.py" "${INSTALL_ROOT}/privileged/materialize_instance.py"
 install -m 0755 "${PACKAGE_DIR}/agent/privileged/reconcile_firewall.py" "${INSTALL_ROOT}/privileged/reconcile_firewall.py"

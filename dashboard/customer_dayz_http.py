@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Customer DayZ map discovery/change and wipe surface."""
 from __future__ import annotations
+from customer_instance_workspace_service import confirm_customer_risk
 from datetime import datetime,timezone
 from urllib.parse import parse_qs,urlparse
 from controller_session import session_user_from_headers
@@ -156,6 +157,9 @@ def install_customer_dayz_http(legacy,authenticate):
         if user is None:return
         try:
             body=self.read_json_body();instance_id=iid(parsed,body)
+            if parsed.path in {COMMUNITY_MAP, COMMUNITY_MAP_UPLOAD_FINALIZE}:
+                workspace, context, _ = service(user,instance_id,"content.install")
+                confirm_customer_risk(backend(),user,context,instance_id,body,"dayz_community_map",body.get("content_id"))
             if parsed.path==COMMUNITY_MAP:
                 result=CustomerContentWorkspaceService(backend(),legacy.DSM_ROOT).install_dayz_community_map(user,instance_id,body)
                 return send(self,202,{"community_map":result,"view":view(user,instance_id)})
@@ -181,6 +185,7 @@ def install_customer_dayz_http(legacy,authenticate):
                 if content_mode not in {"disable","keep"}:raise ValueError("invalid DayZ map content mode")
                 persistence_mode=str(body.get("persistence_mode") or "fresh").strip().lower()
                 if persistence_mode not in {"fresh","keep"}:raise ValueError("invalid DayZ map persistence mode")
+                confirm_customer_risk(workspace.backend,user,context,instance_id,body,"dayz_change_mission",mission)
                 queued=repo.enqueue(agent_id=str(context.get("agent_id") or ""),instance_id=instance_id,action="change_mission",payload={"mission":mission,"content_mode":content_mode,"persistence_mode":persistence_mode},requested_by=actor)
             elif action=="apply_battleye_directory":
                 # Separate explicit action; saving startup preferences never
@@ -207,6 +212,7 @@ def install_customer_dayz_http(legacy,authenticate):
                     parsed_due=datetime.fromisoformat(str(scheduled_at).replace("Z","+00:00"))
                     if parsed_due.tzinfo is None:raise ValueError("scheduled_at must include timezone")
                     if parsed_due.astimezone(timezone.utc)<=datetime.now(timezone.utc):raise ValueError("scheduled_at must be in the future")
+                confirm_customer_risk(workspace.backend,user,context,instance_id,body,"dayz_wipe",str(body.get("scope") or "persistence"))
                 queued=repo.enqueue(agent_id=str(context.get("agent_id") or ""),instance_id=instance_id,action="wipe",payload={"scope":str(body.get("scope") or "persistence"),"backup":body.get("backup",True) is not False},scheduled_at=scheduled_at,requested_by=actor)
             elif action=="cancel":
                 operation_id=str(body.get("operation_id") or "").strip()

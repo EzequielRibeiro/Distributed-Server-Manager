@@ -1404,6 +1404,16 @@ def _upgrade_notification_outbox(backend: Any, connection: Any) -> None:
         raise DatabaseMigrationError("notification outbox baseline upgrade incomplete")
 
 
+def _upgrade_backup_retention_modes(backend: Any, connection: Any) -> None:
+    table = "instance_backup_policy"
+    if table not in _table_names(backend, connection):
+        return  # Workspace schema creation already includes both columns.
+    columns = _column_names(backend, connection, table)
+    for name, kind in (("retention_mode", "VARCHAR(16)"), ("retention_changed_at", "VARCHAR(191)")):
+        if name not in columns:
+            _execute_script(backend, connection, f"ALTER TABLE {table} ADD COLUMN {name} {kind};")
+
+
 UPGRADES = (
     BaselineUpgrade(1, "discord_integration", _upgrade_discord),
     BaselineUpgrade(2, "agent_public_network", _upgrade_agent_public_network),
@@ -1428,6 +1438,7 @@ UPGRADES = (
     BaselineUpgrade(21, "dayz_management_operations", _upgrade_dayz_management),
     BaselineUpgrade(22, "instance_evidence_parameters", _upgrade_instance_evidence_parameters),
     BaselineUpgrade(23, "notification_outbox", _upgrade_notification_outbox),
+    BaselineUpgrade(24, "backup_retention_modes", _upgrade_backup_retention_modes),
 )
 
 

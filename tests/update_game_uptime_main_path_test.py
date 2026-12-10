@@ -352,7 +352,8 @@ class MainPathRehearsalTest(unittest.TestCase):
     def test_independently_signed_release_provenance_is_not_update_approval(self):
         """#928: real RSA verification, but test keys can NEVER authorize live no-drain."""
         import hashlib
-        import io
+        import os
+        import shutil
         import tarfile
 
         loader = SourceFileLoader(
@@ -373,6 +374,16 @@ class MainPathRehearsalTest(unittest.TestCase):
         private = self.root / "release-test-private.pem"
         public = self.root / "release-test-public.pem"
 
+        target = self.root / "reviewed-tree"
+        target.mkdir()
+        shutil.copytree(ROOT / "database", target / "database",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        (target / "bin").mkdir()
+        cap = target / "bin/cap"
+        cap.write_text("#!/bin/sh\nexit 0\n")
+        cap.chmod(0o755)
+        file_count = 1 + sum(path.is_file() for path in target.rglob("*"))
+
         release_manifest = {
             "kind": "CapivaraReleaseManifest",
             "schema_version": 1,
@@ -380,15 +391,16 @@ class MainPathRehearsalTest(unittest.TestCase):
             "version": version,
             "git_commit": commit,
             "archive": archive.name,
-            "file_count": 2,
+            "file_count": file_count,
         }
         manifest_bytes = (json.dumps(release_manifest, sort_keys=True,
                                      indent=2) + "\n").encode("utf-8")
         manifest.write_bytes(manifest_bytes)
+        payload = target / "release-manifest.json"
+        payload.write_bytes(manifest_bytes)
+        payload.chmod(0o644)
         with tarfile.open(archive, "w:gz") as package:
-            member = tarfile.TarInfo(name + "/release-manifest.json")
-            member.size = len(manifest_bytes)
-            package.addfile(member, io.BytesIO(manifest_bytes))
+            package.add(target, arcname=name)
 
         # Reuse the operational signed-tree verifier on the exact payload.
         # An unsigned extra entry or mode change must never be accepted.
@@ -398,12 +410,7 @@ class MainPathRehearsalTest(unittest.TestCase):
         review_spec = importlib.util.spec_from_loader(review_loader.name, review_loader)
         review = importlib.util.module_from_spec(review_spec)
         review_loader.exec_module(review)
-        target = self.root / "reviewed-tree"
-        target.mkdir()
-        payload = target / "release-manifest.json"
-        payload.write_bytes(manifest_bytes)
-        payload.chmod(0o644)
-        self.assertEqual(review._target_byte_match(target, archive, name), 1)
+        self.assertEqual(review._target_byte_match(target, archive, name), file_count)
         extra = target / "unsigned-extra.py"
         extra.write_text("unexpected")
         with self.assertRaisesRegex(review.OperationalReviewBlocked, "inventory_differs"):
@@ -479,6 +486,51 @@ class MainPathRehearsalTest(unittest.TestCase):
         self.assertFalse(proven["live_no_drain_authorized"])
         self.assertFalse(proven["remote_agent_quiescence_acked"])
         self.assertFalse(proven["external_jobs_acked"])
+
+        # Exercise the real updater call sites without any host or game actions.
+        # The SQLite database and its backup live outside the authenticated tree.
+        work = self.root / "database-fixture"
+        work.mkdir()
+        env = dict(os.environ)
+        for key in ("PYTHONPATH", "PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX"):
+            env.pop(key, None)
+        before_modes = {path.relative_to(target): path.stat().st_mode
+                        for path in target.rglob("*")}
+        script = r"""
+source "$1"
+source "$2"
+NEW_SRC="$3"
+INSTALL_DIR="$4"
+export DSM_ROOT="$INSTALL_DIR"
+export DSM_DATABASE_DRIVER=sqlite DSM_DATABASE="$INSTALL_DIR/test.db"
+RESTORE_SERVICES=()
+run_update_database_recovery_command "$NEW_SRC/database/manager.py" init
+process_guard_assert_target_database_compatible
+run_update_database_recovery_command "$NEW_SRC/database/manager.py" backup "$INSTALL_DIR/snapshot.db"
+test -s "$INSTALL_DIR/snapshot.db"
+if DSM_DATABASE="$INSTALL_DIR/missing.db" process_guard_assert_target_database_compatible; then
+    exit 9
+fi
+python3 -c 'import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as database:
+    database.execute("DROP TABLE baseline_upgrades")
+' "$DSM_DATABASE"
+process_guard_assert_target_database_compatible
+INSTALL_DIR="$NEW_SRC"
+migrate_database
+validate_runtime_readiness
+"""
+        outcome = subprocess.run(
+            ("bash", "-c", script, "rehearsal", str(UPDATER),
+             str(ROOT / "update-manager/process-guard.sh"), str(target), str(work)),
+            cwd=work, env=env, capture_output=True, text=True, timeout=45,
+        )
+        self.assertEqual(outcome.returncode, 0, outcome.stdout + outcome.stderr)
+        self.assertFalse(list(target.rglob("__pycache__")))
+        self.assertFalse(list(target.rglob("*.pyc")))
+        self.assertEqual(before_modes, {path.relative_to(target): path.stat().st_mode
+                                        for path in target.rglob("*")})
+        self.assertEqual(review._target_byte_match(target, archive, name), file_count)
 
         # A caller cannot turn a fixture key into the root-owned trust anchor.
         with self.assertRaises(verifier.ReleaseProvenanceBlocked):

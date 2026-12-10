@@ -53,7 +53,7 @@ def _rescan(command:dict[str,Any])->dict[str,Any]:
         "content_id":cid,
         "provider":record.get("provider"),
         "game_id":record.get("game_id"),
-    })
+    },managed_record=record)
     return {"verdict":verdict,"instance_id":iid,"content_id":cid}
 
 

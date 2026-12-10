@@ -56,6 +56,23 @@ class RuntimeStateOwnershipTest(unittest.TestCase):
         self.assertEqual(Path(temp).parent, path.parent)
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
+    def test_operation_journal_syncs_file_before_replace_and_directory_after(self):
+        import os
+        path = self.root / "operation.json"
+        events = []
+        sync = os.fsync
+        replace = os.replace
+        def record_sync(fd):
+            events.append("directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file")
+            return sync(fd)
+        def record_replace(source, destination):
+            events.append("replace")
+            return replace(source, destination)
+        with patch.object(runtime_operations.os, "fsync", side_effect=record_sync), \
+             patch.object(runtime_operations.os, "replace", side_effect=record_replace):
+            runtime_operations._atomic(path, {"status": "recovered"})
+        self.assertEqual(events, ["file", "replace", "directory"])
+
     def test_new_state_does_not_attempt_privileged_chown(self):
         instance_path = self.root / "instances" / "new.json"
         operation_path = self.root / "instance-operations" / "new.json"

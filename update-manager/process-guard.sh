@@ -106,7 +106,7 @@ process_guard_database_check_is_upgradeable()
     [[ -n "${payload}" && -n "${target_root}" ]] || return 1
 
     CAPIVARA_DATABASE_CHECK_PAYLOAD="${payload}" \
-        python3 - "${target_root}" <<'PY'
+        python3 -B - "${target_root}" <<'PY'
 import json
 import os
 import sys
@@ -221,7 +221,7 @@ process_guard_assert_target_database_compatible()
     echo "Validando compatibilidade do banco com o pacote alvo..."
     echo "Validating database compatibility with target package..."
 
-    if check_output="$(python3 "${manager}" --root "${install_root}" check)"
+    if check_output="$(python3 -B "${manager}" --root "${install_root}" check)"
     then
         [[ -n "${check_output}" ]] && printf '%s\n' "${check_output}"
         echo "[OK] Banco compatível com o pacote alvo | Database compatible with target package."

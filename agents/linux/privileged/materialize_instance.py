@@ -273,10 +273,14 @@ def _serverpack_prepare_inputs(
             raise RuntimeError("Server Pack input stage is not a directory")
         _reject_symlinks(stage, label="Server Pack input stage")
         shutil.rmtree(stage)
-    return prepare_migration_inputs(
+    from backup_storage_accounting import stamp_managed_storage
+
+    prepared = prepare_migration_inputs(
         archive=archive, stage_root=stage,
         migration=migration, selection=selection,
     )
+    stamp_managed_storage(paths["root"], stage, transaction=migration["migration_plan_sha256"])
+    return prepared
 
 
 def _serverpack_build_candidate(
@@ -300,28 +304,78 @@ def _serverpack_build_candidate(
         raise RuntimeError("Server Pack candidate already exists")
     if paths["journal"].exists() or paths["journal_temp"].exists():
         raise RuntimeError("Server Pack migration has a pending journal")
-    return build_staged_runtime(
+    from backup_storage_accounting import stamp_managed_storage
+
+    staged = build_staged_runtime(
         active_runtime=paths["active"], target_loader_seed=seed,
         serverpack_stage=stage, destination=paths["stage"],
         target_loader_version=version,
     )
+    stamp_managed_storage(paths["root"], paths["stage"])
+    return staged
 
 
 def _serverpack_swap_phase(
     spec: dict[str, Any], config: dict[str, Any], *,
     phase: Any, migration_plan_sha256: Any = None,
     target_loader_version: Any = None, backup: Any = None,
-    readiness_evidence: Any = None,
+    readiness_evidence: Any = None, provisioning_id: Any = None,
 ) -> dict[str, Any]:
     """Only expose fixed transaction journal/swap phases to the root helper."""
     import minecraft_serverpack_migration_swap as swap
 
     operation = str(phase or "").strip()
-    if operation not in {"prepare", "switch", "commit", "recover", "archive-committed"}:
+    if operation not in {"prepare", "switch", "commit", "recover", "archive-committed", "cleanup-finalized", "archive-recovered", "cleanup-recovered"}:
         raise RuntimeError("unsupported Server Pack migration phase")
     paths = _serverpack_migration_paths(spec, config, allow_missing_active=(operation == "recover"))
+    if operation in {"archive-recovered", "cleanup-recovered"}:
+        from hybrid_private_storage import read_service_json
+        from minecraft_serverpack_recovered_cleanup import cleanup_recovered_candidate
+        from minecraft_serverpack_migration_provisioning import _attest_retained_backup
+        from permission_policy import backup_create_lock
+
+        account = pwd.getpwnam(os.environ.get("CAPIVARA_AGENT_RESULT_USER", "capivara-agent"))
+        identity = (account.pw_uid, account.pw_gid)
+        instance_id = spec["instance_id"]
+        recovery = read_service_json(STATE_DIR / "recovery-evidence" / f"{instance_id}.json", identity)
+        if operation == "archive-recovered":
+            return cleanup_recovered_candidate(
+                paths["root"], instance_id=instance_id, agent_id=config.get("agent_id"),
+                recovery=recovery, archive_only=True,
+            )
+        with backup_create_lock(STATE_DIR, instance_id, existing_identity=identity, nonblocking=True):
+            return cleanup_recovered_candidate(
+                paths["root"], instance_id=instance_id, agent_id=config.get("agent_id"),
+                recovery=recovery, attest_backup=_attest_retained_backup,
+            )
+    if operation == "cleanup-finalized":
+        from hybrid_private_storage import read_service_json
+        from minecraft_serverpack_finalization_checkpoint import cleanup_finalized_rollback, cleanup_finalized_staging
+        from minecraft_serverpack_migration_provisioning import _attest_retained_backup
+        from provisioning_state import paths as provisioning_paths
+        from runtime_operations import _path as operation_path
+
+        account = pwd.getpwnam(os.environ.get("CAPIVARA_AGENT_RESULT_USER", "capivara-agent"))
+        identity = (account.pw_uid, account.pw_gid)
+        instance_id = spec["instance_id"]
+        pid = _token(provisioning_id, "provisioning_id")
+        outer = read_service_json(operation_path(instance_id), identity)
+        published = read_service_json(provisioning_paths(pid)[1], identity)
+        if (outer.get("instance_id") != instance_id or outer.get("agent_id") != config.get("agent_id")
+                or published.get("provisioning_id") != pid):
+            raise PermissionError("Server Pack cleanup identity mismatch")
+        backup = (published.get("minecraft_serverpack_migration") or {}).get("backup") or {}
+        actual = _attest_retained_backup(backup.get("backup_id"), instance_id)
+        if any(actual.get(key) != backup.get(key) for key in ("backup_id", "sha256", "size_bytes")):
+            raise PermissionError("Server Pack cleanup backup identity mismatch")
+        archive = cleanup_finalized_rollback(paths["root"], operation=outer, provisioning=published)
+        cleanup_finalized_staging(paths["root"], archive, transaction=outer["migration_plan_sha256"])
+        return {"status": "cleaned", "provisioning_id": pid}
     if operation == "archive-committed":
-        return swap.archive_committed(paths["root"])
+        from backup_storage_accounting import stamp_managed_storage
+        archived = swap.archive_committed(paths["root"])
+        stamp_managed_storage(paths["root"], Path(archived["history"]) / "runtime.migration-rollback")
+        return archived
     if operation == "prepare":
         if not isinstance(backup, dict) or backup.get("integrity_verified") is not True:
             raise RuntimeError("verified migration backup is required")
@@ -332,7 +386,9 @@ def _serverpack_swap_phase(
             backup=backup,
         )
     if operation == "switch":
+        from backup_storage_accounting import stamp_managed_storage
         switched = swap.switch(paths["root"])
+        stamp_managed_storage(paths["root"], paths["rollback"])
         # Root records a log baseline after the atomic swap, before readiness.
         log = paths["active"] / "logs/latest.log"
         if log.is_symlink():
@@ -386,7 +442,20 @@ def _serverpack_swap_phase(
         return swap.commit(paths["root"], readiness_passed=True)
     if not paths["journal"].is_file():
         return {"status": "no_swap"}
-    return swap.recover(paths["root"])
+    result = swap.recover(paths["root"])
+    # Record only a fixed candidate identity after proven restoration; the
+    # expensive verification and deletion happen after later reconciliation.
+    if config.get("agent_id") and result.get("status") in {"recovered", "already_recovered"}:
+        try:
+            from minecraft_serverpack_recovered_cleanup import record_recovered_candidate
+            digest = record_recovered_candidate(
+                paths["root"], instance_id=spec["instance_id"], agent_id=config["agent_id"],
+            )
+            if digest:
+                result["cleanup_journal_sha256"] = digest
+        except (OSError, RuntimeError, ValueError) as exc:
+            result["cleanup_pending_reason"] = type(exc).__name__
+    return result
 
 
 def _seed_source(spec: dict[str, Any], working_root: Path, value: Any, label: str) -> Path:
@@ -649,6 +718,99 @@ def _prepare_dayz_content_directories(
     finally:
         os.close(root_fd)
 
+
+def _bind_mount_id(fd: int) -> int:
+    """Read the mount identity, including same-device bind mounts."""
+    for line in Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines():
+        if line.startswith("mnt_id:"):
+            return int(line.split(":", 1)[1].strip())
+    raise RuntimeError("DayZ bind target mount identity unavailable")
+
+
+def _prepare_dayz_bind_target(
+    working_root: Path, state_root: Path, binding: dict[str, Any],
+    agent_account: pwd.struct_passwd, agent_group: grp.struct_group,
+) -> None:
+    """Create/repair only canonical empty shared DayZ mount placeholders.
+
+    Existing provider files, private bind sources and mounted directories
+    must never be chowned by this operation.
+    """
+    raw_source = Path(str(binding["source"]))
+    raw_target = Path(str(binding["target"]))
+    if (not raw_source.is_absolute() or not raw_target.is_absolute()
+            or raw_source.resolve() != raw_source
+            or raw_target.resolve() != raw_target
+            or working_root.resolve() != working_root
+            or state_root.resolve() != state_root):
+        raise RuntimeError("unsafe DayZ bind path")
+    try:
+        parts = raw_target.relative_to(working_root).parts
+        source_parts = raw_source.relative_to(state_root).parts
+    except ValueError as exc:
+        raise RuntimeError("DayZ bind path escapes its allowed root") from exc
+    mission = (len(parts) == 2 and parts[0] == "mpmissions"
+               and parts[1] not in {".", ".."}
+               and all(c.isascii() and (c.isalnum() or c in "._-") for c in parts[1])
+               and source_parts == parts)
+    keyring = parts == ("keys",) and source_parts == (".dsm", "dayz-keys")
+    if not (mission or keyring):
+        raise RuntimeError("unapproved DayZ bind target")
+    uid, gid = agent_account.pw_uid, agent_group.gr_gid
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fds = []
+    try:
+        parent = os.open(working_root, flags)
+        fds.append(parent)
+        root_stat = os.fstat(parent)
+        root_mount = _bind_mount_id(parent)
+        if (root_stat.st_uid != uid
+                or root_stat.st_gid not in {agent_account.pw_gid, gid}):
+            raise PermissionError("DayZ shared installation is not Agent-owned")
+        for index, name in enumerate(parts):
+            final = index == len(parts) - 1
+            created = False
+            try:
+                child = os.open(name, flags, dir_fd=parent)
+            except FileNotFoundError:
+                # No recursive chown: every newly created directory is
+                # opened by descriptor and provisioned individually.
+                os.mkdir(name, 0o755, dir_fd=parent)
+                created = True
+                child = os.open(name, flags, dir_fd=parent)
+            fds.append(child)
+            info = os.fstat(child)
+            if info.st_dev != root_stat.st_dev or _bind_mount_id(child) != root_mount:
+                raise RuntimeError("DayZ bind target crosses a mount boundary")
+
+            def require_pinned():
+                current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                    raise RuntimeError("DayZ bind target changed during preparation")
+
+            require_pinned()
+            if created:
+                if not stat.S_ISDIR(info.st_mode) or os.listdir(child):
+                    raise RuntimeError("new DayZ bind target is not an empty directory")
+                os.fchown(child, uid, gid)
+                os.fchmod(child, 0o755)
+                require_pinned()
+            elif final and info.st_uid == 0 and info.st_gid == 0 and uid != 0:
+                # Repair the exact legacy root-created, empty 0755
+                # placeholder. Nonempty provider data is never modified.
+                if not os.listdir(child):
+                    if stat.S_IMODE(info.st_mode) != 0o755 or os.listxattr(child):
+                        raise PermissionError("noncanonical DayZ bind placeholder requires review")
+                    os.fchown(child, uid, gid)
+                    require_pinned()
+            elif not final and info.st_uid != uid:
+                raise PermissionError("DayZ bind target parent is not Agent-owned")
+            parent = child
+    finally:
+        for fd in reversed(fds):
+            os.close(fd)
+
+
 def _prepare_private_state(spec: dict[str, Any], account: pwd.struct_passwd, storage_root: Path) -> None:
     raw_root = spec.get("instance_state_root")
     if not raw_root:
@@ -728,9 +890,20 @@ def _prepare_private_state(spec: dict[str, Any], account: pwd.struct_passwd, sto
             optional=bool(item.get("optional", False)),
             overlay=bool(item.get("overlay", False)),
         )
+    # Match the existing shared DayZ ACL boundary. Never extend privileged
+    # target ownership reconciliation to user-managed installations.
+    trusted_dayz = (STATE_DIR / "game-data" / "dayz").resolve()
+    managed_dayz = (
+        str(spec.get("game_id") or "").strip().lower() == "dayz"
+        and working_root.parent == trusted_dayz
+    )
     for item in spec.get("bind_paths", []):
         source = _within(state_root, str(item["source"]), "bind source")
         target = _within(working_root, str(item["target"]), "bind target")
+        if managed_dayz:
+            if Path(str(spec["working_directory"])) != working_root:
+                raise RuntimeError("unsafe DayZ managed installation path")
+            _prepare_dayz_bind_target(working_root, state_root, item, agent_account, agent_group)
         source.mkdir(parents=True, exist_ok=True)
         if dayz_keyring is not None and source == dayz_keyring:
             # Do not transfer ownership to the game's user or replace the
@@ -741,7 +914,8 @@ def _prepare_private_state(spec: dict[str, Any], account: pwd.struct_passwd, sto
         else:
             os.chown(source, account.pw_uid, account.pw_gid)
             os.chmod(source, 0o700)
-        target.mkdir(parents=True, exist_ok=True)
+        if not managed_dayz:
+            target.mkdir(parents=True, exist_ok=True)
 
 
 def _sync_private_minecraft_content(spec: dict[str, Any], config: dict[str, Any]) -> list[str]:
@@ -1021,116 +1195,76 @@ def _sync_working_file_copies(spec: dict[str, Any]) -> list[dict[str, Any]]:
     return results
 
 
-def _ensure_dayz_addons_case_alias(source: Path) -> bool:
-    """Make a managed Workshop mod's addons visible to case-sensitive DayZ.
+def _dayz_projection_inactive(spec: dict[str, Any]) -> bool:
+    """No projection mutation while a game or a pending start owns the unit."""
+    from adapters.systemd import unit_for_instance
 
-    Steam Workshop revisions may ship with Addons/ instead of addons/. Create
-    only a relative alias inside the validated instance-owned mod root; never
-    rename, overwrite or copy PBOs, and fail closed on ambiguous/suspicious
-    existing entries.
-    """
-    lower = source / "addons"
-    if lower.is_symlink():
-        linked = os.readlink(lower)
-        if (Path(linked).name != linked or linked == "addons"
-                or linked.casefold() != "addons"
-                or not (source / linked).is_dir()
-                or (source / linked).is_symlink()):
-            raise RuntimeError("unsafe DayZ addons case alias")
-        return False
-    if lower.exists():
-        if not lower.is_dir():
-            raise RuntimeError("DayZ addons path is not a directory")
-        return False
-    candidates = [
-        child for child in source.iterdir()
-        if child.name.casefold() == "addons" and child.name != "addons"
-    ]
-    if any(child.is_symlink() or not child.is_dir() for child in candidates):
-        raise RuntimeError("unsafe DayZ addons directory")
-    if len(candidates) > 1:
-        raise RuntimeError("ambiguous DayZ addons directory casing")
-    if not candidates:
-        return False
-    lower.symlink_to(candidates[0].name, target_is_directory=True)
-    return True
+    completed = subprocess.run(
+        ["systemctl", "show", unit_for_instance(spec), "--property=LoadState",
+         "--property=ActiveState", "--property=MainPID", "--property=Job", "--no-pager"],
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    props = dict(line.split("=", 1) for line in completed.stdout.splitlines() if "=" in line)
+    return (completed.returncode == 0
+            and props.get("LoadState") in {"loaded", "not-found"}
+            and props.get("ActiveState") in {"inactive", "failed"}
+            and props.get("MainPID") == "0"
+            and props.get("Job", "0") in {"0", ""})
 
 
-def _sync_dayz_mod_aliases(spec: dict[str, Any]) -> list[dict[str, Any]]:
-    aliases = spec.get("content_dayz_mod_aliases") or []
-    if not isinstance(aliases, list):
-        raise RuntimeError("invalid DayZ mod alias projection")
-    if str(spec.get("game_id") or "").strip().lower() != "dayz":
+def _reconcile_dayz_mod_projection(spec: dict[str, Any], config: dict[str, Any], *, remove=False):
+    from dayz_mod_projection import is_dayz, prepare_mod_projection, sync_working_aliases, workshop_aliases
+
+    if not is_dayz(spec):
+        return []
+    aliases = workshop_aliases(spec)
+    pool = _instance_storage_root(config, spec.get("storage_pool_id"))
+    if Path(str(spec.get("instance_state_root") or "")) != pool / spec["instance_id"]:
         if aliases:
-            raise RuntimeError("DayZ mod aliases cannot be applied to another game")
+            raise RuntimeError("DayZ Workshop projection requires canonical instance storage")
         return []
-
-    working_root = Path(str(spec["working_directory"])).resolve()
-    state_root = Path(str(spec.get("instance_state_root") or "")).resolve()
-    content_root = (state_root / "content").resolve()
-    instance_id = str(spec["instance_id"])
-    prefix = f"@dsm-{instance_id}-"
-    desired: dict[str, Path] = {}
-
-    for item in aliases:
-        if not isinstance(item, dict):
-            raise RuntimeError("invalid DayZ mod alias entry")
-        alias = str(item.get("alias") or "")
-        if not alias.startswith(prefix) or not alias[len(prefix):].isdigit():
-            raise RuntimeError("invalid DayZ mod alias name")
-        source_raw = Path(str(item.get("source") or ""))
-        if not source_raw.is_absolute() or source_raw.is_symlink():
-            raise RuntimeError("invalid DayZ mod alias source")
-        source = source_raw.resolve()
-        try:
-            source.relative_to(content_root)
-        except ValueError as exc:
-            raise RuntimeError("DayZ mod alias source escapes instance content") from exc
-        if not source.is_dir():
-            raise RuntimeError("DayZ mod alias source is unavailable")
-        _ensure_dayz_addons_case_alias(source)
-        target = working_root / alias
-        if str(item.get("target") or "") != str(target):
-            raise RuntimeError("DayZ mod alias target mismatch")
-        desired[alias] = source
-
-    for target in working_root.glob(prefix + "*"):
-        if target.name in desired:
-            continue
-        if not target.is_symlink():
-            raise RuntimeError(f"refusing to remove non-Capivara DayZ alias: {target.name}")
-        target.unlink()
-
-    results: list[dict[str, Any]] = []
-    for alias, source in sorted(desired.items()):
-        target = working_root / alias
-        changed = False
-        if target.is_symlink():
-            current = (target.parent / os.readlink(target)).resolve()
-            if current != source:
-                target.unlink()
-                changed = True
-        elif target.exists():
-            raise RuntimeError(f"DayZ alias target is not a symlink: {alias}")
-        if not target.exists() and not target.is_symlink():
-            target.symlink_to(source, target_is_directory=True)
-            changed = True
-        results.append({"alias": alias, "source": str(source), "target": str(target), "changed": changed})
-    return results
-
-
-def _remove_dayz_mod_aliases(spec: dict[str, Any]) -> list[str]:
-    if str(spec.get("game_id") or "").strip().lower() != "dayz":
-        return []
-    working_root = Path(str(spec["working_directory"])).resolve()
+    from dayz_mod_projection import projection_root
+    projection = projection_root(spec)
     prefix = f"@dsm-{spec['instance_id']}-"
-    removed: list[str] = []
-    for target in working_root.glob(prefix + "*"):
-        if not target.is_symlink():
-            raise RuntimeError(f"refusing to remove non-Capivara DayZ alias: {target.name}")
-        target.unlink()
-        removed.append(str(target))
-    return removed
+    working = Path(spec["working_directory"])
+    legacy_aliases = any(
+        item.name.startswith(prefix) and item.name[len(prefix):].isdigit()
+        for item in working.iterdir()
+    ) if working.is_dir() else False
+    if not (aliases or projection.exists() or projection.is_symlink() or legacy_aliases):
+        return []
+    if not _dayz_projection_inactive(spec):
+        raise RuntimeError("DayZ projection changes require an inactive instance")
+    if aliases and not remove:
+        if spec.get("user") != _DEFAULT_RUNTIME_USER:
+            raise RuntimeError("DayZ Workshop projection requires the dedicated runtime identity")
+        agent = pwd.getpwnam(os.environ.get("CAPIVARA_AGENT_RESULT_USER") or "capivara-agent")
+        prepare_mod_projection(spec, pool, agent.pw_uid)
+    return sync_working_aliases(spec, remove=remove)
+
+
+def _cleanup_dayz_mod_projection(spec: dict[str, Any], config: dict[str, Any], *, remove=False):
+    from dayz_mod_projection import is_dayz, projection_root, prune_projection
+    from adapters.systemd import unit_for_instance
+
+    if not is_dayz(spec):
+        return
+    pool = _instance_storage_root(config, spec.get("storage_pool_id"))
+    if Path(str(spec.get("instance_state_root") or "")) != pool / spec["instance_id"]:
+        return
+    root = projection_root(spec)
+    if not root.exists() and not root.is_symlink():
+        return
+    if not remove:
+        # Old source generations may still be mounted by a running game.
+        result = subprocess.run(
+            ["systemctl", "show", unit_for_instance(spec), "--property=ActiveState", "--value"],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+        if result.returncode or result.stdout.strip() not in {"inactive", "failed"}:
+            return
+    agent = pwd.getpwnam(os.environ.get("CAPIVARA_AGENT_RESULT_USER") or "capivara-agent")
+    prune_projection(spec, pool, agent.pw_uid, remove=remove)
 
 
 def _verify_tree(source: Path, target: Path) -> tuple[int, int]:
@@ -1505,19 +1639,22 @@ def run(instance_id: str) -> dict[str, Any]:
     materializer = resolve_materializer(spec)
     templates: list[Any] = []
     working_file_copies: list[dict[str, Any]] = []
-    dayz_mod_aliases: list[dict[str, Any]] = []
+    dayz_mod_aliases: list[str] = []
     removed_dayz_mod_aliases: list[str] = []
     content_files: list[str] = []
-    if (action in {"minecraft-serverpack-prepare-inputs", "minecraft-serverpack-build-candidate"}
+    if (action == "minecraft-serverpack-build-candidate"
             or (action == "minecraft-serverpack-swap-phase"
-                and request.get("phase") in {"prepare", "switch", "recover", "archive-committed"})):
+                and request.get("phase") in {"prepare", "switch", "recover"})):
         _serverpack_require_inactive(instance_id)
     if action == "apply":
+        if str(spec.get("game_id") or "").lower() == "dayz" and spec.get("content_dayz_mod_aliases"):
+            if not _dayz_projection_inactive(spec):
+                raise RuntimeError("DayZ projection materialization deferred until instance stops")
         _ensure_runtime_identity(spec, config)
         _ensure_dayz_runtime_root_acl(spec)
         _normalize_dayz_dlc_ownership(spec)
         working_file_copies = _sync_working_file_copies(spec)
-        dayz_mod_aliases = _sync_dayz_mod_aliases(spec)
+        dayz_mod_aliases = _reconcile_dayz_mod_projection(spec, config)
         templates = materialize_templates(spec)
         templates.extend(materialize_network_properties(spec))
         game_id = str(spec.get("game_id") or "").lower()
@@ -1533,6 +1670,7 @@ def run(instance_id: str) -> dict[str, Any]:
         ).lower().startswith("minecraft.java."):
             content_files = _sync_private_minecraft_content(spec, config)
         operation = materializer.apply(spec)
+        _cleanup_dayz_mod_projection(spec, config)
     elif action == "prepare-dayz-customer-read-access":
         operation = _prepare_dayz_customer_read_access(spec, config, str(request.get("relative_path") or ""))
     elif action == "apply-dayz-battleye":
@@ -1540,10 +1678,17 @@ def run(instance_id: str) -> dict[str, Any]:
     elif action == "repair-dayz-dlc-ownership":
         if str(spec.get("game_id") or "").lower() != "dayz":
             raise RuntimeError("DayZ DLC repair requires a DayZ instance")
+        if spec.get("content_dayz_mod_aliases") and not _dayz_projection_inactive(spec):
+            raise RuntimeError("DayZ projection repair requires an inactive instance")
         root_acl_checked = _ensure_dayz_runtime_root_acl(spec)
         updated = _normalize_dayz_dlc_ownership(spec)
-        operation = {"action": action, "changed": updated > 0, "updated_paths": updated,
-                     "runtime_root_acl_checked": root_acl_checked}
+        dayz_mod_aliases = _reconcile_dayz_mod_projection(spec, config)
+        unit_changed = False
+        if spec.get("content_dayz_mod_aliases"):
+            unit_changed = bool(materializer.apply(spec).get("changed"))
+        _cleanup_dayz_mod_projection(spec, config)
+        operation = {"action": action, "changed": updated > 0 or unit_changed or bool(dayz_mod_aliases),
+                     "updated_paths": updated, "runtime_root_acl_checked": root_acl_checked}
     elif action == "sync-minecraft-content":
         installed = materializer.inspect(spec)
         if not installed.get("exists") or not installed.get("owned"):
@@ -1552,7 +1697,8 @@ def run(instance_id: str) -> dict[str, Any]:
         operation = {"action": action, "changed": bool(content_files), "content_files": content_files}
     elif action == "remove":
         operation = materializer.remove(spec)
-        removed_dayz_mod_aliases = _remove_dayz_mod_aliases(spec)
+        removed_dayz_mod_aliases = _reconcile_dayz_mod_projection(spec, config, remove=True)
+        _cleanup_dayz_mod_projection(spec, config, remove=True)
         private_state_cleanup = _remove_instance_private_state(spec, config)
         operation = {**operation, "private_state_cleanup": private_state_cleanup}
     elif action == "minecraft-serverpack-prepare-inputs":
@@ -1570,6 +1716,7 @@ def run(instance_id: str) -> dict[str, Any]:
             target_loader_version=request.get("target_loader_version"),
             backup=request.get("backup"),
             readiness_evidence=request.get("readiness_evidence"),
+            provisioning_id=request.get("provisioning_id"),
         )
     elif action == "migrate-storage-copy":
         operation = _migrate_storage_copy(

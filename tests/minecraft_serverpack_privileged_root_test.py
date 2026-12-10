@@ -78,6 +78,38 @@ class ServerPackMigrationRootTest(unittest.TestCase):
         self.assertEqual((self.instance / "runtime/world/level.dat").read_bytes(), b"ORIGINAL")
         self.assertEqual((self.instance / "runtime.migration-failed/world/level.dat").read_bytes(), b"CANDIDATE")
 
+    def test_recovered_cleanup_helper_archives_metadata_before_payload_deletion(self):
+        import os
+        from contextlib import nullcontext
+        if os.geteuid() != 0:
+            self.skipTest("root-issued recovery receipt required")
+        self._fixture_swap()
+        config = {"agent_id": "a1"}
+        self.helper._serverpack_swap_phase(self.spec, config, phase="switch")
+        recovered = self.helper._serverpack_swap_phase(self.spec, config, phase="recover")
+        digest = recovered["cleanup_journal_sha256"]
+        candidate = self.instance / "runtime.migration-failed"
+        self.assertTrue(candidate.is_dir())
+        recovery = {"status": "recovered", "operation": "minecraft_serverpack_migration",
+                    "instance_id": self.spec["instance_id"], "agent_id": "a1",
+                    "recovery": {"manual_recovery_required": False, "cleanup_journal_sha256": digest}}
+        backup = {"backup_id": "backup-isolated", "sha256": "d" * 64,
+                  "size_bytes": 1234, "integrity_verified": True}
+        with patch.dict(os.environ, {"CAPIVARA_AGENT_RESULT_USER": "root"}), \
+             patch("hybrid_private_storage.read_service_json", return_value=recovery), \
+             patch("permission_policy.backup_create_lock", return_value=nullcontext()), \
+             patch("minecraft_serverpack_migration_provisioning._attest_retained_backup", return_value=backup) as attest:
+            archived = self.helper._serverpack_swap_phase(self.spec, config, phase="archive-recovered")
+            self.assertEqual(archived["status"], "archived")
+            self.assertTrue(candidate.is_dir())
+            attest.assert_not_called()
+            (self.instance / "runtime/world/level.dat").write_bytes(b"NEW PROGRESS")
+            cleaned = self.helper._serverpack_swap_phase(self.spec, config, phase="cleanup-recovered")
+            self.assertEqual(cleaned["status"], "cleaned")
+            self.assertFalse(candidate.exists())
+            self.assertEqual((self.instance / "runtime/world/level.dat").read_bytes(), b"NEW PROGRESS")
+            attest.assert_called_once_with("backup-isolated", self.spec["instance_id"])
+
     def test_privileged_commit_after_fresh_readiness_on_disposable_fixture(self):
         self._fixture_swap()
         candidate = self.instance / "runtime.migration-stage"
