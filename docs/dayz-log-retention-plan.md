@@ -22,3 +22,14 @@ establish reliable trusted closure evidence for each platform and adapter;
 integrate approved policy and holds, scheduled dry-run, audit, bounded
 retention execution with race-safe revalidation, tests and homologation.
 Do not change native logging flags without evidence and authorization.
+
+## Increment 2 — read-only generation diagnostics
+
+The Linux diagnostics group direct profiles log files by normalized filename,
+extension, bytes and UTC modification day, including unrecognized families.
+Unknown files remain outside the retention allowlist. Only recognized log flag
+names are returned, not the complete startup command or file contents.
+Modification dates cannot be treated as creation or restart evidence.
+The separate retention preview reports protection reasons and never accepts
+closure claims or permits execution. Neither component is yet wired to a live
+Agent or scheduler. The live audit is blocked by remote host availability.
