@@ -226,3 +226,23 @@ permissions, expose stdin to the Agent, or connect the web UI to a root
 process. Such transport needs separate reviewed identity enrollment and
 correlated request/response custody. Do not invoke the existing Hybrid
 writable runtime as root. No game file, service or permission is changed.
+
+
+## Increment 12 — explicit signed provisioning
+
+The optional update-manager/provision-dayz-log-policy.py uses the existing
+CapivaraDSMReleaseProvenance verifier and fixed publisher trust anchor. An
+administrator must independently authenticate the provisioner and its sibling
+verifier before executing them from a root-owned staging tree, with the
+reviewed commit and the signed Controller archive, manifest, provenance
+statement and signature. Neither the existing updater checksum alone nor
+the writable Hybrid runtime is an acceptable source. The same signed
+Controller archive contains the Linux runtime source for both deployment
+modes. Only six exact regular Python members are read; no archive extraction,
+shell execution from archive or arbitrary destination is allowed. The archive
+hash is checked again after reading. The fixed bundle is published atomically
+as root-only 0700 directory with 0600 source files, identical replay preserves
+inodes; differing existing bundles fail closed pending reviewed replacement.
+No automatic replacement/upgrade, installation hook, polkit grant, timer
+enablement or remote transport is introduced. The provisioner is deliberately
+manual until its signed release and operational admission are authorized.

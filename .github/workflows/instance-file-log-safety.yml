@@ -5,6 +5,8 @@ on:
     paths:
       - '.github/workflows/instance-file-log-safety.yml'
       - 'agents/linux/runtime/**'
+      - 'update-manager/provision-dayz-log-policy.py'
+      - 'update-manager/game-uptime-release-provenance.py'
       - 'agents/windows/runtime/**'
       - 'dashboard/**'
       - 'database/instance_file_repository.py'
@@ -16,6 +18,8 @@ on:
     paths:
       - '.github/workflows/instance-file-log-safety.yml'
       - 'agents/linux/runtime/**'
+      - 'update-manager/provision-dayz-log-policy.py'
+      - 'update-manager/game-uptime-release-provenance.py'
       - 'agents/windows/runtime/**'
       - 'dashboard/**'
       - 'database/instance_file_repository.py'
@@ -72,3 +76,4 @@ jobs:
           "$PY" -m pytest -q tests/dayz_log_admin_proposal_test.py
           "$PY" -m pytest -q tests/dayz_log_remote_preview_test.py
           "$PY" -m pytest -q tests/dayz_log_policy_helper_test.py
+          "$PY" -m pytest -q tests/dayz_log_policy_provision_test.py
