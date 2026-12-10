@@ -142,8 +142,10 @@ def test_real_sql_queue_priority_and_access_boundary(tmp_path):
         ops = DayZManagementRepository(backend)
         queued = queue_remote_preview(user=ADMIN, repo=repo, operations=ops, instance_id=ID, payload=body)
         oid = queued["operation_id"]
+        assert queue_remote_preview(user=ADMIN, repo=repo, operations=ops, instance_id=ID, payload=body)["operation_id"] == oid
         with pytest.raises(DayZOperationConflict):
-            queue_remote_preview(user=ADMIN, repo=repo, operations=ops, instance_id=ID, payload=body)
+            ops.enqueue(agent_id=AGENT, instance_id=ID, action="log_retention_preview", payload={"different":True})
+        assert remote_preview_status(user=ADMIN, repo=repo, operations=ops, instance_id=ID, operation_id=None)["operation_id"] == oid
         assert ops.list_for_instance(ID) == []
         assert ops.command_for_agent("agent-b") is None
         ordinary = ops.enqueue(agent_id=AGENT, instance_id=ID, action="discover_missions")
@@ -166,5 +168,27 @@ def test_real_sql_queue_priority_and_access_boundary(tmp_path):
         assert checked["retention"]["candidate_count"] == 0
         assert [x["operation_id"] for x in ops.list_for_instance(ID)] == [ordinary["operation_id"]]
         assert ops.command_for_agent(AGENT) is None
+        # Expire only stale preview rows, including delivered requests.
+        stale = queue_remote_preview(user=ADMIN, repo=repo, operations=ops, instance_id=ID, payload=body)
+        old_id = stale["operation_id"]
+        ops.mark_delivered(old_id)
+        backend.db.execute("UPDATE dayz_operations SET created_at=? WHERE operation_id=?", ("2020-01-01T00:00:00Z",old_id))
+        backend.db.commit()
+        fresh = queue_remote_preview(user=ADMIN, repo=repo, operations=ops, instance_id=ID, payload=body)
+        assert fresh["operation_id"] != old_id
+        assert ops.snapshot(old_id)["last_error"] == "preview_expired"
+        assert ops.apply_result(AGENT,{**report,"operation_id":old_id})["status"] == "failed"
+        assert ops.command_for_agent(AGENT)["operation_id"] == fresh["operation_id"]
+        backend.db.execute("UPDATE dayz_operations SET created_at=? WHERE operation_id=?", ("2020-01-01T00:00:00Z",fresh["operation_id"]))
+        backend.db.commit()
+        assert ops.command_for_agent(AGENT) is None
+        assert ops.snapshot(fresh["operation_id"])["status"] == "failed"
     finally:
         backend.db.close()
+
+
+def test_no_preview_history(tmp_path):
+    _, _, repo, _, ops = fixture(tmp_path)
+    ops.latest_admin_preview.return_value = None
+    assert remote_preview_status(user=ADMIN, repo=repo, operations=ops, instance_id=ID, operation_id=None)["status"] == "not_requested"
+    ops.latest_admin_preview.assert_called_once_with(AGENT, ID)

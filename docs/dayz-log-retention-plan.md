@@ -183,3 +183,17 @@ The preview currently runs synchronously in the existing DayZ operation
 cycle; the 50,000-entry bound is not a wall-time/heartbeat guarantee.
 Full browser/HTTP, old-version handling and Hybrid operational testing remain
 required; no production changes or automatic deletion.
+
+
+## Increment 10 — remote preview recovery
+
+Identical pending preview proposals for the same assigned Agent and instance
+reuse their operation ID. Different proposals conflict while one is pending.
+Read-only previews expire after 300 seconds from creation when the queue is
+next processed, a new proposal is submitted, or a result arrives. Late results
+cannot reopen expired rows; ordinary lifecycle operations are not expired.
+This does not cancel an already executing read-only scan or guarantee Agent
+wall time. The Controller can retrieve the latest preview for the currently
+assigned Agent after reload, with its operation ID and digest shown separately
+from any edited form. No browser-local persistent storage is used. No stored
+policy or remote privileged write is authorized.

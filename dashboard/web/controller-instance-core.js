@@ -92,7 +92,7 @@ let remoteProposal=null,remoteOperation=null,remoteEpoch=0,remoteBusy=false;
 const remoteUrl=()=>"/api/admin/instance/log-retention/preview?instance_id="+encodeURIComponent(iid);
 function resetRemotePreview(){
  remoteEpoch++;remoteProposal=null;remoteOperation=null;
- $("log-policy-remote").disabled=true;$("log-policy-remote-status").disabled=true;
+ $("log-policy-remote").disabled=true;$("log-policy-remote-status").disabled=false;
  $("log-policy-remote-note").textContent="";$("log-policy-remote-receipt").textContent="";
 }
 async function requestRemotePreview(){
@@ -109,16 +109,19 @@ async function requestRemotePreview(){
  finally{remoteBusy=false;if(remoteProposal&&!remoteOperation)$("log-policy-remote").disabled=false}
 }
 async function consultRemotePreview(){
- if(remoteBusy||!remoteOperation)return;
- const epoch=remoteEpoch;remoteBusy=true;$("log-policy-remote-status").disabled=true;
+ if(remoteBusy)return;
+ const epoch=remoteEpoch,requested=remoteOperation;remoteBusy=true;$("log-policy-remote-status").disabled=true;
  try{
-  const data=await request(remoteUrl()+"&operation_id="+encodeURIComponent(remoteOperation),{headers:{"X-Capivara-Auth-Area":"controller"}});
+  const data=await request(remoteUrl()+(requested?"&operation_id="+encodeURIComponent(requested):""),{headers:{"X-Capivara-Auth-Area":"controller"}});
   if(epoch!==remoteEpoch)return;
-  if(data.execution_authorized!==false||data.operation_id!==remoteOperation||data.proposal_sha256!==remoteProposal.proposal_sha256)throw Error("Recibo incompatível");
-  $("log-policy-remote-note").textContent=data.status==="completed"?"Prévia recebida. Política instalada e fechamento não verificados; nenhuma exclusão autorizada.":data.message||("Estado: "+data.status);
+  if(data.execution_authorized!==false||(requested&&(data.operation_id!==requested||data.proposal_sha256!==remoteProposal?.proposal_sha256)))throw Error("Recibo incompatível");
+  if(data.status==="not_requested"){$("log-policy-remote-note").textContent="Nenhuma prévia encontrada para esta instância.";$("log-policy-remote-receipt").textContent="";return}
+  const receiptIdentity="Prévia "+data.operation_id+" · SHA-256 "+data.proposal_sha256+" · ";
+  $("log-policy-remote-note").textContent=receiptIdentity+(data.status==="completed"?"Prévia recebida. Política instalada e fechamento não verificados; nenhuma exclusão autorizada.":data.message||("Estado: "+data.status));
+  if(requested&&["failed","canceled","completed"].includes(data.status)){remoteOperation=null;if(remoteProposal)$("log-policy-remote").disabled=false}
   $("log-policy-remote-receipt").textContent=data.retention?JSON.stringify(data.retention,null,2):"";
  }catch(error){if(epoch===remoteEpoch)$("log-policy-remote-note").textContent="Falha ao consultar: "+error.message}
- finally{remoteBusy=false;if(remoteOperation)$("log-policy-remote-status").disabled=false}
+ finally{remoteBusy=false;$("log-policy-remote-status").disabled=false}
 }
 
 let logPolicyLoaded=false,logPolicyInFlight=false;
@@ -143,7 +146,7 @@ async function loadLogPolicyPanel(){
   }
   $("log-policy-holds").value=data.proposal.investigation_holds.join("\n");
   $("log-policy-status").textContent="Valores padrão, não a política instalada. Nenhum inventário consultado.";
-  panel.classList.remove("hidden");logPolicyLoaded=true;
+  panel.classList.remove("hidden");logPolicyLoaded=true;$("log-policy-remote-status").disabled=false;
  }catch(error){panel.classList.add("hidden")}
  finally{logPolicyInFlight=false}
 }

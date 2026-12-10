@@ -2,7 +2,7 @@
 """Controller-side DayZ map discovery/change and wipe operation queue."""
 from __future__ import annotations
 from contextlib import contextmanager
-from datetime import datetime,timezone
+from datetime import datetime,timedelta,timezone
 import json,uuid
 from typing import Any,Iterator
 from alert_repository import AlertSession,dialect_for_backend
@@ -10,6 +10,11 @@ from backend import DatabaseBackend
 from core.agent_health import utc_timestamp
 
 ADMIN_PREVIEW_ACTION="log_retention_preview"
+PREVIEW_TTL_SECONDS=300
+
+
+def _preview_cutoff():
+    return (datetime.now(timezone.utc)-timedelta(seconds=PREVIEW_TTL_SECONDS)).isoformat().replace("+00:00","Z")
 VALID_ACTIONS={"discover_missions","change_mission","wipe","apply_battleye_directory",ADMIN_PREVIEW_ACTION}
 ACTIVE_STATES={"queued","delivered"}
 FINAL_STATES={"completed","failed","canceled"}
@@ -50,9 +55,16 @@ class DayZManagementRepository:
             if str(instance["agent_id"] or "")!=agent_id:raise PermissionError("Instance belongs to another Agent")
             if str(instance["game_id"] or "").lower()!="dayz":raise ValueError("DayZ operation requires a DayZ instance")
             if action == ADMIN_PREVIEW_ACTION:
-                # Locking read on server DBs also avoids a stale MySQL snapshot.
-                pending=s.execute(f"SELECT operation_id FROM dayz_operations WHERE instance_id={ph} AND action={ph} AND status IN ('queued','delivered') LIMIT 1"+lock_suffix,(instance_id,action)).fetchone()
-                if pending is not None:raise DayZOperationConflict("a log preview is already pending")
+                # Expire only read-only previews, never lifecycle operations.
+                now=utc_timestamp()
+                s.execute(f"UPDATE dayz_operations SET status='failed',last_error='preview_expired',completed_at={ph},updated_at={ph} WHERE instance_id={ph} AND action={ph} AND status IN ('queued','delivered') AND created_at<={ph}",(now,now,instance_id,action,_preview_cutoff()))
+                pending=s.execute(f"SELECT * FROM dayz_operations WHERE instance_id={ph} AND action={ph} AND status IN ('queued','delivered') LIMIT 1"+lock_suffix,(instance_id,action)).fetchone()
+                if pending is not None:
+                    existing=dict(pending)
+                    # Lost POST response can be retried without creating another command.
+                    if existing["agent_id"]==agent_id and json.loads(existing["payload_json"])==body:
+                        return {"operation_id":existing["operation_id"],"status":existing["status"]}
+                    raise DayZOperationConflict("a different log preview is already pending")
             if action in MUTATING_ACTIONS:
                 now=utc_timestamp();future=_stamp(due)>_stamp(now)
                 timing="(status='delivered' OR (status='queued' AND scheduled_at<={0}))".format(ph)
@@ -77,11 +89,18 @@ class DayZManagementRepository:
         return value
     def command_for_agent(self,agent_id:str)->dict[str,Any]|None:
         ph=self.dialect.placeholder;now=utc_timestamp()
-        with self.session() as s:
+        with self.session(transaction=True) as s:
+            s.execute(f"UPDATE dayz_operations SET status='failed',last_error='preview_expired',completed_at={ph},updated_at={ph} WHERE agent_id={ph} AND action={ph} AND status IN ('queued','delivered') AND created_at<={ph}",(now,now,str(agent_id),ADMIN_PREVIEW_ACTION,_preview_cutoff()))
             row=s.execute("SELECT operation_id FROM dayz_operations "+f"WHERE agent_id={ph} AND status IN ('queued','delivered') AND scheduled_at<={ph} ORDER BY CASE WHEN action='log_retention_preview' THEN 1 ELSE 0 END,scheduled_at,created_at LIMIT 1",(str(agent_id),now)).fetchone()
         if row is None:return None
         state=self.snapshot(str(row["operation_id"]))
         return {k:state.get(k) for k in ("operation_id","agent_id","instance_id","action","scheduled_at","payload")}
+    def latest_admin_preview(self,agent_id:str,instance_id:str):
+        ph=self.dialect.placeholder
+        with self.session() as s:
+            row=s.execute(f"SELECT operation_id FROM dayz_operations WHERE agent_id={ph} AND instance_id={ph} AND action={ph} ORDER BY created_at DESC,operation_id DESC LIMIT 1",(agent_id,instance_id,ADMIN_PREVIEW_ACTION)).fetchone()
+        return self.snapshot(row["operation_id"]) if row is not None else None
+
     def mark_delivered(self,operation_id:str)->dict[str,Any]:
         ph=self.dialect.placeholder;now=utc_timestamp()
         with self.session(transaction=True) as s:s.execute("UPDATE dayz_operations SET status=CASE WHEN status='queued' THEN 'delivered' ELSE status END,"+f"delivered_at=COALESCE(delivered_at,{ph}),updated_at={ph} WHERE operation_id={ph} AND status IN ('queued','delivered')",(now,now,operation_id))
@@ -97,7 +116,10 @@ class DayZManagementRepository:
         status=str(result.get("status") or "").lower()
         if status not in {"completed","failed"}:raise ValueError("invalid DayZ operation result status")
         now=utc_timestamp();ph=self.dialect.placeholder;error=str(result.get("error") or "").strip()[:2000] or None
-        with self.session(transaction=True) as s:s.execute("UPDATE dayz_operations SET "+f"status={ph},result_json={ph},last_error={ph},completed_at={ph},updated_at={ph} WHERE operation_id={ph} AND status IN ('queued','delivered')",(status,json.dumps(result,separators=(",",":"),sort_keys=True),error,now,now,oid))
+        with self.session(transaction=True) as s:
+            if current["action"]==ADMIN_PREVIEW_ACTION:
+                s.execute(f"UPDATE dayz_operations SET status='failed',last_error='preview_expired',completed_at={ph},updated_at={ph} WHERE operation_id={ph} AND status IN ('queued','delivered') AND created_at<={ph}",(now,now,oid,_preview_cutoff()))
+            s.execute("UPDATE dayz_operations SET "+f"status={ph},result_json={ph},last_error={ph},completed_at={ph},updated_at={ph} WHERE operation_id={ph} AND status IN ('queued','delivered')",(status,json.dumps(result,separators=(",",":"),sort_keys=True),error,now,now,oid))
         return self.snapshot(oid)
     def cancel(self,operation_id:str)->dict[str,Any]:
         current=self.snapshot(operation_id)

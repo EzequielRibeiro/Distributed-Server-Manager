@@ -99,9 +99,15 @@ def queue_remote_preview(*, user, repo, operations, instance_id, payload):
 
 def remote_preview_status(*, user, repo, operations, instance_id, operation_id):
     context = _authorize(user, repo, instance_id)
-    if not isinstance(operation_id, str) or not re.fullmatch(r"dayz-op-[0-9a-f]{32}", operation_id):
-        raise ValueError("invalid operation ID")
-    row = operations.snapshot(operation_id)
+    if operation_id is None or operation_id == "":
+        row = operations.latest_admin_preview(str(context["agent_id"]), instance_id)
+        if row is None:
+            return {"status": "not_requested", "operation_id": None, "execution_authorized": False}
+        operation_id = row["operation_id"]
+    else:
+        if not isinstance(operation_id, str) or not re.fullmatch(r"dayz-op-[0-9a-f]{32}", operation_id):
+            raise ValueError("invalid operation ID")
+        row = operations.snapshot(operation_id)
     if (row.get("instance_id") != instance_id or row.get("action") != REMOTE_ACTION
             or row.get("agent_id") != context["agent_id"]):
         raise PermissionError("preview operation identity mismatch")
@@ -140,5 +146,6 @@ def remote_preview_status(*, user, repo, operations, instance_id, operation_id):
         result["stored_policy_checked"] = False
         result["closure_proven"] = False
     elif row["status"] == "failed":
-        result["message"] = "Agent preview failed or is unsupported; inspect Agent version and access."
+        result["message"] = ("Prévia expirada; prepare uma nova proposta." if row.get("last_error") == "preview_expired"
+                             else "Agent preview failed or is unsupported; inspect Agent version and access.")
     return result
