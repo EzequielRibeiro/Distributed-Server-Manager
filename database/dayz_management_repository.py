@@ -190,7 +190,22 @@ class DayZManagementRepository:
 
     def mark_delivered(self,operation_id:str)->dict[str,Any]:
         ph=self.dialect.placeholder;now=utc_timestamp()
-        with self.session(transaction=True) as s:s.execute("UPDATE dayz_operations SET status=CASE WHEN status='queued' THEN 'delivered' ELSE status END,"+f"delivered_at=COALESCE(delivered_at,{ph}),updated_at={ph} WHERE operation_id={ph} AND status IN ('queued','delivered')",(now,now,operation_id))
+        # Revalidate the policy admission at the actual delivery boundary:
+        # selection and delivery are separate transactions.
+        with self.session(transaction=True) as s:
+            current=s.execute(f"SELECT action FROM dayz_operations WHERE operation_id={ph}",(operation_id,)).fetchone()
+            if current is None:raise KeyError(operation_id)
+            guard="";params=[now,now,operation_id]
+            if current["action"] in ADMIN_POLICY_ACTIONS:
+                guard=f" AND {_CURRENT_ASSIGNMENT_SQL}"
+                if current["action"]=="log_policy_save":
+                    guard+=f" AND scheduled_at>{ph} AND (last_error IS NULL OR last_error<>{ph})"
+                    params.extend((_preview_cutoff(),POLICY_SAVE_UNCERTAIN))
+                else:
+                    guard+=f" AND created_at>{ph}"
+                    params.append(_preview_cutoff())
+            changed=s.execute("UPDATE dayz_operations SET status=CASE WHEN status='queued' THEN 'delivered' ELSE status END,"+f"delivered_at=COALESCE(delivered_at,{ph}),updated_at={ph} WHERE operation_id={ph} AND status IN ('queued','delivered')"+guard,tuple(params))
+            if current["action"] in ADMIN_POLICY_ACTIONS and changed.rowcount!=1:return None
         return self.snapshot(operation_id)
     def apply_result(self,agent_id:str,result:dict[str,Any]|None)->dict[str,Any]|None:
         if not isinstance(result,dict):return None

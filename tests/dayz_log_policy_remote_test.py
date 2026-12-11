@@ -239,6 +239,8 @@ def test_hybrid_negotiates_embedded_contract_without_helper(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT/"dashboard"))
     monkeypatch.syspath_prepend(str(ROOT/"dashboard/workers"))
     import hybrid_agent_worker as worker
+    import dayz_operation_client
+    monkeypatch.setattr(dayz_operation_client,"read_result",lambda **kwargs:None)
     ops=Mock()
     ops.command_for_agent.return_value=None
     monkeypatch.setattr(worker,"DayZManagementRepository",lambda backend:ops)
@@ -351,4 +353,159 @@ def test_uncertain_save_reconciliation(fixture,monkeypatch,receipt_mode):
         assert ops.apply_result(AGENT,actual)["persisted_status"]=="reconciled"
         assert ops.snapshot(sid)["result"]==evidence
         assert enqueue({**save,"expected":save["proposal_sha256"]})!=sid
+    finally:db.close()
+
+
+def test_policy_delivery_revalidates_assignment_and_deadline(fixture,monkeypatch):
+    import json,sqlite3
+    monkeypatch.syspath_prepend(str(ROOT/"database"))
+    monkeypatch.syspath_prepend(str(ROOT))
+    from dayz_management_repository import DayZManagementRepository
+    from dayz_management_schema import dayz_management_ddl
+    db=sqlite3.connect(":memory:");db.row_factory=sqlite3.Row
+    db.executescript("CREATE TABLE agents(id TEXT PRIMARY KEY,status TEXT);"
+                     "CREATE TABLE instances(id TEXT PRIMARY KEY,agent_id TEXT,game_id TEXT);"
+                     "CREATE TABLE agent_runtime_inventory(agent_id TEXT PRIMARY KEY,capabilities_json TEXT);"
+                     "INSERT INTO agents VALUES ('agent-a','active'),('agent-b','active');"
+                     "INSERT INTO instances VALUES ('fixture','agent-a','dayz');"+dayz_management_ddl("sqlite"))
+    db.execute("INSERT INTO agent_runtime_inventory VALUES (?,?)",(AGENT,json.dumps(CAP)));db.commit()
+    class Backend:
+        name="sqlite"
+        @contextmanager
+        def connect(self):yield db
+        @contextmanager
+        def transaction(self):
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                yield db
+    repo,_,record,_,send,_=fixture
+    ops=DayZManagementRepository(Backend())
+    try:
+        show=queue_policy(user=ADMIN,repo=repo,operations=ops,instance_id=ID,payload={"action":"show","instance_id":ID})["operation_id"]
+        assert ops.command_for_agent(AGENT,capabilities=CAP)["operation_id"]==show
+        db.execute("UPDATE instances SET agent_id='agent-b' WHERE id=?",(ID,));db.commit()
+        assert ops.mark_delivered(show) is None
+        assert ops.snapshot(show)["status"]=="queued"
+        db.execute("UPDATE instances SET agent_id=? WHERE id=?",(AGENT,ID));db.commit()
+        db.execute("UPDATE dayz_operations SET created_at='2020-01-01T00:00:00Z' WHERE operation_id=?",(show,));db.commit()
+        assert ops.mark_delivered(show) is None
+        checked=prepare_proposal(user=ADMIN,repo=repo,instance_id=ID)
+        payload={k:checked["proposal"][k] for k in ("instance_id","policy","investigation_holds")}
+        sid=queue_policy(user=ADMIN,repo=repo,operations=ops,instance_id=ID,payload={**payload,"action":"save","expected":"absent","confirm":ID,"proposal_sha256":checked["proposal_sha256"]})["operation_id"]
+        assert ops.command_for_agent(AGENT,capabilities=CAP)["operation_id"]==sid
+        db.execute("UPDATE dayz_operations SET scheduled_at='2020-01-01T00:00:00Z' WHERE operation_id=?",(sid,));db.commit()
+        assert ops.mark_delivered(sid) is None
+        assert ops.snapshot(sid)["status"]=="queued"
+    finally:db.close()
+
+
+def test_heartbeat_does_not_send_retired_policy(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT/"database"))
+    monkeypatch.syspath_prepend(str(ROOT/"dashboard"))
+    import agent_heartbeat_api as heartbeat
+    ops=Mock()
+    ops.command_for_agent.return_value={"operation_id":OID,"action":"log_policy_save"}
+    ops.mark_delivered.return_value=None
+    monkeypatch.setattr(heartbeat,"DayZManagementRepository",lambda backend:ops)
+    assert heartbeat._dayz_operation_exchange(AGENT,{"capabilities":CAP},backend=None)==(None,None)
+
+
+def test_hybrid_flushes_policy_receipt_without_redispatch(monkeypatch,tmp_path):
+    monkeypatch.syspath_prepend(str(ROOT/"database"))
+    monkeypatch.syspath_prepend(str(ROOT/"dashboard"))
+    monkeypatch.syspath_prepend(str(ROOT/"dashboard/workers"))
+    import hybrid_agent_worker as worker
+    import dayz_operation_client as client
+    monkeypatch.setattr(client,"RESULT_DIR",tmp_path/"outbox")
+    monkeypatch.setattr(client,"HISTORY_DIR",tmp_path/"history")
+    report={"operation_id":OID,"instance_id":ID,"action":"log_policy_save","status":"completed","result":{}}
+    client._write(client._result(OID),report)
+    client._write(client._history(OID),report)
+    ops=Mock()
+    ops.command_for_agent.return_value=None
+    ops.apply_result.return_value={"status":"completed"}
+    monkeypatch.setattr(worker,"DayZManagementRepository",lambda backend:ops)
+    monkeypatch.setattr(client,"handle_command",Mock(side_effect=AssertionError("must not redispatch")))
+    assert worker.process_hybrid_dayz_operation_cycle(None,ROOT,AGENT)=={"status":"idle"}
+    ops.apply_result.assert_called_once_with(AGENT,report)
+    assert not client._result(OID).exists() and client._history(OID).exists()
+    client.handle_command.assert_not_called()
+
+
+@pytest.mark.parametrize("transport",["standalone","hybrid"])
+def test_policy_integration_full_queue_and_outbox(transport,fixture,monkeypatch,tmp_path):
+    import json,sqlite3
+    monkeypatch.syspath_prepend(str(ROOT/"database"))
+    monkeypatch.syspath_prepend(str(ROOT/"dashboard"))
+    monkeypatch.syspath_prepend(str(ROOT/"dashboard/workers"))
+    from dayz_management_repository import DayZManagementRepository
+    from dayz_management_schema import dayz_management_ddl
+    import dayz_operation_client as client
+    import dayz_log_policy_remote as remote
+    import agent_heartbeat_api as heartbeat
+    import hybrid_agent_worker as worker
+    db=sqlite3.connect(":memory:");db.row_factory=sqlite3.Row
+    db.executescript("CREATE TABLE agents(id TEXT PRIMARY KEY,status TEXT);"
+                     "CREATE TABLE instances(id TEXT PRIMARY KEY,agent_id TEXT,game_id TEXT);"
+                     "CREATE TABLE agent_runtime_inventory(agent_id TEXT PRIMARY KEY,capabilities_json TEXT);"
+                     "INSERT INTO agents VALUES ('agent-a','active');"
+                     "INSERT INTO instances VALUES ('fixture','agent-a','dayz');"+dayz_management_ddl("sqlite"))
+    db.execute("INSERT INTO agent_runtime_inventory VALUES (?,?)",(AGENT,json.dumps(CAP)));db.commit()
+    class Backend:
+        name="sqlite"
+        def initialize(self):pass
+        @contextmanager
+        def connect(self):yield db
+        @contextmanager
+        def transaction(self):
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                yield db
+    backend=Backend();ops=DayZManagementRepository(backend)
+    repo,_,record,_,send,_=fixture
+    monkeypatch.setattr(client,"RESULT_DIR",tmp_path/"outbox")
+    monkeypatch.setattr(client,"HISTORY_DIR",tmp_path/"history")
+    monkeypatch.setattr(client,"get_instance",lambda iid:record)
+    monkeypatch.setattr(remote,"request_policy",send)
+    monkeypatch.setattr(worker,"_hybrid_agent_config",lambda *a,**k:{"agent_id":AGENT})
+    def enqueue(body):return queue_policy(user=ADMIN,repo=repo,operations=ops,instance_id=ID,payload=body)["operation_id"]
+    def cycle(oid):
+        if transport=="hybrid":
+            result=worker.process_hybrid_dayz_operation_cycle(backend,ROOT,AGENT)
+            assert result["operation_id"]==oid and result["status"]=="completed"
+        else:
+            command,_=heartbeat._dayz_operation_exchange(AGENT,{"capabilities":CAP},backend=backend)
+            assert command["operation_id"]==oid
+            result=client.handle_command({"agent_id":AGENT},command)
+            assert result["status"]=="completed"
+            _,ack=heartbeat._dayz_operation_exchange(AGENT,{"dayz_operation_result":client.read_result()},backend=backend,deliver_commands=False)
+            assert ack["status"]=="completed"
+            client.clear_result(oid)
+        assert client._history(oid).exists() and not client._result(oid).exists()
+        assert ops.snapshot(oid)["status"]=="completed"
+    try:
+        oid=enqueue({"action":"show","instance_id":ID});cycle(oid)
+        assert policy_status(user=ADMIN,repo=repo,operations=ops,instance_id=ID,action="show",operation_id=oid)["proposal_sha256"]=="absent"
+        proposal=prepare_proposal(user=ADMIN,repo=repo,instance_id=ID)
+        body={k:proposal["proposal"][k] for k in ("instance_id","policy","investigation_holds")}
+        sid=enqueue({**body,"action":"save","expected":"absent","confirm":ID,"proposal_sha256":proposal["proposal_sha256"]})
+        # Simulate a crash or failed acknowledgement after the actual handler
+        # persisted its receipt, then advance the delivery deadline in SQLite.
+        command=ops.command_for_agent(AGENT,capabilities=CAP);assert command["operation_id"]==sid
+        ops.mark_delivered(sid)
+        assert client.handle_command({"agent_id":AGENT},command)["status"]=="completed"
+        db.execute("UPDATE dayz_operations SET scheduled_at='2020-01-01T00:00:00Z' WHERE operation_id=?",(sid,));db.commit()
+        assert ops.command_for_agent(AGENT,capabilities=CAP) is None
+        if transport=="hybrid":
+            assert worker.process_hybrid_dayz_operation_cycle(backend,ROOT,AGENT)=={"status":"idle"}
+        else:
+            _,ack=heartbeat._dayz_operation_exchange(AGENT,{"dayz_operation_result":client.read_result()},backend=backend,deliver_commands=False)
+            assert ack["status"]=="completed"
+            client.clear_result(sid)
+        assert ops.snapshot(sid)["status"]=="completed"
+        assert not client._result(sid).exists() and client._history(sid).exists()
+        saved=policy_status(user=ADMIN,repo=repo,operations=ops,instance_id=ID,action="save",operation_id=sid)
+        assert saved["proposal_sha256"]==proposal["proposal_sha256"] and saved["execution_authorized"] is False
+        aid=enqueue({"action":"audit-show","instance_id":ID});cycle(aid)
+        assert policy_status(user=ADMIN,repo=repo,operations=ops,instance_id=ID,action="audit-show",operation_id=aid)["audit"] is None
     finally:db.close()

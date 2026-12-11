@@ -266,12 +266,12 @@ def handle_command(config:dict[str,Any],command:dict[str,Any])->dict[str,Any]:
         response={"operation_id":oid,"instance_id":iid or None,"action":action or None,"status":"failed","error":str(exc)[:2000],"generated_at":_now()}
         if isinstance(partial,dict):response["result"]={**partial,"restarted":False}
     _write(_history(oid),response);_write(_result(oid),response);return response
-def read_result():
+def read_result(*,actions=None):
     try:paths=sorted(RESULT_DIR.glob("*.json"))
     except OSError:paths=[]
     for path in paths:
         value=_read(path)
-        if value:return value
+        if value and (actions is None or value.get("action") in actions):return value
     return None
 def clear_result(operation_id):
     try:_result(operation_id).unlink()

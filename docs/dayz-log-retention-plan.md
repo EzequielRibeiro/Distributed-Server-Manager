@@ -334,3 +334,15 @@ observation and prior receipt, not a fabricated original save receipt. The
 and real systemd/socket acceptance remain required. For an unmatched or former
 Agent write, retain the block pending authenticated original evidence; do not
 force a new save. No new helper action, privilege or cleanup authorization.
+
+
+## Increment 18 — delivery recheck and Hybrid receipt recovery
+
+The policy delivery update now rechecks active status, current assignment and
+read/write deadline in its SQL predicate. Uncertain saves are not admitted.
+Both callers suppress a policy command if the delivery update did not succeed.
+The Hybrid worker flushes persisted policy receipts before selecting a command,
+including expired writes that are no longer redispatched. The receipt is removed
+only after acknowledgement; history remains. No additional privilege or
+distributed reassignment fence is implied. A crash before a receipt is durably
+recorded still requires reconciliation.
