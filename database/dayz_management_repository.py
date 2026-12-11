@@ -13,6 +13,9 @@ ADMIN_PREVIEW_ACTION="log_retention_preview"
 ADMIN_POLICY_ACTIONS={"log_policy_show","log_policy_save","log_policy_audit_show"}
 ADMIN_ACTIONS=ADMIN_POLICY_ACTIONS|{ADMIN_PREVIEW_ACTION}
 PREVIEW_TTL_SECONDS=300
+POLICY_READ_ACTIONS={"log_policy_show","log_policy_audit_show"}
+_POLICY_READ_SQL="('log_policy_show','log_policy_audit_show')"
+_CURRENT_ASSIGNMENT_SQL="EXISTS (SELECT 1 FROM instances i WHERE i.id=dayz_operations.instance_id AND i.agent_id=dayz_operations.agent_id AND LOWER(i.game_id)='dayz')"
 
 
 def _preview_cutoff():
@@ -41,6 +44,18 @@ class DayZManagementRepository:
             s=AlertSession(self.backend,connection)
             try:yield s
             finally:s.close()
+    def _retire_policy_reads(self,s,*,scope_column,scope_value):
+        # Read-only receipts may expire safely; never infer a failed write.
+        if scope_column not in {"instance_id","agent_id"}:raise ValueError("invalid policy read scope")
+        ph=self.dialect.placeholder;now=utc_timestamp()
+        base=f" WHERE {scope_column}={ph} AND action IN {_POLICY_READ_SQL} AND status IN ('queued','delivered')"
+        s.execute(f"UPDATE dayz_operations SET status='failed',last_error='policy_read_reassigned',completed_at={ph},updated_at={ph}"+base+" AND NOT "+_CURRENT_ASSIGNMENT_SQL,(now,now,scope_value))
+        s.execute(f"UPDATE dayz_operations SET status='failed',last_error='policy_read_expired',completed_at={ph},updated_at={ph}"+base+f" AND created_at<={ph}",(now,now,scope_value,_preview_cutoff()))
+
+    def refresh_admin_policy_reads(self,instance_id):
+        with self.session(transaction=True) as s:
+            self._retire_policy_reads(s,scope_column="instance_id",scope_value=instance_id)
+
     def enqueue(self,*,agent_id:str,instance_id:str,action:str,payload:dict[str,Any]|None=None,scheduled_at:Any|None=None,requested_by:str|None=None)->dict[str,Any]:
         agent_id=str(agent_id or "").strip();instance_id=str(instance_id or "").strip();action=str(action or "").strip().lower()
         if not agent_id or not instance_id:raise ValueError("agent_id and instance_id are required")
@@ -57,12 +72,15 @@ class DayZManagementRepository:
             if str(instance["agent_id"] or "")!=agent_id:raise PermissionError("Instance belongs to another Agent")
             if str(instance["game_id"] or "").lower()!="dayz":raise ValueError("DayZ operation requires a DayZ instance")
             if action in ADMIN_POLICY_ACTIONS:
+                self._retire_policy_reads(s,scope_column="instance_id",scope_value=instance_id)
                 # Never expire a potentially committed write as a proven failure.
                 pending=s.execute(f"SELECT * FROM dayz_operations WHERE instance_id={ph} AND action={ph} AND status IN ('queued','delivered') LIMIT 1"+lock_suffix,(instance_id,action)).fetchone()
                 if pending is not None:
                     existing=dict(pending)
                     if existing["agent_id"]==agent_id and json.loads(existing["payload_json"])==body:
                         return {"operation_id":existing["operation_id"],"status":existing["status"]}
+                    if existing["agent_id"]!=agent_id and action=="log_policy_save":
+                        raise DayZOperationConflict("previous Agent policy save is unconfirmed; administrative reconciliation required")
                     raise DayZOperationConflict("a different policy operation is already pending")
             if action == ADMIN_PREVIEW_ACTION:
                 # Expire only read-only previews, never lifecycle operations.
@@ -101,7 +119,8 @@ class DayZManagementRepository:
         ph=self.dialect.placeholder;now=utc_timestamp()
         with self.session(transaction=True) as s:
             s.execute(f"UPDATE dayz_operations SET status='failed',last_error='preview_expired',completed_at={ph},updated_at={ph} WHERE agent_id={ph} AND action={ph} AND status IN ('queued','delivered') AND created_at<={ph}",(now,now,str(agent_id),ADMIN_PREVIEW_ACTION,_preview_cutoff()))
-            row=s.execute("SELECT operation_id FROM dayz_operations "+f"WHERE agent_id={ph} AND status IN ('queued','delivered') AND scheduled_at<={ph} ORDER BY CASE WHEN action='log_retention_preview' THEN 1 ELSE 0 END,CASE WHEN action IN ('log_policy_show','log_policy_save','log_policy_audit_show') THEN 1 ELSE 0 END,scheduled_at,created_at LIMIT 1",(str(agent_id),now)).fetchone()
+            self._retire_policy_reads(s,scope_column="agent_id",scope_value=str(agent_id))
+            row=s.execute("SELECT operation_id FROM dayz_operations "+f"WHERE agent_id={ph} AND status IN ('queued','delivered') AND scheduled_at<={ph} AND (action NOT IN ('log_policy_show','log_policy_save','log_policy_audit_show') OR {_CURRENT_ASSIGNMENT_SQL}) ORDER BY CASE WHEN action='log_retention_preview' THEN 1 ELSE 0 END,CASE WHEN action IN ('log_policy_show','log_policy_save','log_policy_audit_show') THEN 1 ELSE 0 END,scheduled_at,created_at LIMIT 1",(str(agent_id),now)).fetchone()
         if row is None:return None
         state=self.snapshot(str(row["operation_id"]))
         return {k:state.get(k) for k in ("operation_id","agent_id","instance_id","action","scheduled_at","payload")}

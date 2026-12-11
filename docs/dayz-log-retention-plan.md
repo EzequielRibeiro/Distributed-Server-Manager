@@ -289,3 +289,17 @@ operations. UI buttons, capability negotiation, signed installation, actual
 systemd/HTTP/browser and Hybrid proof remain pending. No activation.
 
 The Controller instance Files panel exposes policy and audit requests, result retrieval and explicit dry-run save. Save requires a requested show receipt, a prepared proposal and exact instance confirmation plus a confirmation dialog. Historical result retrieval does not unlock save. A lost save response invalidates the observed revision. No provisioning or capability negotiation is performed by these controls.
+
+
+## Increment 15 — offline read expiry and reassignment
+
+Administrative show and audit-show requests expire after the existing 300-second
+read deadline, including when polled while the Agent is offline. Retire pending
+reads whose assigned Agent or game no longer matches the instance; late results
+cannot revive a retired read. Further policy delivery is restricted to the current
+assignment. A pending save from a previous Agent remains an unconfirmed write,
+blocks a new save and requires administrative reconciliation; reads on the new
+Agent remain available. This does not establish a distributed reassignment fence
+or prove that a previously dispatched write was not committed. No service or
+permissions are enabled; version negotiation and isolated systemd/Hybrid
+acceptance remain separate gates.

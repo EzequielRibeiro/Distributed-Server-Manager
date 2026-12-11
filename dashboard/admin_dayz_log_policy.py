@@ -202,6 +202,8 @@ def policy_status(*, user, repo, operations, instance_id, action, operation_id=N
     if action not in POLICY_ACTIONS:
         raise ValueError("invalid policy action")
     agent=str(context["agent_id"])
+    if action in {"show","audit-show"}:
+        operations.refresh_admin_policy_reads(instance_id)
     if operation_id:
         if not isinstance(operation_id,str) or not re.fullmatch(r"dayz-op-[0-9a-f]{32}",operation_id):
             raise ValueError("invalid operation ID")
@@ -216,7 +218,8 @@ def policy_status(*, user, repo, operations, instance_id, action, operation_id=N
     result={"status":row["status"],"action":action,"operation_id":operation_id,"execution_authorized":False}
     if row["status"]!="completed":
         if row["status"]=="failed":
-            result["message"]="Operação não confirmada. Consulte a política armazenada antes de repetir uma gravação."
+            result["message"]=("Consulta expirada ou instância reatribuída; solicite uma nova consulta." if row.get("last_error") in {"policy_read_expired","policy_read_reassigned"} else
+                               "Operação não confirmada. Consulte a política armazenada antes de repetir uma gravação.")
         return result
     envelope=row.get("result") or {}
     receipt=envelope.get("result")

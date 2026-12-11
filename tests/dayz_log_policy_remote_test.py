@@ -147,6 +147,37 @@ def test_sql_policy_queue(fixture):
         assert queue_policy(user=ADMIN,repo=repo,operations=ops,instance_id=ID,payload=save)["operation_id"]==sid
         with pytest.raises(DayZOperationConflict):
             queue_policy(user=ADMIN,repo=repo,operations=ops,instance_id=ID,payload={**save,"expected":"b"*64})
+
+        # A read-only operation on an offline Agent can expire and be requested
+        # again. Polling must never expire an unconfirmed save.
+        audit={"action":"audit-show","instance_id":ID}
+        aid=queue_policy(user=ADMIN,repo=repo,operations=ops,instance_id=ID,payload=audit)["operation_id"]
+        ops.mark_delivered(aid)
+        db.execute("UPDATE dayz_operations SET created_at=? WHERE operation_id=?",("2020-01-01T00:00:00Z",aid));db.commit()
+        assert policy_status(user=ADMIN,repo=repo,operations=ops,instance_id=ID,action="audit-show",operation_id=aid)["status"]=="failed"
+        assert ops.snapshot(aid)["last_error"]=="policy_read_expired"
+        assert ops.snapshot(sid)["status"]=="delivered"
+        aid2=queue_policy(user=ADMIN,repo=repo,operations=ops,instance_id=ID,payload=audit)["operation_id"]
+        assert aid2!=aid
+        # Reassignment invalidates old reads and suppresses further delivery
+        # of old saves; do not report an uncertain write as a failed write.
+        ops.mark_delivered(aid2)
+        db.execute("UPDATE instances SET agent_id='agent-b' WHERE id=?",(ID,));db.commit()
+        record["agent_id"]="agent-b"
+        assert ops.command_for_agent(AGENT) is None
+        assert ops.snapshot(aid2)["last_error"]=="policy_read_reassigned"
+        assert ops.snapshot(sid)["status"]=="delivered"
+        aid3=queue_policy(user=ADMIN,repo=repo,operations=ops,instance_id=ID,payload=audit)["operation_id"]
+        assert aid3!=aid2
+        assert ops.command_for_agent("agent-b")["operation_id"]==aid3
+        with pytest.raises(DayZOperationConflict,match="reconciliation"):
+            queue_policy(user=ADMIN,repo=repo,operations=ops,instance_id=ID,payload=save)
+        with pytest.raises(PermissionError):
+            policy_status(user=ADMIN,repo=repo,operations=ops,instance_id=ID,action="save",operation_id=sid)
+        # A late old read receipt cannot resurrect a retired operation.
+        ops.apply_result(AGENT,{"operation_id":aid2,"instance_id":ID,
+              "action":"log_policy_audit_show","status":"completed"})
+        assert ops.snapshot(aid2)["status"]=="failed"
     finally:db.close()
 
 
