@@ -32,6 +32,8 @@ os.environ.setdefault("CAPIVARA_GAME_DATA_ROOT", str(_HYBRID_STATE / "game-data"
 os.environ.setdefault("CAPIVARA_AGENT_CONFIG", str(_HYBRID_STATE / "agent.json"))
 os.environ.setdefault("CAPIVARA_AGENT_SERVICE", "dsm-dashboard-worker.service")
 
+from agents.common.client_latency_probe import start_probe
+from customer_latency_probe import METADATA_KEY, configured_probes
 from agent_instance_runtime_repository import AgentInstanceRuntimeRepository
 from dayz_management_repository import DayZManagementRepository
 from native_restart_repository import NativeRestartRepository
@@ -64,6 +66,8 @@ if _WORKER_MODULE_DIR not in sys.path:
     sys.path.insert(0, _WORKER_MODULE_DIR)
 from maintenance_hold_gate import tracked_operation
 from universal_event_repository import UniversalEventRepository
+
+_latency_probe = None
 
 INTERVAL_SECONDS = max(10, int(os.environ.get("DSM_HYBRID_HEARTBEAT_SECONDS", "30")))
 HYBRID_AGENT_LOG_MAX_BYTES = 262144
@@ -130,9 +134,12 @@ def _publish_hybrid_agent_logs(backend, root: Path, agent_id: str) -> int:
     from agent_heartbeat_api import _store_agent_metadata
 
     logs = _recent_hybrid_agent_logs(root)
-    if not logs:
-        return 0
-    _store_agent_metadata(agent_id, {"agent_logs": logs}, backend=backend)
+    payload = {"agent_logs": logs} if logs else {}
+    if agent_id in configured_probes():
+        probe = _latency_probe[1] if _latency_probe is not None and _latency_probe[0] == agent_id else None
+        payload[METADATA_KEY] = probe.url if probe else None
+    if payload:
+        _store_agent_metadata(agent_id, payload, backend=backend)
     return len(logs)
 
 
@@ -1111,7 +1118,26 @@ def tracked_heartbeat_cycle(root: Path = ROOT, *, backend=None) -> dict[str, Any
         return heartbeat_cycle(root, backend=backend)
 
 
+def _start_hybrid_latency_probe(root: Path):
+    identity = _read_shell_values(root / "config" / "agent.conf")
+    agent_id = identity.get("AGENT_ID", "").strip()
+    url = configured_probes().get(agent_id)
+    if identity.get("DSM_NODE_ROLE", "").strip().lower() != "hybrid" or not url:
+        return None
+    try:
+        config = _hybrid_agent_config(root, agent_id, optional=True)
+    except RuntimeError:
+        return None
+    settings = (config or {}).get("client_latency_probe")
+    if not isinstance(settings, dict) or settings.get("public_url") != url:
+        return None
+    server = start_probe(settings)
+    return (agent_id, server) if server is not None else None
+
+
 def run_forever(root: Path = ROOT) -> None:
+    global _latency_probe
+    _latency_probe = _start_hybrid_latency_probe(root)
     while True:
         try:
             result = tracked_heartbeat_cycle(root)

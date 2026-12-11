@@ -11,6 +11,8 @@ import threading
 from pathlib import Path
 from types import MethodType
 
+from customer_latency_probe import PROBE_PATH, configured_probes
+
 
 def _transport() -> tuple[str, str, int, str | None, str | None]:
     scheme = str(os.environ.get("DSM_WEB_SCHEME", "http") or "http").strip().lower()
@@ -132,13 +134,18 @@ def install_transport_security_headers(legacy, *, scheme: str) -> None:
     def end_headers(self):
         # Security headers belong to the final HTTP transport boundary rather
         # than authentication, static-file delivery, or individual routes.
+        connect = "'self'"
+        path = getattr(self, "path", "").split("?", 1)[0]
+        if path in {"/customer.html", "/customer-instance.html"} and configured_probes():
+            # Keep tenant-specific hostnames out of shared response headers.
+            connect += f" https://*:*{PROBE_PATH}"
         previous_send_header(
             self,
             "Content-Security-Policy",
             "default-src 'self'; "
             "script-src 'self'; "
             "style-src 'self' 'unsafe-inline'; "
-            "connect-src 'self'; "
+            f"connect-src {connect}; "
             "img-src 'self' data:; "
             "font-src 'self'; "
             "frame-ancestors 'none'; "

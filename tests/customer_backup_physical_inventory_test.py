@@ -90,7 +90,7 @@ class CustomerBackupPhysicalInventoryTest(unittest.TestCase):
         self.assertNotIn('getElementById("backup-list")', transfer)
         self.assertIn('id="backup-transfer-history"', transfer)
         self.assertIn('id="backup-list"', page)
-        self.assertIn('/customer-instance-v2.js?v=35', page)
+        self.assertIn('/customer-instance-v2.js?v=36', page)
         self.assertIn('/customer-backup-transfer.js?v=2', page)
         self.assertIn("Pelo menos", main)
         self.assertIn("Uso mínimo comprovado pelos backups", main)

@@ -10,6 +10,12 @@ from artifact_transfer_client import clear_result as clear_artifact_result
 from artifact_transfer_client import handle_command as handle_artifact_command,read_result as read_artifact_result
 from backup_client import apply_backup_commands,backup_state
 from broadcast_client import apply_broadcast_commands,broadcast_state
+# Shared modules are under agents/common in source and agent/common in packages.
+for common_dir in (RUNTIME_DIR.parent / "common", RUNTIME_DIR.parent.parent / "common"):
+    if common_dir.is_dir() and str(common_dir) not in sys.path:
+        sys.path.append(str(common_dir))
+from client_latency_probe import start_probe
+
 from capabilities import detect_capabilities
 from configuration_client import apply_configuration_commands,configuration_state
 from console_client import clear_result as clear_console_result
@@ -80,6 +86,8 @@ def _inventory(config):
  for key,reader in (("update_result",read_update_result),("provisioning_result",read_provisioning_result),("storage_pool_migration_result",read_storage_pool_migration_result),("game_data_result",read_game_data_result),("instance_result",read_instance_result),("native_restart_result",read_native_restart_result),("dayz_operation_result",read_dayz_operation_result),("console_result",read_console_result),("file_result",read_file_result),("resource_result",read_resource_result),("artifact_result",read_artifact_result),("doctor_result",read_doctor_result),("yarax_admin_result",read_yarax_admin_result)):
   value=reader()
   if value:payload[key]=value
+ if client_latency_probe is not None:
+     payload["client_latency_probe_v1"] = client_latency_probe.url
  return payload
 def enroll(config):
  token=str(config.get("pairing_token","")).strip()
@@ -130,9 +138,14 @@ def heartbeat(config):
   if state_key=="native_restart_state" and not state:state=result.get("dayz_native_restart_state") if isinstance(result.get("dayz_native_restart_state"),dict) else {}
   if str(state.get("status") or "").lower() in {"completed","failed"} and state.get(id_key):clear(str(state[id_key]))
  return result
+client_latency_probe = None
+
+
 def run_forever():
+ global client_latency_probe
  config=_load_config()
  if not config.get("credential_id") or not config.get("credential_secret"):config=enroll(config)
+ client_latency_probe = start_probe(config.get("client_latency_probe"))
  recover_interrupted_operations(config);start_console_stream(config);start_content_update_inventory(config,logger=lambda message:print(message,file=sys.stderr,flush=True));heartbeat_interval=max(10,int(config.get("heartbeat_interval_seconds",DEFAULT_HEARTBEAT_SECONDS)));reconcile_interval=max(5,int(config.get("reconcile_interval_seconds",DEFAULT_RECONCILE_SECONDS)));next_hb=next_rec=0.0
  while True:
   now=time.monotonic()

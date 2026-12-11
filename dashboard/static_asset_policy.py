@@ -139,6 +139,7 @@ CUSTOMER_STATIC_PATHS = frozenset({
     "/customer-email-change.js",
     "/customer-placement-selector.js",
     "/customer-placement-client.js",
+    "/client-latency-probe.js",
     "/runtime-selector.js",
     "/create-server-wizard.css",
     "/create-server-wizard.js",

@@ -60,7 +60,7 @@ def _record_placement_failure(backend, user, query) -> None:
         pass
 
 
-def dispatch_customer_placement_locations_get(path: str, *, user, backend, query=None):
+def dispatch_customer_placement_locations_get(path: str, *, user, backend, query=None, contract_for_runtime=None):
     if path != CUSTOMER_PLACEMENT_LOCATIONS_PATH:
         return None
     query = query or {}
@@ -71,6 +71,7 @@ def dispatch_customer_placement_locations_get(path: str, *, user, backend, query
             game_id=str((query.get("game") or [""])[0]).strip() or None,
             runtime_id=str((query.get("runtime") or [""])[0]).strip() or None,
             contract_id=str((query.get("contract") or [""])[0]).strip() or None,
+            contract_for_runtime=contract_for_runtime,
             client_latitude=_float_arg(query, "latitude"),
             client_longitude=_float_arg(query, "longitude"),
         )
@@ -94,7 +95,10 @@ def install_customer_placement_locations(legacy, authenticate) -> None:
             self.unauthorized(); return
         query = parse_qs(parsed.query)
         backend = _backend(legacy)
-        status, payload = dispatch_customer_placement_locations_get(parsed.path, user=user, backend=backend, query=query)
+        status, payload = dispatch_customer_placement_locations_get(
+            parsed.path, user=user, backend=backend, query=query,
+            contract_for_runtime=getattr(legacy, "customer_contract_for_runtime", None),
+        )
         if status >= 500:
             _record_placement_failure(backend, user, query)
         self.send_json(status, payload)

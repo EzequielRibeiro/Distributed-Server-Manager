@@ -16,6 +16,7 @@ from automation_repository import AutomationRepository
 from backup_repository import BackupRepository
 from configuration_repository import ConfigurationRepository
 from content_repository import ContentRepository
+from customer_latency_probe import METADATA_KEY, configured_probes, record_probe
 from native_restart_repository import NativeRestartRepository
 from dayz_management_repository import DayZManagementRepository
 from instance_file_repository import InstanceFileRepository
@@ -85,7 +86,7 @@ def _telemetry_from_heartbeat(body):
  return None
 def _store_agent_metadata(agent_id,body,*,backend):
  logs=body.get("agent_logs");safe_logs=[str(x).replace("\x00","")[:2000] for x in logs[-200:] if isinstance(x,str)] if isinstance(logs,list) else None;telemetry=_telemetry_from_heartbeat(body);instance_telemetry=body.get("instance_telemetry") if isinstance(body.get("instance_telemetry"),list) else None;console_state=body.get("instance_console_state") if isinstance(body.get("instance_console_state"),list) else None
- if safe_logs is None and telemetry is None and instance_telemetry is None and console_state is None:return
+ if safe_logs is None and telemetry is None and instance_telemetry is None and console_state is None and METADATA_KEY not in body:return
  dialect=dialect_for_backend(backend);ph=dialect.placeholder
  with backend.transaction() as c:
   s=AlertSession(backend,c)
@@ -100,6 +101,7 @@ def _store_agent_metadata(agent_id,body,*,backend):
     try:metadata=json.loads(str(raw))
     except Exception:metadata={}
    if not isinstance(metadata,dict):metadata={}
+   if METADATA_KEY in body:record_probe(agent_id,metadata,body[METADATA_KEY])
    if safe_logs is not None:metadata["recent_logs"]=safe_logs
    if telemetry is not None:metadata["telemetry"]=telemetry
    if instance_telemetry is not None:metadata["instance_telemetry"]=[dict(x) for x in instance_telemetry[-500:] if isinstance(x,dict)]
@@ -227,7 +229,8 @@ def record_agent_heartbeat(authenticated_agent_id,payload,*,backend,root=None):
  body=payload if isinstance(payload,dict) else {};claimed=str(body.get("agent_id") or agent_id).strip()
  if claimed!=agent_id:raise PermissionError("Agent identity mismatch")
  _validate_host_identity(agent_id,body,backend=backend)
- _store_agent_metadata(agent_id,body,backend=backend)
+ metadata_body={METADATA_KEY:None,**body} if agent_id in configured_probes() else body
+ _store_agent_metadata(agent_id,metadata_body,backend=backend)
  network=body.get("network") if isinstance(body.get("network"),dict) else {}
  observation=network.get("public_ipv4_observation") if isinstance(network.get("public_ipv4_observation"),dict) else {}
  if str(observation.get("status") or "")=="observed" and observation.get("public_ipv4"):
