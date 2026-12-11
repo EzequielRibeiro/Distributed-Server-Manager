@@ -20,11 +20,6 @@ for directory in (ROOT, ROOT / "dashboard", ROOT / "database"):
 
 from agents.common.client_latency_contract import PROBE_HEADER, PROBE_PATH, public_https_origin
 from agents.common.client_latency_probe import _Budget, create_probe, start_probe
-from backend import DatabaseConfig
-from backend_factory import create_backend
-from customer_latency_probe import METADATA_KEY, approved_probe, discover_probe, record_probe
-from customer_instance_workspace_service import CustomerInstanceWorkspaceService
-from tls_runtime import install_transport_security_headers
 
 AGENT = "agent-a"
 HOST = "probe-a.example.net"
@@ -67,6 +62,10 @@ class ProbeContractTest(unittest.TestCase):
         self.assertTrue(budget.allow("192.0.2.1"))
 
     def test_configuration_heartbeat_and_legacy_discovery(self):
+        from backend import DatabaseConfig
+        from backend_factory import create_backend
+        from customer_latency_probe import METADATA_KEY, approved_probe, discover_probe, record_probe
+
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {ENVIRONMENT: json.dumps({AGENT: URL})}):
             database = Path(temp) / "probe.db"
             backend = create_backend(DatabaseConfig(driver="sqlite", database=str(database)))
@@ -91,6 +90,8 @@ class ProbeContractTest(unittest.TestCase):
             self.assertEqual(metadata, {"instance_telemetry": [{"latency_ms": 4}]})
 
     def test_workspace_checks_instance_access_before_destination(self):
+        from customer_instance_workspace_service import CustomerInstanceWorkspaceService
+
         service = object.__new__(CustomerInstanceWorkspaceService)
         service.repo = Mock()
         service.repo.effective_permissions_for.return_value = set()
@@ -100,6 +101,7 @@ class ProbeContractTest(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "Hybrid worker uses Linux flock")
     def test_hybrid_only_advertises_its_bound_local_listener(self):
+        from customer_latency_probe import METADATA_KEY
         from dashboard.workers import hybrid_agent_worker as worker
 
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {ENVIRONMENT: json.dumps({AGENT: URL})}):
@@ -126,6 +128,8 @@ class ProbeContractTest(unittest.TestCase):
                 store.assert_called_once()
 
     def test_csp_scope_and_no_tenant_hostnames_in_headers(self):
+        from tls_runtime import install_transport_security_headers
+
         class Handler:
             def __init__(self, path):
                 self.path = path
@@ -210,7 +214,7 @@ class ProbeHttpsIntegrationTest(unittest.TestCase):
                     raw.sendall(b"GET / HTTP/1.1\r\n\r\n")
                     try:
                         data = raw.recv(512)
-                    except ConnectionResetError:
+                    except (ConnectionAbortedError, ConnectionResetError):
                         data = b""
                     self.assertNotIn(b"HTTP/", data)
             finally:
