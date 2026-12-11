@@ -441,6 +441,121 @@ def _emit(payload: Any, *, as_json: bool) -> None:
         print(_human_scalar(payload))
 
 
+def _owned_dayz_log_root(config: dict[str, Any], instance_id: str):
+    """Administrator-only, read-only view of the owned DayZ profiles directory."""
+    if os.geteuid() != 0:
+        raise PermissionError("local log diagnostics requires root (sudo cap)")
+    from instance_runtime import _owned
+
+    record = _owned(config, instance_id)
+    if str(record.get("game_id") or "").lower() != "dayz":
+        raise ValueError("log diagnostics currently supports DayZ on Linux")
+    state = Path(str(record.get("instance_state_root") or ""))
+    files = Path(str(record.get("files_root") or ""))
+    if not state.is_absolute() or state != files or state.is_symlink():
+        raise ValueError("DayZ private instance files root is missing or inconsistent")
+    return record, state
+
+
+def _instance_log_diagnostics(config: dict[str, Any], instance_id: str) -> dict[str, Any]:
+    from dayz_log_diagnostics import summarize_log_generation, preview_retention
+    import time
+
+    record, state = _owned_dayz_log_root(config, instance_id)
+    arguments = record.get("arguments")
+    if not isinstance(arguments, list):
+        arguments = []
+    now_ns = time.time_ns()
+    try:
+        summary = summarize_log_generation(state, now_ns=now_ns, startup_args=arguments)
+        preview = preview_retention(state, now_ns=now_ns)
+    except OSError as exc:
+        raise RuntimeError("DayZ profiles inventory unavailable") from exc
+    summary["flags_source"] = "configured_instance_record"
+    return {"instance_id": instance_id, "diagnostics": summary,
+            "retention": preview, "execution_authorized": False}
+
+
+def _instance_log_retention_preview(config: dict[str, Any], args) -> dict[str, Any]:
+    """Evaluate an explicit per-instance proposal, without granting closure or deletion."""
+    import hashlib
+    import time
+    from dayz_log_retention import DEFAULT_RETENTION, _policy
+    from dayz_log_diagnostics import preview_retention
+
+    _, state = _owned_dayz_log_root(config, args.instance_id)
+    overrides = {}
+    for kind, (days, count) in DEFAULT_RETENTION.items():
+        requested_days = getattr(args, kind + "_days", None)
+        requested_count = getattr(args, kind + "_count", None)
+        overrides[kind] = (days if requested_days is None else requested_days,
+                           count if requested_count is None else requested_count)
+    effective = _policy(overrides)
+    holds = args.hold
+    if len(holds) > 256 or any(
+        not name or name in {".", ".."} or "/" in name or "\\" in name
+        or len(name.encode("utf-8")) > 255 or any(ord(c) < 32 or ord(c) == 127 for c in name)
+        for name in holds
+    ):
+        raise ValueError("invalid investigation hold filename or count")
+    proposal = {
+        "instance_id": args.instance_id,
+        "policy": {kind: {"days": days, "count": count}
+                   for kind, (days, count) in sorted(effective.items())},
+        "investigation_holds": sorted(set(holds)),
+        "administrative_logs_protected": True,
+    }
+    digest = hashlib.sha256(json.dumps(proposal, ensure_ascii=True, sort_keys=True,
+                                       separators=(",", ":")).encode("ascii")).hexdigest()
+    try:
+        preview = preview_retention(state, now_ns=time.time_ns(), overrides=effective,
+                                    investigation_holds=proposal["investigation_holds"])
+    except OSError as exc:
+        raise RuntimeError("DayZ profiles inventory unavailable") from exc
+    return {**proposal, "proposal_sha256": digest, "retention": preview,
+            "policy_persisted": False, "closure_proven": False,
+            "execution_authorized": False}
+
+
+def _instance_log_policy(config: dict[str, Any], args) -> dict[str, Any]:
+    from dayz_log_policy_store import load_policy, save_policy, audit_policy
+    from dayz_log_diagnostics import preview_retention
+    import time
+
+    _, state = _owned_dayz_log_root(config, args.instance_id)
+    agent_id = str(config.get("agent_id") or "")
+    try:
+        if args.instance_action == "log-retention-audit":
+            from game_uptime_privileged_flock import exclusive_update_admission
+            from game_uptime_maintenance_hold import observe
+            # Never provision or repair a lock from scheduled maintenance.
+            with exclusive_update_admission(provision=False):
+                if observe()["active"] is not False:
+                    raise RuntimeError("retention audit blocked by maintenance hold")
+                return audit_policy(agent_id, args.instance_id, state, time.time_ns())
+        if args.instance_action == "log-retention-save":
+            if args.confirm != args.instance_id:
+                raise ValueError("confirmation must exactly match the instance ID")
+            receipt = _instance_log_retention_preview(config, args)
+            proposal = {key: receipt[key] for key in (
+                "instance_id", "policy", "investigation_holds", "administrative_logs_protected")}
+            stored = save_policy(agent_id, args.instance_id, proposal, args.expected, args.proposal_sha256)
+            return {**stored, "policy_persisted": True, "closure_proven": False,
+                    "retention": receipt["retention"]}
+        stored = load_policy(agent_id, args.instance_id)
+        if stored is None:
+            return {"instance_id": args.instance_id, "policy_persisted": False,
+                    "proposal_sha256": "absent", "execution_authorized": False}
+        proposal = stored["proposal"]
+        overrides = {kind: (values["days"], values["count"])
+                     for kind, values in proposal["policy"].items()}
+        preview = preview_retention(state, now_ns=time.time_ns(), overrides=overrides,
+                                    investigation_holds=proposal["investigation_holds"])
+        return {**stored, "policy_persisted": True, "closure_proven": False, "retention": preview}
+    except OSError as exc:
+        raise RuntimeError("administrative retention policy storage unavailable") from exc
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="cap", description="Capivara Linux Agent local CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -503,10 +618,28 @@ def _parser() -> argparse.ArgumentParser:
     instance_sub = instance.add_subparsers(dest="instance_action", required=True)
     instance_list = instance_sub.add_parser("list")
     instance_list.add_argument("--json", action="store_true", dest="as_json")
-    for name in ("status", "doctor"):
+    for name in ("status", "doctor", "log-diagnostics"):
         item = instance_sub.add_parser(name)
         item.add_argument("instance_id")
         item.add_argument("--json", action="store_true", dest="as_json")
+    for action in ("log-retention-preview", "log-retention-save"):
+        retention = instance_sub.add_parser(action)
+        retention.add_argument("instance_id")
+        retention.add_argument("--json", action="store_true", dest="as_json")
+        retention.add_argument("--hold", action="append", default=[], metavar="FILENAME",
+                               help="Protect this exact filename; repeat as needed")
+        for kind in ("log", "rpt", "adm", "mdmp"):
+            retention.add_argument("--" + kind + "-days", type=int)
+            if kind != "adm":
+                retention.add_argument("--" + kind + "-count", type=int)
+        if action == "log-retention-save":
+            retention.add_argument("--confirm", required=True)
+            retention.add_argument("--expected", required=True, help="Previous proposal SHA-256 or absent")
+            retention.add_argument("--proposal-sha256", required=True, help="Reviewed preview SHA-256")
+    for action in ("log-retention-show", "log-retention-audit"):
+        retention_show = instance_sub.add_parser(action)
+        retention_show.add_argument("instance_id")
+        retention_show.add_argument("--json", action="store_true", dest="as_json")
     recovery = instance_sub.add_parser("recover-serverpack")
     recovery.add_argument("instance_id")
     recovery.add_argument("--confirm", required=True, help="Repeat the exact instance ID")
@@ -582,6 +715,12 @@ def main(argv: list[str] | None = None) -> int:
                 payload = {"instances": local_instances(config)}
             elif args.instance_action == "status":
                 payload = instance_status(config, args.instance_id)
+            elif args.instance_action == "log-diagnostics":
+                payload = _instance_log_diagnostics(config, args.instance_id)
+            elif args.instance_action == "log-retention-preview":
+                payload = _instance_log_retention_preview(config, args)
+            elif args.instance_action in {"log-retention-save", "log-retention-show", "log-retention-audit"}:
+                payload = _instance_log_policy(config, args)
             elif args.instance_action == "recover-serverpack":
                 if os.geteuid() != 0:
                     raise PermissionError("local Server Pack recovery requires root (sudo cap)")
