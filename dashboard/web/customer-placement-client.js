@@ -76,8 +76,8 @@
     const stateName = String(item.state_name || "").trim();
     const stateText = stateName || stateCode;
     const geographyText = [countryText, stateText].filter(Boolean).join(" - ");
-    const latencyText = Number.isFinite(Number(latency))
-      ? `~${Math.round(Number(latency))} ms`
+    const latencyText = Number.isFinite(latency)
+      ? `Estimativa geográfica ~${Math.round(Number(latency))} ms`
       : "Latência indisponível";
     return [geographyText, latencyText, recommendationLabel(item)]
       .filter(Boolean)
@@ -99,6 +99,7 @@
         .filter(server => server && /^srv-[a-f0-9]{24}$/.test(String(server.ref || "")))
         .map(server => ({
           ref: String(server.ref),
+          probeUrl: server.client_latency_probe_url,
           label: String(server.label || "Servidor").slice(0, 128),
           country_code: String(server.country_code || item.country_code || "").toUpperCase(),
           country_name: String(server.country_name || item.country_name || ""),

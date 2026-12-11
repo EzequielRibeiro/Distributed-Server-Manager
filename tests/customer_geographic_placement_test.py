@@ -174,6 +174,51 @@ class CustomerGeographicPlacementTest(unittest.TestCase):
         self.assertEqual(by_region["us-east"]["availability"], "unavailable")
         self.assertFalse(by_region["us-east"]["recommended"])
 
+    def test_probe_discovery_requires_contract_runtime_and_eligible_agent(self):
+        calls = []
+
+        def choose(*args, **kwargs):
+            if kwargs["preferred_region_id"] == "us-east":
+                raise PlacementUnavailable(reason="requested_region_unavailable",
+                                           agents_evaluated=2, requested_region_id="us-east")
+            return _decision(*args, **kwargs)
+
+        def authorize(user, game, runtime, contract):
+            calls.append((user["scope_id"], game, runtime, contract))
+            if runtime != "dayz.stable":
+                raise PermissionError("runtime outside contract")
+
+        probe = "https://probe.example.net/.well-known/capivara-latency-v1"
+        with patch("customer_placement_locations.LocationRepository", _Repository), \
+             patch("customer_placement_locations.requirements_for_instance", return_value=PlacementRequirements()), \
+             patch("customer_placement_locations.choose_agent_for_instance", side_effect=choose), \
+             patch("customer_placement_locations.configured_probes", return_value={"secret-agent-sp": probe}), \
+             patch("customer_placement_locations.discover_probe", return_value=probe) as discover:
+            for runtime, expected in (("dayz.stable", probe), ("unentitled.runtime", None)):
+                status, payload = dispatch_customer_placement_locations_get(
+                    "/api/customer/placement/locations",
+                    user={"role": "customer", "scope_id": "CLI-000042"}, backend=object(),
+                    query={"game": ["dayz"], "runtime": [runtime], "contract": ["contract-1"]},
+                    contract_for_runtime=authorize,
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(payload["locations"][0]["servers"][0]["client_latency_probe_url"], expected)
+                self.assertEqual(payload["locations"][1]["servers"], [])
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(discover.call_count, 1)
+            self.assertEqual(discover.call_args.args[1], "secret-agent-sp")
+            def foreign_contract(session):
+                return None if "service_contracts" in session.sql else _Row(id=43, controller_id="controller-b", status="active")
+            with patch.object(_Session, "fetchone", foreign_contract):
+                status, _ = dispatch_customer_placement_locations_get(
+                    "/api/customer/placement/locations",
+                    user={"role": "customer", "scope_id": "CLI-000043"}, backend=object(),
+                    query={"game": ["dayz"], "runtime": ["dayz.stable"], "contract": ["contract-1"]},
+                    contract_for_runtime=authorize,
+                )
+                self.assertEqual(status, 403)
+                self.assertEqual(discover.call_count, 1)
+
     def test_non_customer_is_denied(self):
         with patch("customer_placement_locations.LocationRepository", _Repository):
             with self.assertRaises(PermissionError):

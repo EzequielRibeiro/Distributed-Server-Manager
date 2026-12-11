@@ -29,6 +29,7 @@
         placementRequestGeneration: 0,
         placementAbortController: null,
         placementLoading: false,
+        placementMeasurement: null,
         placementReady: false,
         regions: [],
         region: null,
@@ -323,6 +324,7 @@
         );
 
         state.placementLoading = true;
+        state.placementMeasurement = null;
         state.placementReady = false;
         state.regions = [];
         state.region = null;
@@ -347,6 +349,11 @@
             state.placementReady = state.regions.length > 0;
             renderRegions();
             updateSummary();
+            const probe = window.CapivaraClientLatency;
+            const measurement = probe ? await probe.recommend(state.regions, controller.signal).catch(() => null) : null;
+            if (!isCurrentRequest() || controller.signal.aborted || !measurement) return;
+            state.placementMeasurement = measurement;
+            renderRegions();
         } catch (error) {
             if (!isCurrentRequest()) return;
             state.placementLoading = false;
@@ -801,17 +808,25 @@
         countryName = countryName || server.country_name || region.country_name || region.name || code || "Localização";
         const stateName = String(server.state_name || server.state_code || region.state_name || region.state_code || "").trim();
         const latency = server.latency_ms ?? region.latency_ms;
-        const latencyText = latency !== null && latency !== undefined && Number.isFinite(Number(latency))
-            ? `Ping estimado ~${Math.round(Number(latency))} ms`
-            : "Ping indisponível";
-        // Only the best Agent in the globally recommended region has this badge.
-        const recommended = region.recommended === true && server.recommended === true;
+        const measured = state.placementMeasurement?.results.get(server.ref);
+        const latencyText = measured
+            ? `${Math.round(measured.value_ms)} ms medidos via HTTPS (${window.CapivaraClientLatency.timestamp(measured)})`
+            : Number.isFinite(latency)
+                ? `Estimativa geográfica ~${Math.round(latency)} ms`
+                : "Latência indisponível";
+        const recommended = serverRecommended(region, server);
         return [
             [countryFlag(code), countryName].filter(Boolean).join(" "),
             stateName,
             latencyText,
             recommended ? "(recomendado)" : "",
         ].filter(Boolean).join(" · ");
+    }
+
+    function serverRecommended(region, server) {
+        return state.placementMeasurement
+            ? server.ref === state.placementMeasurement.best
+            : region.recommended === true && server.recommended === true;
     }
 
     function renderRegions() {
@@ -824,16 +839,21 @@
                 options.push({
                     region, server,
                     label: serverLocationLabel(region, server),
-                    recommended: region.recommended === true && server.recommended === true,
+                    recommended: serverRecommended(region, server),
                 });
             }
         }
-        options.sort((a, b) =>
-            Number(b.recommended) - Number(a.recommended)
-            || (Number(a.server.latency_ms ?? a.region.latency_ms ?? Infinity)
-                - Number(b.server.latency_ms ?? b.region.latency_ms ?? Infinity))
-            || a.label.localeCompare(b.label, "pt-BR")
-        );
+        const measured = state.placementMeasurement?.results;
+        options.sort((a, b) => {
+            const first = measured?.get(a.server.ref);
+            const second = measured?.get(b.server.ref);
+            return Number(b.recommended) - Number(a.recommended)
+                || Number(Boolean(second)) - Number(Boolean(first))
+                || (first && second ? first.value_ms - second.value_ms
+                    : (a.server.latency_ms ?? a.region.latency_ms ?? Infinity)
+                        - (b.server.latency_ms ?? b.region.latency_ms ?? Infinity))
+                || a.label.localeCompare(b.label, "pt-BR");
+        });
         for (const item of options) {
             el.region.append(new Option(item.label, item.server.ref));
         }
@@ -847,7 +867,9 @@
         el.regionHelp.textContent = state.placementLoading
             ? "Verificando a compatibilidade dos Agents com o jogo."
             : options.length
-                ? "Cada opção indica país, estado e ping estimado do servidor. Não é uma medição real de rede."
+                ? measured
+                    ? `Recomendação entre ${measured.size} de ${options.length} servidores com resposta HTTPS medida. A medição inclui sobrecarga do protocolo e do servidor e é distinta do ping nativo do jogo. As demais opções usam estimativa geográfica quando disponível.`
+                    : "Recomendação sem medição HTTPS disponível. Os tempos exibidos são estimativas geográficas."
                 : state.regions.length
                     ? "O Controller escolherá automaticamente o Agent disponível na região selecionada."
                     : "Nenhum servidor elegível está disponível para este runtime.";
