@@ -47,6 +47,8 @@ class ContentProviderCapabilitiesAdvertisementTest(unittest.TestCase):
             capabilities = module.detect_capabilities()
         self.assertNotIn("steam", capabilities["content_providers"])
         self.assertNotIn("steam-workshop", capabilities["content_providers"])
+        self.assertEqual(capabilities["dayz_log_policy_contract"], 1)
+        self.assertIs(type(capabilities["dayz_log_policy_contract"]), int)
 
         with patch.object(module, "_steamcmd_status", return_value=ready), patch.object(
             module, "_java_status", return_value={"functional": False}
@@ -66,6 +68,7 @@ class ContentProviderCapabilitiesAdvertisementTest(unittest.TestCase):
             capabilities = module.detect_capabilities()
         self.assertNotIn("steam", capabilities["content_providers"])
         self.assertNotIn("steam-workshop", capabilities["content_providers"])
+        self.assertNotIn("dayz_log_policy_contract", capabilities)
 
         with patch.object(module, "_java_status", return_value={"functional": False}), patch.object(
             module, "_managed_steamcmd"

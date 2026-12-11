@@ -9,6 +9,19 @@ on:
     paths:
       - 'release/RELEASE_TRIGGER'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Select normal publisher verification or a private candidate package.
+        type: choice
+        required: true
+        default: verify-publisher
+        options:
+          - verify-publisher
+          - private-candidate
+      package_commit:
+        description: Exact package-only commit from the reviewed private-candidate allowlist.
+        type: string
+        required: false
 
 permissions:
   contents: write
@@ -16,9 +29,362 @@ permissions:
   attestations: write
 
 jobs:
+  private_candidate_reference:
+    name: Build independent private candidate reference without credentials
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode == 'private-candidate'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      reference_sha256: ${{ steps.reference.outputs.sha256 }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout trusted main workflow and allowlist
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out the allowlisted immutable package revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.package_commit }}
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build reference packages without credentials
+        env:
+          PACKAGE_COMMIT: ${{ inputs.package_commit }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          CANDIDATE="${GITHUB_WORKSPACE}/candidate"
+          DIST="${RUNNER_TEMP}/dsm-private-reference-dist"
+          mkdir -m 0700 -p "${DIST}"
+          VERSION=$(git -C "${CANDIDATE}" show "${PACKAGE_COMMIT}:version" | tr -d '\r\n')
+          bash "${CANDIDATE}/release/build_release.sh" "${PACKAGE_COMMIT}" "${DIST}"
+          python3 "${CANDIDATE}/release/legacy_updater_bridge.py" "${DIST}/capivara-dsm-${VERSION}.tar.gz"
+          bash "${CANDIDATE}/release/build_agent_package.sh" "${PACKAGE_COMMIT}" "${DIST}"
+          python3 release/private_candidate_signing.py create-reference \
+            --repo "${CANDIDATE}" \
+            --allowlist "${GITHUB_WORKSPACE}/release/private-candidate-allowlist.json" \
+            --package-commit "${PACKAGE_COMMIT}" \
+            --dist "${DIST}" --output "${RUNNER_TEMP}/private-candidate-build-reference.json"
+          rm -rf -- "${DIST}"
+
+      - name: Hash reference in a fresh trusted step
+        id: reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          REFERENCE="${RUNNER_TEMP}/private-candidate-build-reference.json"
+          DIGEST=$(sha256sum "${REFERENCE}" | cut -d' ' -f1)
+          printf 'sha256=%s\n' "${DIGEST}" >>"${GITHUB_OUTPUT}"
+
+      - name: Upload independent build reference
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dsm-private-reference-${{ inputs.package_commit }}
+          path: ${{ runner.temp }}/private-candidate-build-reference.json
+          if-no-files-found: error
+          retention-days: 1
+
+  private_candidate_build:
+    name: Build allowlisted private candidate without signing credentials
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode == 'private-candidate'
+    needs: private_candidate_reference
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout trusted main workflow and allowlist
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install age for recipient-only artifact transport
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends age
+
+      - name: Check out the allowlisted immutable package revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.package_commit }}
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch and validate the immutable candidate revision
+        id: identity
+        env:
+          PACKAGE_COMMIT: ${{ inputs.package_commit }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "${PACKAGE_COMMIT}" =~ ^[0-9a-f]{40}$ ]] || { echo 'Invalid package commit.' >&2; exit 2; }
+          python3 - "${PACKAGE_COMMIT}" <<'PY'
+          import json, re, sys
+          from pathlib import Path
+          value = sys.argv[1]
+          data = json.loads(Path('release/private-candidate-allowlist.json').read_text())
+          rows = [row for row in data.get('candidates', []) if row.get('package_commit') == value]
+          if data.get('kind') != 'CapivaraPrivateCandidateAllowlist' or data.get('schema_version') != 1 or len(rows) != 1:
+              raise SystemExit('package commit is not allowlisted on main')
+          source = rows[0].get('approved_source_commit', '')
+          if not re.fullmatch(r'[0-9a-f]{40}', source):
+              raise SystemExit('allowlisted source commit is invalid')
+          print(source)
+          PY
+          python3 release/private_candidate_signing.py validate-commit \
+            --repo "${GITHUB_WORKSPACE}/candidate" \
+            --allowlist "${GITHUB_WORKSPACE}/release/private-candidate-allowlist.json" \
+            --package-commit "${PACKAGE_COMMIT}"
+          VERSION=$(git -C "${GITHUB_WORKSPACE}/candidate" show "${PACKAGE_COMMIT}:version" | tr -d '\r\n')
+          printf 'package_commit=%s\nversion=%s\n' "${PACKAGE_COMMIT}" "${VERSION}" >>"${GITHUB_OUTPUT}"
+
+      - name: Download independent reference from its separate runner
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dsm-private-reference-${{ inputs.package_commit }}
+          path: ${{ runner.temp }}/dsm-private-reference
+
+      - name: Build primary packages and match the independent reference
+        env:
+          PACKAGE_COMMIT: ${{ inputs.package_commit }}
+          AGE_RECIPIENT: ${{ vars.CAPIVARA_DSM_PRIVATE_CANDIDATE_ARTIFACT_AGE_RECIPIENT }}
+          REFERENCE_SHA256: ${{ needs.private_candidate_reference.outputs.reference_sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          CANDIDATE="${GITHUB_WORKSPACE}/candidate"
+          DIST="${RUNNER_TEMP}/dsm-private-dist"
+          REFERENCE="${RUNNER_TEMP}/dsm-private-reference/private-candidate-build-reference.json"
+          mkdir -m 0700 -p "${DIST}"
+          ACTUAL_REFERENCE_SHA256=$(sha256sum "${REFERENCE}" | cut -d' ' -f1)
+          [[ -n "${REFERENCE_SHA256}" && "${ACTUAL_REFERENCE_SHA256}" == "${REFERENCE_SHA256}" ]] || {
+            echo 'Reference artifact does not match the independent reference job output.' >&2; exit 2;
+          }
+          cp -- "${REFERENCE}" "${DIST}/private-candidate-build-reference.json"
+          VERSION=$(git -C "${CANDIDATE}" show "${PACKAGE_COMMIT}:version" | tr -d '\r\n')
+          bash "${CANDIDATE}/release/build_release.sh" "${PACKAGE_COMMIT}" "${DIST}"
+          python3 "${CANDIDATE}/release/legacy_updater_bridge.py" "${DIST}/capivara-dsm-${VERSION}.tar.gz"
+          bash "${CANDIDATE}/release/build_agent_package.sh" "${PACKAGE_COMMIT}" "${DIST}"
+          python3 "${GITHUB_WORKSPACE}/release/private_candidate_signing.py" verify-packages \
+            --repo "${CANDIDATE}" \
+            --allowlist "${GITHUB_WORKSPACE}/release/private-candidate-allowlist.json" \
+            --package-commit "${PACKAGE_COMMIT}" --dist "${DIST}"
+          [[ "${AGE_RECIPIENT}" == age1* ]] || { echo 'Private artifact recipient is not configured.' >&2; exit 2; }
+          BUNDLE="${RUNNER_TEMP}/dsm-private-unsigned.tar.gz"
+          python3 "${GITHUB_WORKSPACE}/release/private_candidate_signing.py" bundle \
+            --dist "${DIST}" --output "${BUNDLE}" --version "${VERSION}"
+          age -r "${AGE_RECIPIENT}" -o "${BUNDLE}.age" "${BUNDLE}"
+          (cd "${RUNNER_TEMP}" && sha256sum "$(basename "${BUNDLE}").age" >"$(basename "${BUNDLE}").age.sha256")
+          rm -rf -- "${DIST}" "${BUNDLE}"
+
+      - name: Store unsigned build for the isolated signer job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dsm-private-unsigned-${{ inputs.package_commit }}
+          path: |
+            ${{ runner.temp }}/dsm-private-unsigned.tar.gz.age
+            ${{ runner.temp }}/dsm-private-unsigned.tar.gz.age.sha256
+          if-no-files-found: error
+          retention-days: 1
+
+  private_candidate_sign:
+    name: Sign verified private candidate in protected environment
+    needs: [private_candidate_reference, private_candidate_build]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode == 'private-candidate'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment:
+      name: dsm-private-release-signing
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout trusted signer and main allowlist
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install age for recipient-only artifact transport
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends age
+
+      - name: Check out the allowlisted immutable package revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.package_commit }}
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch and independently validate the allowlisted candidate
+        id: identity
+        env:
+          PACKAGE_COMMIT: ${{ inputs.package_commit }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "${PACKAGE_COMMIT}" =~ ^[0-9a-f]{40}$ ]] || { echo 'Invalid package commit.' >&2; exit 2; }
+          python3 - "${PACKAGE_COMMIT}" <<'PY'
+          import json, re, sys
+          from pathlib import Path
+          value = sys.argv[1]
+          data = json.loads(Path('release/private-candidate-allowlist.json').read_text())
+          rows = [row for row in data.get('candidates', []) if row.get('package_commit') == value]
+          if data.get('kind') != 'CapivaraPrivateCandidateAllowlist' or data.get('schema_version') != 1 or len(rows) != 1:
+              raise SystemExit('package commit is not allowlisted on main')
+          source = rows[0].get('approved_source_commit', '')
+          if not re.fullmatch(r'[0-9a-f]{40}', source):
+              raise SystemExit('allowlisted source commit is invalid')
+          print(source)
+          PY
+          python3 release/private_candidate_signing.py validate-commit \
+            --repo "${GITHUB_WORKSPACE}/candidate" \
+            --allowlist "${GITHUB_WORKSPACE}/release/private-candidate-allowlist.json" \
+            --package-commit "${PACKAGE_COMMIT}"
+          VERSION=$(git -C "${GITHUB_WORKSPACE}/candidate" show "${PACKAGE_COMMIT}:version" | tr -d '\r\n')
+          [[ "${VERSION}" =~ ^2\.0\.133-rc\.[1-9][0-9]*$ ]] || { echo 'Invalid validated candidate version.' >&2; exit 2; }
+          printf 'version=%s\n' "${VERSION}" >>"${GITHUB_OUTPUT}"
+
+      - name: Download independent reference from its separate runner
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dsm-private-reference-${{ inputs.package_commit }}
+          path: ${{ runner.temp }}/dsm-private-reference
+
+      - name: Verify reference artifact against independent job output
+        env:
+          REFERENCE_SHA256: ${{ needs.private_candidate_reference.outputs.reference_sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          REFERENCE="${RUNNER_TEMP}/dsm-private-reference/private-candidate-build-reference.json"
+          ACTUAL=$(sha256sum "${REFERENCE}" | cut -d' ' -f1)
+          [[ -n "${REFERENCE_SHA256}" && "${ACTUAL}" == "${REFERENCE_SHA256}" ]] || {
+            echo 'Reference artifact does not match the independent reference job output.' >&2; exit 2;
+          }
+
+      - name: Download unsigned packages from the isolated build job
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dsm-private-unsigned-${{ inputs.package_commit }}
+          path: ${{ runner.temp }}/dsm-private-incoming
+
+      - name: Decrypt recipient-bound build artifact after environment approval
+        env:
+          VERSION: ${{ steps.identity.outputs.version }}
+          AGE_RECIPIENT: ${{ vars.CAPIVARA_DSM_PRIVATE_CANDIDATE_ARTIFACT_AGE_RECIPIENT }}
+          AGE_IDENTITY: ${{ secrets.CAPIVARA_DSM_PRIVATE_CANDIDATE_ARTIFACT_AGE_IDENTITY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "${AGE_RECIPIENT}" == age1* && -n "${AGE_IDENTITY}" ]] || { echo 'Private artifact decryption is not configured.' >&2; exit 2; }
+          INCOMING="${RUNNER_TEMP}/dsm-private-incoming/dsm-private-unsigned.tar.gz.age"
+          (cd "$(dirname "${INCOMING}")" && sha256sum -c "$(basename "${INCOMING}").sha256")
+          IDENTITY_FILE="${RUNNER_TEMP}/dsm-private-recipient.age"
+          BUNDLE="${RUNNER_TEMP}/dsm-private-unsigned.tar.gz"
+          (umask 077; printf '%s\n' "${AGE_IDENTITY}" >"${IDENTITY_FILE}")
+          unset AGE_IDENTITY
+          trap 'rm -f -- "${IDENTITY_FILE}"' EXIT HUP INT TERM
+          test "$(age-keygen -y "${IDENTITY_FILE}")" = "${AGE_RECIPIENT}"
+          age -d -i "${IDENTITY_FILE}" -o "${BUNDLE}" "${INCOMING}"
+          mkdir -m 0700 -p "${RUNNER_TEMP}/dsm-private-dist"
+          python3 release/private_candidate_signing.py unbundle \
+            --bundle "${BUNDLE}" --dist "${RUNNER_TEMP}/dsm-private-dist" \
+            --version "${VERSION}"
+          rm -f -- "${BUNDLE}" "${INCOMING}" "${INCOMING}.sha256"
+
+      - name: Confirm the encrypted handoff retained the independent reference
+        env:
+          REFERENCE_SHA256: ${{ needs.private_candidate_reference.outputs.reference_sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          REFERENCE="${RUNNER_TEMP}/dsm-private-dist/private-candidate-build-reference.json"
+          ACTUAL=$(sha256sum "${REFERENCE}" | cut -d' ' -f1)
+          [[ -n "${REFERENCE_SHA256}" && "${ACTUAL}" == "${REFERENCE_SHA256}" ]] || {
+            echo 'Unsigned package handoff does not contain the independently anchored reference.' >&2; exit 2;
+          }
+
+      - name: Revalidate manifests and checksums before signing
+        env:
+          PACKAGE_COMMIT: ${{ inputs.package_commit }}
+        run: |
+          set -euo pipefail
+          python3 release/private_candidate_signing.py verify-packages \
+            --repo "${GITHUB_WORKSPACE}/candidate" \
+            --allowlist "${GITHUB_WORKSPACE}/release/private-candidate-allowlist.json" \
+            --package-commit "${PACKAGE_COMMIT}" \
+            --dist "${RUNNER_TEMP}/dsm-private-dist"
+
+      - name: Sign Controller and Agent provenance with the enrolled DSM key
+        env:
+          PACKAGE_COMMIT: ${{ inputs.package_commit }}
+          CAPIVARA_SIGNING_KEY_SHA256: ${{ vars.CAPIVARA_DSM_PRIVATE_CANDIDATE_PUBLIC_KEY_SHA256 }}
+          CAPIVARA_SIGNING_KEY_PEM: ${{ secrets.CAPIVARA_DSM_PRIVATE_CANDIDATE_SIGNING_PRIVATE_KEY_PEM }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -n "${CAPIVARA_SIGNING_KEY_PEM:-}" ]] || { echo 'DSM publisher key is not enrolled.' >&2; exit 2; }
+          KEY_FILE="${RUNNER_TEMP}/dsm-private-candidate-publisher.pem"
+          (umask 077; printf '%s\n' "${CAPIVARA_SIGNING_KEY_PEM}" >"${KEY_FILE}")
+          unset CAPIVARA_SIGNING_KEY_PEM
+          trap 'rm -f -- "${KEY_FILE}"' EXIT HUP INT TERM
+          cd "${GITHUB_WORKSPACE}"
+          python3 -m release.private_candidate_signing sign \
+            --repo "${GITHUB_WORKSPACE}/candidate" \
+            --allowlist "${GITHUB_WORKSPACE}/release/private-candidate-allowlist.json" \
+            --package-commit "${PACKAGE_COMMIT}" \
+            --dist "${RUNNER_TEMP}/dsm-private-dist" \
+            --private-key "${KEY_FILE}" \
+            --public-key-sha256 "${CAPIVARA_SIGNING_KEY_SHA256}"
+
+      - name: Store signed private candidate artifacts
+        env:
+          VERSION: ${{ steps.identity.outputs.version }}
+          AGE_RECIPIENT: ${{ vars.CAPIVARA_DSM_PRIVATE_CANDIDATE_ARTIFACT_AGE_RECIPIENT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "${AGE_RECIPIENT}" == age1* ]] || { echo 'Private artifact recipient is not configured.' >&2; exit 2; }
+          BUNDLE="${RUNNER_TEMP}/dsm-private-signed.tar.gz"
+          python3 release/private_candidate_signing.py bundle \
+            --dist "${RUNNER_TEMP}/dsm-private-dist" --output "${BUNDLE}" \
+            --version "${VERSION}" --signed
+          age -r "${AGE_RECIPIENT}" -o "${BUNDLE}.age" "${BUNDLE}"
+          (cd "${RUNNER_TEMP}" && sha256sum "$(basename "${BUNDLE}").age" >"$(basename "${BUNDLE}").age.sha256")
+          rm -rf -- "${RUNNER_TEMP}/dsm-private-dist" "${BUNDLE}"
+
+      - name: Upload encrypted signed private candidate artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: capivara-private-homologation-${{ inputs.package_commit }}
+          path: |
+            ${{ runner.temp }}/dsm-private-signed.tar.gz.age
+            ${{ runner.temp }}/dsm-private-signed.tar.gz.age.sha256
+          if-no-files-found: error
+          retention-days: 7
+
   verify_publisher:
     # Manual, read-only verification on the reviewed default branch.
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode == 'verify-publisher'
     permissions:
       contents: read
     runs-on: ubuntu-latest

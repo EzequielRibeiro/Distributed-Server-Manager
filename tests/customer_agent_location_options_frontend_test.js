@@ -77,9 +77,9 @@ const choices = select.options;
 assert.equal(choices.length, 4, "three eligible Agents must have three separate select options");
 assert.equal(choices[0].value, "");
 assert.equal(new Set(choices.slice(1).map(x => x.value)).size, 3);
-assert.match(choices[1].text, /🇧🇷 Brasil.*São Paulo.*Ping estimado ~10 ms.*\(recomendado\)/);
-assert.match(choices[2].text, /🇧🇷 Brasil.*São Paulo.*Ping estimado ~22 ms/);
-assert.match(choices[3].text, /🇺🇸 Estados Unidos.*Massachusetts.*Ping estimado ~103 ms/);
+assert.match(choices[1].text, /🇧🇷 Brasil.*São Paulo.*Estimativa geográfica ~10 ms.*\(recomendado\)/);
+assert.match(choices[2].text, /🇧🇷 Brasil.*São Paulo.*Estimativa geográfica ~22 ms/);
+assert.match(choices[3].text, /🇺🇸 Estados Unidos.*Massachusetts.*Estimativa geográfica ~103 ms/);
 assert.equal(choices.filter(item => item.text.includes("(recomendado)")).length, 1);
 assert.ok(choices.slice(1).every(item => !/(Agent Horizon|Agent Secundário|Vps)/.test(item.text)),
   "Agent administrative names must never appear in customer location labels");
@@ -90,4 +90,17 @@ select.listeners.change();
 assert.equal(selector.state.region.id, "us-ma");
 assert.equal(selector.state.serverRef, usRef);
 assert.equal(selector.state.allowCrossRegion, false);
+context.window.CapivaraClientLatency = {timestamp: () => "12:00:00"};
+selector.state.placementMeasurement = {
+  best: brRef2, results: new Map([
+    [brRef2, {value_ms: 17}],
+    [usRef, {value_ms: 54}],
+  ]),
+};
+selector.renderRegions();
+assert.equal(select.value, usRef, "an updated recommendation cannot change the user's selection");
+assert.match(select.options[1].text, /17 ms medidos via HTTPS.*recomendado/);
+assert.match(select.options[2].text, /54 ms medidos via HTTPS/);
+assert.match(select.options[3].text, /Estimativa geográfica ~10 ms/);
+assert.match(elements.get("runtime-region-help").textContent, /2 de 3 servidores/);
 console.log("individual Agent locations in mobile select: OK");

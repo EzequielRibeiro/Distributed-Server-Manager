@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - 'agents/windows/**'
+      - 'agents/common/client_latency*.py'
+      - 'tests/customer_client_latency_test.py'
       - 'database/instance_storage_pool_migration_repository.py'
       - 'database/storage_pool_placement.py'
       - 'dashboard/agent_heartbeat_api.py'
@@ -21,6 +23,8 @@ on:
     branches: [main]
     paths:
       - 'agents/windows/**'
+      - 'agents/common/client_latency*.py'
+      - 'tests/customer_client_latency_test.py'
       - 'database/instance_storage_pool_migration_repository.py'
       - 'database/storage_pool_placement.py'
       - 'dashboard/agent_heartbeat_api.py'
@@ -126,6 +130,17 @@ jobs:
           python -m unittest tests/windows_agent_gui_test.py
           python -m unittest tests/windows_console_stream_test.py
           python -m unittest tests/windows_console_state_test.py
+      - name: Validate HTTPS probe on Windows
+        shell: pwsh
+        run: |
+          $output = python -m unittest -v tests.customer_client_latency_test.ProbeHttpsIntegrationTest 2>&1
+          $code = $LASTEXITCODE
+          $output | Write-Output
+          if ($code -ne 0) {
+            $details = ($output -join "`n").Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A')
+            Write-Output "::error::$details"
+            exit $code
+          }
       - name: Validate Windows package and protocol natively
         shell: pwsh
         run: python -m unittest tests/phase19_windows_agent_test.py

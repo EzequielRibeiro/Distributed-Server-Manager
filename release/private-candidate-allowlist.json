@@ -1,0 +1,222 @@
+{
+  "schema_version": 1,
+  "kind": "CapivaraPrivateCandidateAllowlist",
+  "candidates": [
+    {
+      "version": "2.0.133-rc.15",
+      "package_commit": "19f951ec4af5eae981c7a47f0c16d4adbe84d857",
+      "approved_source_commit": "8ab50248ef01c91b15d35f22addd48da746decb2",
+      "approved_source_tree": "b6df57725e582f3d26e8f784acb40553f70bcae0",
+      "packaging_only_paths": [
+        "version",
+        "release/readiness-v2.json",
+        "release/RELEASE_NOTES_2.0.133-rc.15.md",
+        "release/private-candidate-source-map.json"
+      ]
+    },
+    {
+      "version": "2.0.133-rc.16",
+      "package_commit": "aa5aba6796b2943a4d3ec77c1b1d7ba57117cd69",
+      "approved_source_commit": "0baff1b981747f90135be56fa10e7c0a9867e817",
+      "approved_source_tree": "c985748a3beb527ed2e8f4d0113d165c8d0e6911",
+      "packaging_only_paths": [
+        "version",
+        "release/readiness-v2.json",
+        "release/RELEASE_NOTES_2.0.133-rc.16.md",
+        "release/private-candidate-source-map.json"
+      ]
+    },
+    {
+      "version": "2.0.133-rc.17",
+      "package_commit": "1be6455598f9aaf6e4236574d85a3539d41089b9",
+      "approved_source_commit": "fb9221e84caf455ceba0f12e6b44111b99b3d093",
+      "approved_source_tree": "789ef6cdb1154dccd40e2d4003b767862e9b3bb2",
+      "packaging_only_paths": [
+        "version",
+        "release/readiness-v2.json",
+        "release/RELEASE_NOTES_2.0.133-rc.17.md",
+        "release/private-candidate-source-map.json"
+      ]
+    },
+    {
+      "version": "2.0.133-rc.18",
+      "package_commit": "5c2f188cc23b263005cad8490dadb058d7078540",
+      "approved_source_commit": "0d881f458bfd4160805575afee46be4cd4466bf5",
+      "approved_source_tree": "47988ff49c432dad0b8c3fcc4dd3fbbdf7205a23",
+      "packaging_only_paths": [
+        "version",
+        "release/readiness-v2.json",
+        "release/RELEASE_NOTES_2.0.133-rc.18.md",
+        "release/private-candidate-source-map.json"
+      ]
+    },
+    {
+      "version": "2.0.133-rc.19",
+      "package_commit": "823c5d63d2515c0dc09611bc132bd61fed1b0107",
+      "approved_source_commit": "108c144cbc2362bde680b106a4b18f6c97a6080d",
+      "approved_source_tree": "166fe397bf3a4aadafcbec7ec0962244e8ee407c",
+      "packaging_only_paths": [
+        "version",
+        "release/readiness-v2.json",
+        "release/RELEASE_NOTES_2.0.133-rc.19.md",
+        "release/private-candidate-source-map.json"
+      ]
+    },
+    {
+      "version": "2.0.133-rc.20",
+      "package_commit": "3ea988d463ce15a170dcf78990d3758aa364be0b",
+      "approved_source_commit": "9ace19d938c7b60a6f5059e15cfa51fdb8f78047",
+      "approved_source_tree": "29be2e7def7d196496b80f386d425566df89b980",
+      "packaging_only_paths": [
+        "version",
+        "release/readiness-v2.json",
+        "release/RELEASE_NOTES_2.0.133-rc.20.md",
+        "release/private-candidate-source-map.json"
+      ]
+    },
+    {
+      "version": "2.0.133-rc.21",
+      "package_commit": "b92a74ef19473aa514f563e409e8657209ef6862",
+      "approved_source_commit": "db50cf0c29e8ca7136557a968fd6f8a61188d82c",
+      "approved_source_tree": "68cbf371b1bdaf0eb03c4eec762c2505565d835d",
+      "packaging_only_paths": [
+        "version",
+        "release/readiness-v2.json",
+        "release/RELEASE_NOTES_2.0.133-rc.21.md",
+        "release/private-candidate-source-map.json"
+      ]
+    },
+    {
+      "version": "2.0.133-rc.22",
+      "package_commit": "7d8908303727c93eea34be252060d6d69b68f53b",
+      "approved_source_commit": "746d8677efdd661568dc2d98edd36cc9b11cee11",
+      "approved_source_tree": "e020be1d456e4142fb04276d0f0a83486b4b35fa",
+      "packaging_only_paths": [
+        "version",
+        "release/readiness-v2.json",
+        "release/RELEASE_NOTES_2.0.133-rc.22.md",
+        "release/private-candidate-source-map.json"
+      ]
+    },
+    {
+      "version": "2.0.133-rc.23",
+      "package_commit": "7a742b31c0b33019674eb0d93d213c2ba841aa19",
+      "approved_source_commit": "51dd6871a3bd45b57a8774cfcc1097a544ef7f57",
+      "approved_source_tree": "c33d83fd526531e7a3246e76125dc6eff3fab799",
+      "packaging_only_paths": [
+        "version",
+        "release/readiness-v2.json",
+        "release/RELEASE_NOTES_2.0.133-rc.23.md",
+        "release/private-candidate-source-map.json"
+      ]
+    },
+    {
+      "version": "2.0.133-rc.24",
+      "package_commit": "b5543efc4d73860f33971d3206bbff671a097c62",
+      "approved_source_commit": "5d56543b2148b4635a13c51c69167e706d48f89b",
+      "approved_source_tree": "96b9f8bd62fd6fb6c6ddd1c66dd90d561edaa4b2",
+      "packaging_only_paths": [
+        "version",
+        "release/readiness-v2.json",
+        "release/RELEASE_NOTES_2.0.133-rc.24.md",
+        "release/private-candidate-source-map.json"
+      ]
+    },
+    {
+      "version": "2.0.133-rc.25",
+      "package_commit": "3926abd26d04361ca9afffe64eae85887974fd41",
+      "approved_source_commit": "cf691c144d8fc0cea25a827f78a344a7c1c693d9",
+      "approved_source_tree": "070831dc5402afba8461ae6dd492a4857160ef33",
+      "packaging_only_paths": [
+        "version",
+        "release/readiness-v2.json",
+        "release/RELEASE_NOTES_2.0.133-rc.25.md",
+        "release/private-candidate-source-map.json"
+      ]
+    },
+    {
+      "version": "2.0.133-rc.26",
+      "package_commit": "941772073a12a1854281a2bba0c3d2b6be283116",
+      "approved_source_commit": "7c6e4e9dc075115713089c2b3be3d75d8a8f3c08",
+      "approved_source_tree": "5a7ef65c39da434b2bb37feb8245f9100ed6481d",
+      "packaging_only_paths": [
+        "version",
+        "release/readiness-v2.json",
+        "release/RELEASE_NOTES_2.0.133-rc.26.md",
+        "release/private-candidate-source-map.json"
+      ]
+    },
+    {
+      "version": "2.0.133-rc.27",
+      "package_commit": "94d0c02a63c138f18d7c2d0ef58f7174e356c66e",
+      "approved_source_commit": "0bd411b755d0375e7d47dc03d34cbf6e0ed17693",
+      "approved_source_tree": "d18c7e27c4fe4f73d6edcab3bff8e480a77b6d25",
+      "packaging_only_paths": [
+        "version",
+        "release/readiness-v2.json",
+        "release/RELEASE_NOTES_2.0.133-rc.27.md",
+        "release/private-candidate-source-map.json"
+      ]
+    },
+    {
+      "version": "2.0.133-rc.28",
+      "package_commit": "39e63daacc6c79aa544a1e3adac9fcd5df1ede56",
+      "approved_source_commit": "b66c056e8eefcf614906190954fc734a8e30e51d",
+      "approved_source_tree": "a664c6e58b3004dd0b2c32ebf265b79a87194eab",
+      "packaging_only_paths": [
+        "version",
+        "release/readiness-v2.json",
+        "release/RELEASE_NOTES_2.0.133-rc.28.md",
+        "release/private-candidate-source-map.json"
+      ]
+    },
+    {
+      "version": "2.0.133-rc.29",
+      "package_commit": "e2f47f07f4591a841d86809557f44366ca04d9bb",
+      "approved_source_commit": "f700c95d4f1974de7c5b99669a8e06ed6026077c",
+      "approved_source_tree": "c6332aec85dde8b47705dfcbbb164247dc66c43c",
+      "packaging_only_paths": [
+        "version",
+        "release/readiness-v2.json",
+        "release/RELEASE_NOTES_2.0.133-rc.29.md",
+        "release/private-candidate-source-map.json"
+      ]
+    },
+    {
+      "version": "2.0.133-rc.30",
+      "package_commit": "0431c32087de0c9e42d6d26e9326223706bb1c4b",
+      "approved_source_commit": "03cf9d71e52c1732b05f3c9209503f72df2466d6",
+      "approved_source_tree": "cb2af321c63ce92941064b8c5968cffbc8c54250",
+      "packaging_only_paths": [
+        "version",
+        "release/readiness-v2.json",
+        "release/RELEASE_NOTES_2.0.133-rc.30.md",
+        "release/private-candidate-source-map.json"
+      ]
+    },
+    {
+      "version": "2.0.133-rc.31",
+      "package_commit": "e91620d9e8cd337bc82ba41a6c40c0d8d31c89bb",
+      "approved_source_commit": "8b9940224b7d74ea2a78c56567b6a4b94dbf34c8",
+      "approved_source_tree": "9f9969cab9a0c0e19cb273fd96eb820547c773b6",
+      "packaging_only_paths": [
+        "version",
+        "release/readiness-v2.json",
+        "release/RELEASE_NOTES_2.0.133-rc.31.md",
+        "release/private-candidate-source-map.json"
+      ]
+    },
+    {
+      "version": "2.0.133-rc.32",
+      "package_commit": "b62e919329d2fcecd3f89540eb20e303b3676d2c",
+      "approved_source_commit": "7c8665b7193cc059fe6ed4b696881f917fb663cf",
+      "approved_source_tree": "73c03281d4087f0295af96526ee93ccd14e056d6",
+      "packaging_only_paths": [
+        "version",
+        "release/readiness-v2.json",
+        "release/RELEASE_NOTES_2.0.133-rc.32.md",
+        "release/private-candidate-source-map.json"
+      ]
+    }
+  ]
+}

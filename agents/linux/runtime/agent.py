@@ -24,6 +24,12 @@ if COMPAT_COMMON_DIR.is_dir() and str(COMPAT_COMMON_DIR) not in sys.path:
 from artifact_transfer_client import clear_result as clear_artifact_result, handle_command as handle_artifact_command, read_result as read_artifact_result
 from backup_client import apply_backup_commands, backup_state
 from broadcast_client import apply_broadcast_commands, broadcast_state
+# Shared modules are under agents/common in source and agent/common in packages.
+for common_dir in (RUNTIME_DIR.parent / "common", RUNTIME_DIR.parent.parent / "common"):
+    if common_dir.is_dir() and str(common_dir) not in sys.path:
+        sys.path.append(str(common_dir))
+from client_latency_probe import start_probe
+
 from capabilities import detect_capabilities
 from configuration_client import apply_configuration_commands, configuration_state
 from console_client import clear_result as clear_console_result
@@ -230,6 +236,8 @@ def _inventory(config):
     for key,reader in result_readers:
         value=reader()
         if value:payload[key]=value
+    if client_latency_probe is not None:
+        payload["client_latency_probe_v1"] = client_latency_probe.url
     return payload
 
 
@@ -472,7 +480,11 @@ def heartbeat(config):
     return result
 
 
+client_latency_probe = None
+
+
 def run_forever():
+    global client_latency_probe
     # A root-owned local transaction hold is checked before any startup hook.
     # Invalid/expired evidence also pauses the loop for explicit operator
     # recovery; nothing in this Agent authorizes a no-drain update.
@@ -487,6 +499,7 @@ def run_forever():
                 if interrupted:increment("operations_interrupted",len(interrupted))
                 start_console_stream(config)
                 start_content_update_inventory(config,logger=lambda message:_log(message,True))
+                client_latency_probe = start_probe(config.get("client_latency_probe"))
                 break
         time.sleep(1)
     heartbeat_interval=max(10,int(config.get("heartbeat_interval_seconds",DEFAULT_HEARTBEAT_SECONDS)));reconcile_interval=max(5,int(config.get("reconcile_interval_seconds",DEFAULT_RECONCILE_SECONDS)));next_heartbeat=next_reconcile=0.0

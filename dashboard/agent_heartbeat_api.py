@@ -16,6 +16,7 @@ from automation_repository import AutomationRepository
 from backup_repository import BackupRepository
 from configuration_repository import ConfigurationRepository
 from content_repository import ContentRepository
+from customer_latency_probe import METADATA_KEY, configured_probes, record_probe
 from native_restart_repository import NativeRestartRepository
 from dayz_management_repository import DayZManagementRepository
 from instance_file_repository import InstanceFileRepository
@@ -86,7 +87,7 @@ def _telemetry_from_heartbeat(body):
  return None
 def _store_agent_metadata(agent_id,body,*,backend,permissions_reported=None):
  logs=body.get("agent_logs");safe_logs=[str(x).replace("\x00","")[:2000] for x in logs[-200:] if isinstance(x,str)] if isinstance(logs,list) else None;telemetry=_telemetry_from_heartbeat(body);instance_telemetry=body.get("instance_telemetry") if isinstance(body.get("instance_telemetry"),list) else None;console_state=body.get("instance_console_state") if isinstance(body.get("instance_console_state"),list) else None
- if safe_logs is None and telemetry is None and instance_telemetry is None and console_state is None and permissions_reported is None:return
+ if safe_logs is None and telemetry is None and instance_telemetry is None and console_state is None and permissions_reported is None and METADATA_KEY not in body:return
  dialect=dialect_for_backend(backend);ph=dialect.placeholder
  with backend.transaction() as c:
   s=AlertSession(backend,c)
@@ -103,6 +104,7 @@ def _store_agent_metadata(agent_id,body,*,backend,permissions_reported=None):
    if not isinstance(metadata,dict):metadata={}
    if permissions_reported is not None:
     metadata["permission_reporting_supported"]=permissions_reported
+   if METADATA_KEY in body:record_probe(agent_id,metadata,body[METADATA_KEY])
    if safe_logs is not None:metadata["recent_logs"]=safe_logs
    if telemetry is not None:metadata["telemetry"]=telemetry
    if instance_telemetry is not None:metadata["instance_telemetry"]=[dict(x) for x in instance_telemetry[-500:] if isinstance(x,dict)]
@@ -203,8 +205,10 @@ def _native_restart_exchange(agent_id,body,*,backend,deliver_commands=True):
 def _dayz_operation_exchange(agent_id,body,*,backend,deliver_commands=True):
  repo=DayZManagementRepository(backend);repo.initialize();state=None;reported=body.get("dayz_operation_result")
  if isinstance(reported,dict):state=repo.apply_result(agent_id,reported)
- cmd=repo.command_for_agent(agent_id) if deliver_commands else None
- if cmd is not None:repo.mark_delivered(str(cmd["operation_id"]))
+ cmd=repo.command_for_agent(agent_id,capabilities=body.get("capabilities")) if deliver_commands else None
+ if cmd is not None:
+  delivered=repo.mark_delivered(str(cmd["operation_id"]))
+  if cmd.get("action") in {"log_policy_show","log_policy_save","log_policy_audit_show"} and (not isinstance(delivered,dict) or delivered.get("status")!="delivered"):cmd=None
  return cmd,state
 
 def _storage_pool_migration_exchange(agent_id,body,*,backend):
@@ -228,8 +232,9 @@ def record_agent_heartbeat(authenticated_agent_id,payload,*,backend,root=None):
  body=payload if isinstance(payload,dict) else {};claimed=str(body.get("agent_id") or agent_id).strip()
  if claimed!=agent_id:raise PermissionError("Agent identity mismatch")
  _validate_host_identity(agent_id,body,backend=backend)
+ metadata_body={METADATA_KEY:None,**body} if agent_id in configured_probes() else body
  permission_report=normalize_permission_report(body.get("permission_integrity"))
- _store_agent_metadata(agent_id,body,backend=backend,
+ _store_agent_metadata(agent_id,metadata_body,backend=backend,
                        permissions_reported=None if body.get("result_flush") else permission_report is not None)
  if permission_report is not None:
   record_permission_report(backend,agent_id,body["permission_integrity"],command_id=body.get("permission_audit_id"))

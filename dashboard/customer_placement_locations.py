@@ -10,6 +10,7 @@ from typing import Any
 from core.catalog_resource_profile_policy import resolve_catalog_resource_profile
 from core.effective_resource_policy import normalize_resource_policy
 from core.placement_requirements import requirements_for_instance
+from customer_latency_probe import configured_probes, discover_probe
 from customer_server_choice import public_server_ref
 from customer_reference import resolve_customer_reference
 from location_repository import LocationRepository
@@ -103,6 +104,7 @@ def customer_placement_locations(
     client_latitude: float | None = None,
     client_longitude: float | None = None,
     catalog_root=None,
+    contract_for_runtime=None,
 ) -> dict[str, Any]:
     repository = LocationRepository(backend)
     repository.initialize()
@@ -114,6 +116,14 @@ def customer_placement_locations(
         resources=resources,
         catalog_root=catalog_root,
     )
+
+    can_probe = False
+    if configured_probes() and contract_for_runtime and game_id and contract_id and runtime_id:
+        try:
+            contract_for_runtime(user, game_id, runtime_id, contract_id)
+            can_probe = True
+        except (PermissionError, ValueError):
+            pass
 
     regions = {str(item["id"]): dict(item) for item in repository.regions()}
     all_candidates = repository.candidates(controller_id)
@@ -173,6 +183,7 @@ def customer_placement_locations(
                 agent_longitude = _number(candidate.get("longitude"))
                 servers.append({
                     "ref": public_server_ref(controller_id, candidate_id),
+                    "client_latency_probe_url": discover_probe(backend, candidate_id) if can_probe else None,
                     "label": str(candidate.get("agent_name") or f"Servidor {len(servers) + 1}").strip()[:128],
                     "country_code": str(candidate.get("country_code") or region.get("country_code") or "").upper() or None,
                     "country_name": str(candidate.get("country_name") or "").strip() or None,

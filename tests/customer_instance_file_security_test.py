@@ -108,7 +108,8 @@ class CustomerInstanceFileSecurityTest(unittest.TestCase):
         source = (ROOT / "dashboard/web/customer-instance-v2.js").read_text(encoding="utf-8")
         self.assertIn('const target=filePath==="."?name:`${filePath}/${name}`', source)
         self.assertIn('$("file-up").disabled=filePath==="."', source)
-        self.assertIn('if(!await loadFiles())filePath=previous', source)
+        self.assertIn('if(await loadFiles()===false&&filePath===itemPath){filePath=previous;await loadFiles()}', source)
+        self.assertIn('generation!==filePageGeneration', source)
         self.assertIn('Não foi possível abrir /', source)
         self.assertNotIn('fileCommand("mkdir",filePath,null,{name})', source)
 

@@ -3,6 +3,11 @@ name: Customer Geographic Placement
 on:
   pull_request:
     paths:
+      - 'agents/common/client_latency*.py'
+      - 'dashboard/customer_latency_probe.py'
+      - 'dashboard/web/client-latency-probe.js'
+      - 'tests/customer_client_latency_test.py'
+      - 'tests/customer_client_latency_frontend_test.js'
       - 'dashboard/customer_placement_locations.py'
       - 'dashboard/customer_placement_locations_http.py'
       - 'dashboard/customer_instance_creation.py'
@@ -23,6 +28,11 @@ on:
   push:
     branches: [main]
     paths:
+      - 'agents/common/client_latency*.py'
+      - 'dashboard/customer_latency_probe.py'
+      - 'dashboard/web/client-latency-probe.js'
+      - 'tests/customer_client_latency_test.py'
+      - 'tests/customer_client_latency_frontend_test.js'
       - 'dashboard/customer_placement_locations.py'
       - 'dashboard/customer_placement_locations_http.py'
       - 'dashboard/customer_instance_creation.py'
@@ -60,3 +70,8 @@ jobs:
         run: node tests/customer_placement_client_frontend_test.js
       - name: Run canonical runtime selector placement regressions
         run: node tests/customer_placement_selector_frontend_test.js
+      - name: Run client latency security and measurement checks
+        run: |
+          python3 -m unittest tests/customer_client_latency_test.py
+          node tests/customer_client_latency_frontend_test.js
+          node tests/customer_agent_location_options_frontend_test.js

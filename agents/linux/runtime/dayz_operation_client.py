@@ -244,7 +244,13 @@ def handle_command(config:dict[str,Any],command:dict[str,Any])->dict[str,Any]:
         if record is None:raise LookupError(f"instance not found: {iid}")
         if str(record.get("agent_id") or "")!=str(config.get("agent_id") or ""):raise PermissionError("instance belongs to another Agent")
         if str(record.get("game_id") or "").lower()!="dayz":raise ValueError("DayZ operation requires DayZ instance")
-        if action=="discover_missions":result=discover_missions(_record_with_prepared_maps(record,iid))
+        if action=="log_retention_preview":
+            from dayz_log_remote_preview import remote_preview
+            result=remote_preview(config,record,iid,command)
+        elif action in {"log_policy_show","log_policy_save","log_policy_audit_show"}:
+            from dayz_log_policy_remote import handle_policy
+            result=handle_policy(config,record,iid,command)
+        elif action=="discover_missions":result=discover_missions(_record_with_prepared_maps(record,iid))
         elif action=="change_mission":result=_change_mission(config,record,iid,payload)
         elif action=="apply_battleye_directory":
             result=_apply_battleye_directory(config,record,iid,payload)
@@ -260,12 +266,12 @@ def handle_command(config:dict[str,Any],command:dict[str,Any])->dict[str,Any]:
         response={"operation_id":oid,"instance_id":iid or None,"action":action or None,"status":"failed","error":str(exc)[:2000],"generated_at":_now()}
         if isinstance(partial,dict):response["result"]={**partial,"restarted":False}
     _write(_history(oid),response);_write(_result(oid),response);return response
-def read_result():
+def read_result(*,actions=None):
     try:paths=sorted(RESULT_DIR.glob("*.json"))
     except OSError:paths=[]
     for path in paths:
         value=_read(path)
-        if value:return value
+        if value and (actions is None or value.get("action") in actions):return value
     return None
 def clear_result(operation_id):
     try:_result(operation_id).unlink()

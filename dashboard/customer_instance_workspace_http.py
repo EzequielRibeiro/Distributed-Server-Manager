@@ -17,6 +17,10 @@ from minecraft_version_update_service import MinecraftVersionUpdateService
 from minecraft_runtime_migration_service import MinecraftRuntimeMigrationService
 from instance_activity_repository import InstanceActivityRepository
 from json_serialization import to_json_compatible
+from admin_dayz_log_policy import (PATH as LOG_POLICY_PROPOSAL_PATH, REMOTE_PATH as LOG_POLICY_REMOTE_PATH,
+                                   prepare_proposal, queue_remote_preview, remote_preview_status,
+                                   POLICY_PATH, queue_policy, policy_status)
+from dayz_management_repository import DayZManagementRepository, DayZOperationConflict
 
 PREFIX = "/api/customer/instance/workspace"
 ROUTES = {
@@ -356,6 +360,9 @@ def install_customer_instance_workspace(legacy, authenticate):
                 raise
 
     def error(self, exc):
+        if isinstance(exc, DayZOperationConflict):
+            send(self, 409, {"error": "dayz_operation_conflict", "message": str(exc)})
+            return
         if isinstance(exc, PermissionError):
             send(self, 403, {"error": "forbidden", "message": str(exc)})
             return
@@ -378,9 +385,54 @@ def install_customer_instance_workspace(legacy, authenticate):
             },
         )
 
+    def log_policy_proposal(self, parsed, *, write):
+        # Explicit Controller cookie; no customer or generic authentication fallback.
+        user = session_user_from_headers(self.headers, area="controller")
+        if user is None:
+            self.unauthorized()
+            return
+        if user.get("role") != "admin":
+            self.forbidden()
+            return
+        try:
+            body = self.read_json_body() if write else None
+            if write and not isinstance(body, dict):
+                raise ValueError("proposal body must be an object")
+            instance_id = one(parsed, "instance_id")
+            if parsed.path == POLICY_PATH:
+                operations = DayZManagementRepository(backend())
+                operations.initialize()
+                if write:
+                    if self.headers.get("X-Capivara-Auth-Area") != "controller":
+                        raise PermissionError("explicit Controller request required")
+                    data = queue_policy(user=user, repo=service().repo, operations=operations,
+                                        instance_id=instance_id, payload=body)
+                else:
+                    data = policy_status(user=user, repo=service().repo, operations=operations,
+                                         instance_id=instance_id, action=one(parsed,"action"),
+                                         operation_id=one(parsed,"operation_id"))
+                return send(self, 202 if write else 200, data)
+            if parsed.path == LOG_POLICY_REMOTE_PATH:
+                operations = DayZManagementRepository(backend())
+                operations.initialize()
+                if write:
+                    data = queue_remote_preview(user=user, repo=service().repo, operations=operations,
+                                                instance_id=instance_id, payload=body)
+                else:
+                    data = remote_preview_status(user=user, repo=service().repo, operations=operations,
+                                                 instance_id=instance_id, operation_id=one(parsed, "operation_id"))
+                return send(self, 202 if write else 200, data)
+            data = prepare_proposal(user=user, repo=service().repo,
+                                    instance_id=instance_id, payload=body)
+            send(self, 200, data)
+        except Exception as exc:
+            error(self, exc)
+
     def get(self):
         parsed = urlparse(self.path)
         path = parsed.path
+        if path in {LOG_POLICY_PROPOSAL_PATH, LOG_POLICY_REMOTE_PATH, POLICY_PATH}:
+            return log_policy_proposal(self, parsed, write=False)
         if path not in ROUTES:
             return previous_get(self)
         stream_area = one(parsed, "auth_area", "") if path == PREFIX + "/console/stream" else None
@@ -436,6 +488,8 @@ def install_customer_instance_workspace(legacy, authenticate):
     def post(self):
         parsed = urlparse(self.path)
         path = parsed.path
+        if path in {LOG_POLICY_PROPOSAL_PATH, LOG_POLICY_REMOTE_PATH, POLICY_PATH}:
+            return log_policy_proposal(self, parsed, write=True)
         if path not in {PREFIX + "/console", PREFIX + "/upgrade", PREFIX + "/files", PREFIX + "/backups", PREFIX + "/server-settings/refresh", PREFIX + "/minecraft-update/preflight", PREFIX + "/minecraft-update", PREFIX + "/minecraft-runtime/preflight", PREFIX + "/minecraft-runtime"}:
             return previous_post(self)
         user = require_user(self)

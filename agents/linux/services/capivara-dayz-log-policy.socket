@@ -1,0 +1,14 @@
+[Unit]
+Description=Optional Capivara dry-run policy transport socket
+
+[Socket]
+ListenStream=/run/capivara-dayz-log-policy.sock
+SocketUser=root
+SocketGroup=root
+SocketMode=0600
+Accept=yes
+MaxConnections=4
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path, PurePosixPath
 from typing import Any
+from customer_latency_probe import approved_probe
 from alert_repository import AlertSession,dialect_for_backend
 from agent_instance_provisioning_repository import AgentInstanceProvisioningRepository
 from agent_instance_runtime_health_repository import AgentInstanceRuntimeHealthRepository
@@ -64,7 +65,7 @@ class CustomerInstanceWorkspaceService:
   ph=self.dialect.placeholder
   with self.backend.connect() as c:
    s=self._session(c)
-   try:row=s.execute("SELECT a.name AS agent_name,a.metadata_json,l.public_host,l.latitude,l.longitude,d.id AS datacenter_id,d.name AS datacenter_name,d.city,d.country_code,r.id AS region_id,r.name AS region_name,r.country_code AS region_country_code FROM agents a LEFT JOIN agent_locations l ON l.agent_id=a.id LEFT JOIN datacenters d ON d.id=l.datacenter_id LEFT JOIN regions r ON r.id=d.region_id "+f"WHERE a.id={ph}",(agent_id,)).fetchone()
+   try:row=s.execute("SELECT a.name AS agent_name,a.status AS agent_status,a.metadata_json,l.public_host,l.latitude,l.longitude,d.id AS datacenter_id,d.name AS datacenter_name,d.city,d.country_code,r.id AS region_id,r.name AS region_name,r.country_code AS region_country_code FROM agents a LEFT JOIN agent_locations l ON l.agent_id=a.id LEFT JOIN datacenters d ON d.id=l.datacenter_id LEFT JOIN regions r ON r.id=d.region_id "+f"WHERE a.id={ph}",(agent_id,)).fetchone()
    finally:s.close()
   if row is None:return {}
   value=dict(row);value["agent_metadata"]=_json(value.pop("metadata_json",None),{});return value
@@ -181,7 +182,10 @@ class CustomerInstanceWorkspaceService:
     recovery["current_neoforge"]=current_neoforge
    provision=visible_provision_after_recovery(provision,recovery)
   instance={k:context.get(k) for k in ("id","name","node_id","game_id","edition","runtime_id","variant","game_version","status","agent_id","contract_id")};instance["persisted_status"]=context.get("status");instance["status"]=runtime.get("state") or "unknown"
-  return {"instance":instance,"runtime":runtime,"permissions":sorted(permissions),"policy":policy,"content_policy":content.as_dict(),"content_sections":content_ui_sections(content),"runtime_capabilities":capabilities,"ports":self._ports(instance_id),"location":{k:location.get(k) for k in ("public_host","datacenter_id","datacenter_name","city","country_code","region_id","region_name","region_country_code","agent_name")},"telemetry":telemetry, "storage":{"used_bytes":used,"limit_bytes":storage_limit,"percent":storage_pct,"accounting_status":"ok" if inventory_ok else "incomplete","instance_used_bytes":used,"backup_used_bytes":telemetry.get("backup_storage_used_bytes") if inventory_ok else None,"backup_files":telemetry.get("backup_storage_file_count") if inventory_ok else None,"manifest_only_files":telemetry.get("backup_manifest_only_count") if inventory_ok else None,"invalid_files":telemetry.get("backup_invalid_count") if inventory_ok else None},"customer_storage":customer_storage,"provision":provision,"recovery":recovery,"console":{"read":"console.read" in permissions,"execute":"console.execute" in permissions,"supported":bool((capabilities.get("console") or {}).get("supported"))},"upgrade":{"allowed":"contract.upgrade" in permissions,"current_profile_id":policy.get("resource_profile_id")}}
+  probe_url=None
+  if str((user or {}).get("role") or "").lower()=="customer" and location.get("agent_status")=="active":
+   probe_url=approved_probe(str(context.get("agent_id") or ""),agent_meta)
+  return {"instance":instance,"runtime":runtime,"client_latency_probe_url":probe_url,"permissions":sorted(permissions),"policy":policy,"content_policy":content.as_dict(),"content_sections":content_ui_sections(content),"runtime_capabilities":capabilities,"ports":self._ports(instance_id),"location":{k:location.get(k) for k in ("public_host","datacenter_id","datacenter_name","city","country_code","region_id","region_name","region_country_code","agent_name")},"telemetry":telemetry, "storage":{"used_bytes":used,"limit_bytes":storage_limit,"percent":storage_pct,"accounting_status":"ok" if inventory_ok else "incomplete","instance_used_bytes":used,"backup_used_bytes":telemetry.get("backup_storage_used_bytes") if inventory_ok else None,"backup_files":telemetry.get("backup_storage_file_count") if inventory_ok else None,"manifest_only_files":telemetry.get("backup_manifest_only_count") if inventory_ok else None,"invalid_files":telemetry.get("backup_invalid_count") if inventory_ok else None},"customer_storage":customer_storage,"provision":provision,"recovery":recovery,"console":{"read":"console.read" in permissions,"execute":"console.execute" in permissions,"supported":bool((capabilities.get("console") or {}).get("supported"))},"upgrade":{"allowed":"contract.upgrade" in permissions,"current_profile_id":policy.get("resource_profile_id")}}
  def telemetry(self,user,instance_id,limit=240):self.require(user,instance_id,"instance.view");return self.repo.telemetry(instance_id,limit)
  def console_output(self,user,instance_id,limit=300):self.require(user,instance_id,"console.read");return self.repo.console_output(instance_id,limit)
  def console_command_status(self,user,instance_id,command_id):
