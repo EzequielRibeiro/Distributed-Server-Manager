@@ -7,7 +7,7 @@ import json,uuid
 from typing import Any,Iterator
 from alert_repository import AlertSession,dialect_for_backend
 from backend import DatabaseBackend
-from core.agent_health import utc_timestamp
+from core.agent_health import parse_timestamp,utc_timestamp
 
 ADMIN_PREVIEW_ACTION="log_retention_preview"
 ADMIN_POLICY_ACTIONS={"log_policy_show","log_policy_save","log_policy_audit_show"}
@@ -28,7 +28,9 @@ def _preview_cutoff():
     return (datetime.now(timezone.utc)-timedelta(seconds=PREVIEW_TTL_SECONDS)).isoformat().replace("+00:00","Z")
 VALID_ACTIONS={"discover_missions","change_mission","wipe","apply_battleye_directory"}|ADMIN_ACTIONS
 ACTIVE_STATES={"queued","delivered"}
-FINAL_STATES={"completed","failed","canceled"}
+FINAL_STATES={"completed","failed","canceled","reconciled"}
+POLICY_SAVE_UNCERTAIN="policy_save_uncertain"
+POLICY_RECONCILE_DELAY_SECONDS=330
 MUTATING_ACTIONS={"change_mission","wipe","apply_battleye_directory"}
 
 def _stamp(value: Any|None=None)->str:
@@ -39,6 +41,32 @@ def _stamp(value: Any|None=None)->str:
     return dt.astimezone(timezone.utc).isoformat().replace("+00:00","Z")
 
 class DayZOperationConflict(RuntimeError):pass
+
+
+def _valid_save_receipt(row,report):
+    payload=row.get("payload") or {};receipt=report.get("result")
+    if not isinstance(receipt,dict):return False
+    proposal=payload.get("proposal");digest=payload.get("proposal_sha256")
+    if not isinstance(proposal,dict) or not isinstance(digest,str):return False
+    expected={"schema_version":1,"agent_id":row["agent_id"],"mode":"dry_run",
+              "proposal":proposal,"proposal_sha256":digest,"execution_authorized":False}
+    return (type(receipt.get("schema_version")) is int and receipt["schema_version"]==1
+            and receipt.get("agent_id")==row["agent_id"] and receipt.get("instance_id")==row["instance_id"]
+            and receipt.get("request_id")==row["operation_id"] and receipt.get("action")=="save"
+            and receipt.get("mode")=="dry_run" and receipt.get("execution_authorized") is False
+            and receipt.get("policy_persisted") is True and receipt.get("proposal_sha256")==digest
+            and isinstance(receipt.get("policy"),dict)
+            and type(receipt["policy"].get("schema_version")) is int
+            and receipt["policy"].get("execution_authorized") is False
+            and receipt["policy"]==expected)
+
+
+def _save_needs_reconciliation(row,now=None):
+    if row.get("action")!="log_policy_save" or row.get("status") not in ACTIVE_STATES:return False
+    due=parse_timestamp(row.get("scheduled_at"))
+    return (row.get("last_error")==POLICY_SAVE_UNCERTAIN
+            or due is None or ((now or datetime.now(timezone.utc))-due).total_seconds()>PREVIEW_TTL_SECONDS)
+
 
 class DayZManagementRepository:
     def __init__(self,backend:DatabaseBackend):self.backend=backend;self.dialect=dialect_for_backend(backend)
@@ -140,9 +168,12 @@ class DayZManagementRepository:
             # A live transport must affirm the exact protocol; stored inventory
             # alone is insufficient after downgrade or a mixed-version restart.
             policy_filter="" if supports_policy_contract(capabilities) else " AND action NOT IN ('log_policy_show','log_policy_save','log_policy_audit_show')"
-            row=s.execute("SELECT operation_id FROM dayz_operations "+f"WHERE agent_id={ph} AND status IN ('queued','delivered') AND scheduled_at<={ph} AND (action NOT IN ('log_policy_show','log_policy_save','log_policy_audit_show') OR {_CURRENT_ASSIGNMENT_SQL}){policy_filter} ORDER BY CASE WHEN action='log_retention_preview' THEN 1 ELSE 0 END,CASE WHEN action IN ('log_policy_show','log_policy_save','log_policy_audit_show') THEN 1 ELSE 0 END,scheduled_at,created_at LIMIT 1",(str(agent_id),now)).fetchone()
+            # Never re-dispatch a write after an ambiguous receipt or its delivery
+            # deadline. Reads must not be starved by a delivered save.
+            row=s.execute("SELECT operation_id FROM dayz_operations "+f"WHERE agent_id={ph} AND status IN ('queued','delivered') AND scheduled_at<={ph} AND (action NOT IN ('log_policy_show','log_policy_save','log_policy_audit_show') OR {_CURRENT_ASSIGNMENT_SQL}){policy_filter} AND (action<>'log_policy_save' OR (scheduled_at>{ph} AND (last_error IS NULL OR last_error<>{ph}))) ORDER BY CASE WHEN action='log_retention_preview' THEN 1 ELSE 0 END,CASE WHEN action='log_policy_save' THEN 2 WHEN action IN ('log_policy_show','log_policy_audit_show') THEN 1 ELSE 0 END,scheduled_at,created_at LIMIT 1",(str(agent_id),now,_preview_cutoff(),POLICY_SAVE_UNCERTAIN)).fetchone()
         if row is None:return None
         state=self.snapshot(str(row["operation_id"]))
+        if state["status"] not in ACTIVE_STATES or _save_needs_reconciliation(state):return None
         return {k:state.get(k) for k in ("operation_id","agent_id","instance_id","action","scheduled_at","payload")}
     def latest_admin_preview(self,agent_id:str,instance_id:str):
         ph=self.dialect.placeholder
@@ -173,10 +204,86 @@ class DayZManagementRepository:
         if status not in {"completed","failed"}:raise ValueError("invalid DayZ operation result status")
         now=utc_timestamp();ph=self.dialect.placeholder;error=str(result.get("error") or "").strip()[:2000] or None
         with self.session(transaction=True) as s:
-            if current["action"]==ADMIN_PREVIEW_ACTION:
+            if current["action"]=="log_policy_save" and (status!="completed" or not _valid_save_receipt(current,result)):
+                # A transport error (or malformed success) is not proof that the
+                # helper did not persist. Acknowledge the outbox without releasing
+                # the durable pending write. Preserve the first ambiguous receipt.
+                s.execute(f"UPDATE dayz_operations SET result_json={ph},last_error={ph},updated_at={ph} WHERE operation_id={ph} AND status IN ('queued','delivered') AND (last_error IS NULL OR last_error<>{ph})",
+                          (json.dumps(result,separators=(",",":"),sort_keys=True),POLICY_SAVE_UNCERTAIN,now,oid,POLICY_SAVE_UNCERTAIN))
+            elif current["action"]==ADMIN_PREVIEW_ACTION:
                 s.execute(f"UPDATE dayz_operations SET status='failed',last_error='preview_expired',completed_at={ph},updated_at={ph} WHERE operation_id={ph} AND status IN ('queued','delivered') AND created_at<={ph}",(now,now,oid,_preview_cutoff()))
-            s.execute("UPDATE dayz_operations SET "+f"status={ph},result_json={ph},last_error={ph},completed_at={ph},updated_at={ph} WHERE operation_id={ph} AND status IN ('queued','delivered')",(status,json.dumps(result,separators=(",",":"),sort_keys=True),error,now,now,oid))
-        return self.snapshot(oid)
+            if current["action"]!="log_policy_save" or (status=="completed" and _valid_save_receipt(current,result)):
+                s.execute("UPDATE dayz_operations SET "+f"status={ph},result_json={ph},last_error={ph},completed_at={ph},updated_at={ph} WHERE operation_id={ph} AND status IN ('queued','delivered')",(status,json.dumps(result,separators=(",",":"),sort_keys=True),error,now,now,oid))
+        persisted=self.snapshot(oid)
+        if persisted["action"]=="log_policy_save":
+            if persisted["status"]=="reconciled":
+                return {**persisted,"status":"completed","persisted_status":"reconciled","receipt_acknowledged":True}
+            if persisted["status"] in ACTIVE_STATES and persisted.get("last_error")==POLICY_SAVE_UNCERTAIN:
+                # Legacy Agents clear only completed/failed outbox acknowledgements.
+                return {**persisted,"status":"failed","persisted_status":persisted["status"],"receipt_acknowledged":True}
+        return persisted
+
+    save_needs_reconciliation=staticmethod(_save_needs_reconciliation)
+
+    def reconcile_policy_save(self,*,agent_id,instance_id,save_operation_id,show_operation_id,requested_by):
+        # Lock the instance before its operations, as in enqueue. Reconciliation
+        # records an observed desired revision, never a fabricated save receipt.
+        ph=self.dialect.placeholder;lock=" FOR UPDATE" if self.dialect.name!="sqlite" else ""
+        now=datetime.now(timezone.utc);stamp=utc_timestamp(now)
+        with self.session(transaction=True) as s:
+            instance=s.execute(f"SELECT agent_id,game_id FROM instances WHERE id={ph}"+lock,(instance_id,)).fetchone()
+            if instance is None or instance["agent_id"]!=agent_id or str(instance["game_id"]).lower()!="dayz":
+                raise PermissionError("policy reconciliation assignment mismatch")
+            def get(oid):
+                row=s.execute(f"SELECT * FROM dayz_operations WHERE operation_id={ph}"+lock,(oid,)).fetchone()
+                if row is None:raise KeyError(oid)
+                value=dict(row)
+                for source,target in (("payload_json","payload"),("result_json","result")):
+                    raw=value.pop(source,None);value[target]=json.loads(raw) if raw else None
+                if value["agent_id"]!=agent_id or value["instance_id"]!=instance_id:
+                    raise PermissionError("policy reconciliation identity mismatch")
+                return value
+            save=get(save_operation_id);show=get(show_operation_id)
+            if save["action"]!="log_policy_save" or show["action"]!="log_policy_show":
+                raise ValueError("save and show operations required")
+            if save["status"]=="reconciled":
+                evidence=save.get("result") or {}
+                if evidence.get("show_operation_id")==show_operation_id:return evidence
+                raise DayZOperationConflict("save already reconciled")
+            if not _save_needs_reconciliation(save,now):
+                raise DayZOperationConflict("save is not awaiting reconciliation")
+            due=parse_timestamp(save.get("scheduled_at"));created=parse_timestamp(show.get("created_at"))
+            completed=parse_timestamp(show.get("completed_at"))
+            if (not due or not created or not completed or show["status"]!="completed"
+                    or (created-due).total_seconds()<POLICY_RECONCILE_DELAY_SECONDS
+                    or not 0<=(now-created).total_seconds()<=PREVIEW_TTL_SECONDS
+                    or not created<=completed<=now):
+                raise ValueError("fresh completed policy show after save deadline required")
+            report=show.get("result")
+            if not isinstance(report,dict) or not isinstance(report.get("result"),dict):
+                raise ValueError("invalid policy show evidence")
+            receipt=report["result"]
+            payload=save.get("payload") or {};target=payload.get("proposal_sha256")
+            # The administrative API validates the complete show receipt; repeat
+            # the identity, revision and exact payload check under the SQL lock.
+            if (report.get("operation_id")!=show_operation_id or report.get("instance_id")!=instance_id
+                    or report.get("action")!="log_policy_show" or report.get("status")!="completed"
+                    or receipt.get("request_id")!=show_operation_id or receipt.get("agent_id")!=agent_id
+                    or receipt.get("instance_id")!=instance_id or receipt.get("action")!="show"
+                    or receipt.get("mode")!="dry_run" or receipt.get("execution_authorized") is not False
+                    or type(receipt.get("schema_version")) is not int or receipt["schema_version"]!=1
+                    or receipt.get("policy_persisted") is not True or not isinstance(target,str)
+                    or receipt.get("proposal_sha256")!=target or receipt.get("policy")!={"schema_version":1,"agent_id":agent_id,"mode":"dry_run","proposal":payload.get("proposal"),"proposal_sha256":target,"execution_authorized":False}):
+                raise DayZOperationConflict("stored policy does not confirm the desired revision; keep save blocked")
+            evidence={"status":"reconciled","operation_id":save_operation_id,"show_operation_id":show_operation_id,
+                      "agent_id":agent_id,"instance_id":instance_id,"action":"save",
+                      "observed_proposal_sha256":target,"original_save_confirmed":False,
+                      "execution_authorized":False,"reconciled_at":stamp,"requested_by":str(requested_by),
+                      "previous_result":save.get("result")}
+            s.execute(f"UPDATE dayz_operations SET status='reconciled',result_json={ph},completed_at={ph},updated_at={ph} WHERE operation_id={ph} AND status IN ('queued','delivered')",
+                      (json.dumps(evidence,separators=(",",":"),sort_keys=True),stamp,stamp,save_operation_id))
+            return evidence
+
     def cancel(self,operation_id:str)->dict[str,Any]:
         current=self.snapshot(operation_id)
         if str(current.get("status") or "")!="queued":raise RuntimeError("only queued DayZ operations can be canceled")

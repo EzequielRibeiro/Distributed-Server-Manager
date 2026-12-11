@@ -125,19 +125,20 @@ async function consultRemotePreview(){
 }
 
 
-let storeRevision=null,storeBusy=false,storeShowVerified=false;
+let storeRevision=null,storeBusy=false,storeShowVerified=false,storeObservedId=null,storeUncertainSave=null;
 const storeOps={};
 const storeUrl=()=>"/api/admin/instance/log-retention/policy?instance_id="+encodeURIComponent(iid);
 function refreshStoreSave(){
- $("log-store-save").disabled=storeBusy||!remoteProposal||!storeShowVerified||storeRevision===null||$("log-store-confirm").value!==iid;
+ $("log-store-save").disabled=storeBusy||!!storeUncertainSave||!remoteProposal||!storeShowVerified||storeRevision===null||$("log-store-confirm").value!==iid;
+ $("log-store-reconcile").disabled=storeBusy||!storeUncertainSave||!storeObservedId||!storeShowVerified||storeRevision!==storeUncertainSave.proposal_sha256||$("log-store-confirm").value!==iid;
 }
 async function sendStoreAction(action){
  if(storeBusy)return;
- if(action==="save"&&(!remoteProposal||!storeShowVerified||storeRevision===null||$("log-store-confirm").value!==iid))return;
+ if(action==="save"&&(storeUncertainSave||!remoteProposal||!storeShowVerified||storeRevision===null||$("log-store-confirm").value!==iid))return;
  const body=action==="save"?{...remoteProposal,action,expected:storeRevision,confirm:iid}:{action,instance_id:iid};
  if(action==="save"&&!window.confirm("Gravar somente a política dry-run para "+iid+"? Nenhuma exclusão será autorizada."))return;
  storeBusy=true;
- if(action==="save"||action==="show"){storeRevision=null;storeShowVerified=false}
+ if(action==="save"||action==="show"){storeRevision=null;storeShowVerified=false;storeObservedId=null}
  refreshStoreSave();
  $("log-store-action").value=action;
  $("log-store-receipt").textContent="";
@@ -155,7 +156,7 @@ async function readStoreAction(){
  if(storeBusy)return;
  storeBusy=true;
  const action=$("log-store-action").value,operation=storeOps[action];
- if(action==="show"||action==="save"){storeRevision=null;storeShowVerified=false}
+ if(action==="show"||action==="save"){storeRevision=null;storeShowVerified=false;storeObservedId=null}
  refreshStoreSave();
  try{
   const data=await request(storeUrl()+"&action="+encodeURIComponent(action)+(operation?"&operation_id="+encodeURIComponent(operation):""),{headers:{"X-Capivara-Auth-Area":"controller"}});
@@ -163,11 +164,27 @@ async function readStoreAction(){
   $("log-store-note").textContent=(data.operation_id||"")+" · "+(data.message||data.status);
   $("log-store-receipt").textContent=JSON.stringify(data,null,2);
   if(data.status==="completed"&&action==="show"&&operation&&typeof data.proposal_sha256==="string"){
-   storeRevision=data.proposal_sha256;storeShowVerified=true;
+   storeRevision=data.proposal_sha256;storeShowVerified=true;storeObservedId=data.operation_id;
    $("log-store-note").textContent+=" · Revisão consultada; confira os bloqueios antes de salvar.";
   }
-  if(["completed","failed","canceled"].includes(data.status))delete storeOps[action];
+  if(action==="save")storeUncertainSave=data.reconciliation_required===true?{operation_id:data.operation_id,proposal_sha256:data.proposal_sha256}:null;
+  if(["completed","failed","canceled","reconciled"].includes(data.status))delete storeOps[action];
  }catch(error){$("log-store-note").textContent="Consulta não confirmada: "+error.message}
+ finally{storeBusy=false;refreshStoreSave()}
+}
+
+async function reconcileStoreSave(){
+ if(storeBusy||$("log-store-reconcile").disabled)return;
+ if(!window.confirm("Registrar somente a revisão observada para "+iid+"? O recibo original não será confirmado."))return;
+ const body={action:"reconcile",instance_id:iid,confirm:iid,save_operation_id:storeUncertainSave.operation_id,show_operation_id:storeObservedId};
+ storeBusy=true;refreshStoreSave();
+ try{
+  const data=await request(storeUrl(),{method:"POST",headers:{"X-Capivara-Auth-Area":"controller"},body:JSON.stringify(body)});
+  if(data.status!=="reconciled"||data.original_save_confirmed!==false||data.execution_authorized!==false||data.operation_id!==body.save_operation_id)throw Error("Reconciliação incompatível");
+  storeUncertainSave=null;storeRevision=null;storeShowVerified=false;storeObservedId=null;delete storeOps.save;
+  $("log-store-note").textContent="Revisão observada reconciliada; recibo original não confirmado. Solicite nova política antes de salvar.";
+  $("log-store-receipt").textContent=JSON.stringify(data,null,2);
+ }catch(error){$("log-store-note").textContent="Reconciliação não confirmada: "+error.message}
  finally{storeBusy=false;refreshStoreSave()}
 }
 
@@ -217,5 +234,5 @@ async function prepareLogPolicy(event){
  finally{inputs.forEach(n=>n.disabled=false)}
 }
 
-function wire(){$("log-store-show")?.addEventListener("click",()=>sendStoreAction("show"));$("log-store-audit")?.addEventListener("click",()=>sendStoreAction("audit-show"));$("log-store-save")?.addEventListener("click",()=>sendStoreAction("save"));$("log-store-status")?.addEventListener("click",readStoreAction);$("log-store-confirm")?.addEventListener("input",refreshStoreSave);$("log-policy-remote")?.addEventListener("click",requestRemotePreview);$("log-policy-remote-status")?.addEventListener("click",consultRemotePreview);$("log-policy-form")?.addEventListener("submit",prepareLogPolicy);$("log-policy-form")?.addEventListener("input",clearLogPolicyReceipt);document.querySelectorAll("[data-view]").forEach(b=>b.onclick=()=>setView(b.dataset.view));$("start").onclick=()=>control("start");$("stop").onclick=()=>control("stop");$("restart").onclick=()=>control("restart");$("console-send").onclick=sendConsole;$("console-command").onkeydown=e=>{if(e.key==="Enter")sendConsole()};$("startup-save").onclick=saveStartup;$("settings-save").onclick=()=>saveServerSettings().catch(error=>{toast(`Falha ao salvar configuração: ${error.message}`);const note=$("settings-note");if(note)note.textContent=`Não foi possível salvar: ${error.message}`});$("file-up").onclick=()=>{if(filePath!=="."){const a=filePath.split("/");a.pop();filePath=a.join("/")||".";loadFiles()}};const applyFileFilters=()=>{let ranges;try{ranges=fileRangeFilters()}catch(error){toast(error.message);return}filePageRanges=ranges;filePageFilters={query:$("file-search").value.trim(),extension:$("file-extension").value.trim(),sort:$("file-sort").value,kind:$("file-kind").value};filePageOffset=0;filePageSnapshot=null;loadFiles()};$("file-filter-form")?.addEventListener("submit",event=>{event.preventDefault();applyFileFilters()});$("file-filter-reset")?.addEventListener("click",()=>{$("file-filter-form").reset();applyFileFilters()});$("file-refresh")?.addEventListener("click",()=>{invalidateFilePages();filePageSnapshot=null;filePageOffset=0;loadFiles()});$("file-mkdir").onclick=mkdir;$("file-upload").onchange=upload;$("file-editor-save").onclick=saveFile;$("file-editor-close").onclick=()=>$("file-editor-wrap").classList.add("hidden");$("backup-create").onclick=()=>backupAction("create");$("backup-save").onclick=saveBackupPolicy;$("invite-open").onclick=()=>{$("team-user").value="";$("team-email").value="";permissionForm($("permission-grid"),{});$("team-modal").classList.remove("hidden")};$("team-save").onclick=()=>$("team-user").value?saveGrants():inviteTeam();$("team-remove").onclick=removeTeam;$("team-close").onclick=()=>$("team-modal").classList.add("hidden");$("logout").onclick=logout;const retry=$("provision-retry");if(retry)retry.onclick=()=>retryProvision().catch(e=>toast(`Não foi possível reiniciar a instalação: ${e.message}`))}
+function wire(){$("log-store-show")?.addEventListener("click",()=>sendStoreAction("show"));$("log-store-audit")?.addEventListener("click",()=>sendStoreAction("audit-show"));$("log-store-save")?.addEventListener("click",()=>sendStoreAction("save"));$("log-store-status")?.addEventListener("click",readStoreAction);$("log-store-reconcile")?.addEventListener("click",reconcileStoreSave);$("log-store-confirm")?.addEventListener("input",refreshStoreSave);$("log-policy-remote")?.addEventListener("click",requestRemotePreview);$("log-policy-remote-status")?.addEventListener("click",consultRemotePreview);$("log-policy-form")?.addEventListener("submit",prepareLogPolicy);$("log-policy-form")?.addEventListener("input",clearLogPolicyReceipt);document.querySelectorAll("[data-view]").forEach(b=>b.onclick=()=>setView(b.dataset.view));$("start").onclick=()=>control("start");$("stop").onclick=()=>control("stop");$("restart").onclick=()=>control("restart");$("console-send").onclick=sendConsole;$("console-command").onkeydown=e=>{if(e.key==="Enter")sendConsole()};$("startup-save").onclick=saveStartup;$("settings-save").onclick=()=>saveServerSettings().catch(error=>{toast(`Falha ao salvar configuração: ${error.message}`);const note=$("settings-note");if(note)note.textContent=`Não foi possível salvar: ${error.message}`});$("file-up").onclick=()=>{if(filePath!=="."){const a=filePath.split("/");a.pop();filePath=a.join("/")||".";loadFiles()}};const applyFileFilters=()=>{let ranges;try{ranges=fileRangeFilters()}catch(error){toast(error.message);return}filePageRanges=ranges;filePageFilters={query:$("file-search").value.trim(),extension:$("file-extension").value.trim(),sort:$("file-sort").value,kind:$("file-kind").value};filePageOffset=0;filePageSnapshot=null;loadFiles()};$("file-filter-form")?.addEventListener("submit",event=>{event.preventDefault();applyFileFilters()});$("file-filter-reset")?.addEventListener("click",()=>{$("file-filter-form").reset();applyFileFilters()});$("file-refresh")?.addEventListener("click",()=>{invalidateFilePages();filePageSnapshot=null;filePageOffset=0;loadFiles()});$("file-mkdir").onclick=mkdir;$("file-upload").onchange=upload;$("file-editor-save").onclick=saveFile;$("file-editor-close").onclick=()=>$("file-editor-wrap").classList.add("hidden");$("backup-create").onclick=()=>backupAction("create");$("backup-save").onclick=saveBackupPolicy;$("invite-open").onclick=()=>{$("team-user").value="";$("team-email").value="";permissionForm($("permission-grid"),{});$("team-modal").classList.remove("hidden")};$("team-save").onclick=()=>$("team-user").value?saveGrants():inviteTeam();$("team-remove").onclick=removeTeam;$("team-close").onclick=()=>$("team-modal").classList.add("hidden");$("logout").onclick=logout;const retry=$("provision-retry");if(retry)retry.onclick=()=>retryProvision().catch(e=>toast(`Não foi possível reiniciar a instalação: ${e.message}`))}
 if(!iid){document.body.textContent="Instância não informada.";return}wire();loadOverview().catch(e=>toast(e.message));setInterval(()=>{if(document.visibilityState==="visible")loadOverview().catch(()=>{})},15000)})();

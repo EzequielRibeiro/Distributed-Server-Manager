@@ -19,7 +19,7 @@ from json_serialization import to_json_compatible
 from admin_dayz_log_policy import (PATH as LOG_POLICY_PROPOSAL_PATH, REMOTE_PATH as LOG_POLICY_REMOTE_PATH,
                                    prepare_proposal, queue_remote_preview, remote_preview_status,
                                    POLICY_PATH, queue_policy, policy_status)
-from dayz_management_repository import DayZManagementRepository
+from dayz_management_repository import DayZManagementRepository, DayZOperationConflict
 
 PREFIX = "/api/customer/instance/workspace"
 ROUTES = {
@@ -357,6 +357,9 @@ def install_customer_instance_workspace(legacy, authenticate):
             pass
 
     def error(self, exc):
+        if isinstance(exc, DayZOperationConflict):
+            send(self, 409, {"error": "dayz_operation_conflict", "message": str(exc)})
+            return
         if isinstance(exc, PermissionError):
             send(self, 403, {"error": "forbidden", "message": str(exc)})
             return

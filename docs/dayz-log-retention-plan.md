@@ -316,3 +316,21 @@ three actions only; ordinary DayZ operations and existing remote preview are
 unchanged. Pending saves are retained and late results still accepted for
 reconciliation, including during a downgrade. No service activation or access
 grant is implied. A fresh inventory after upgrade is required for new requests.
+
+
+## Increment 17 — uncertain save reconciliation
+
+A failed or structurally invalid save receipt is acknowledged to the Agent outbox
+without releasing the pending write in the database. A valid original receipt
+can still complete it. After the 300-second dispatch deadline or an ambiguous
+receipt, further save dispatch is suppressed; reads take precedence. A global
+admin may explicitly reconcile a desired revision using a fresh, completed show
+from the same current Agent and instance, created at least 330 seconds after
+the original scheduled delivery and no more than 300 seconds ago. The exact
+proposal and digest must match; differing/absent revisions, old reads and
+reassigned Agents cannot release the block. A reconciled row records the
+observation and prior receipt, not a fabricated original save receipt. The
+30-second grace is an operational bound, not distributed fencing; clock sync
+and real systemd/socket acceptance remain required. For an unmatched or former
+Agent write, retain the block pending authenticated original evidence; do not
+force a new save. No new helper action, privilege or cleanup authorization.

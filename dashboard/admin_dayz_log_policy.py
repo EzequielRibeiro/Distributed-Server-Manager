@@ -157,6 +157,8 @@ POLICY_ACTIONS = {"show":"log_policy_show","save":"log_policy_save","audit-show"
 
 def queue_policy(*, user, repo, operations, instance_id, payload):
     context=_authorize(user,repo,instance_id)
+    if isinstance(payload,dict) and payload.get("action")=="reconcile":
+        return reconcile_policy_save(user=user,repo=repo,operations=operations,instance_id=instance_id,payload=payload)
     if not isinstance(payload,dict) or not isinstance(payload.get("action"),str) or payload["action"] not in POLICY_ACTIONS:
         raise ValueError("invalid administrative policy action")
     action=payload["action"]
@@ -179,6 +181,22 @@ def queue_policy(*, user, repo, operations, instance_id, payload):
              action=POLICY_ACTIONS[action],requested_by=str(user.get("username") or "admin"),payload=body)
     return {"operation_id":queued["operation_id"],"status":queued["status"],"action":action,
             "execution_authorized":False}
+
+
+def reconcile_policy_save(*,user,repo,operations,instance_id,payload):
+    context=_authorize(user,repo,instance_id)
+    if (not isinstance(payload,dict) or set(payload)!={"action","instance_id","save_operation_id","show_operation_id","confirm"}
+            or payload["action"]!="reconcile" or payload["instance_id"]!=instance_id or payload["confirm"]!=instance_id
+            or any(not isinstance(payload[k],str) or not re.fullmatch(r"dayz-op-[0-9a-f]{32}",payload[k])
+                   for k in ("save_operation_id","show_operation_id"))):
+        raise ValueError("exact reconciliation identities and instance confirmation required")
+    observed=policy_status(user=user,repo=repo,operations=operations,instance_id=instance_id,
+                           action="show",operation_id=payload["show_operation_id"])
+    if observed["status"]!="completed" or observed.get("policy_persisted") is not True:
+        raise ValueError("verified stored policy required")
+    return operations.reconcile_policy_save(agent_id=str(context["agent_id"]),instance_id=instance_id,
+        save_operation_id=payload["save_operation_id"],show_operation_id=payload["show_operation_id"],
+        requested_by=str(user.get("username") or "admin"))
 
 
 def _checked_policy(value, user, repo, instance_id, agent_id):
@@ -216,8 +234,22 @@ def policy_status(*, user, repo, operations, instance_id, action, operation_id=N
     if row.get("agent_id")!=agent or row.get("instance_id")!=instance_id or row.get("action")!=POLICY_ACTIONS[action]:
         raise PermissionError("policy operation identity mismatch")
     result={"status":row["status"],"action":action,"operation_id":operation_id,"execution_authorized":False}
+    if row["status"]=="reconciled" and action=="save":
+        evidence=row.get("result") or {}
+        if (evidence.get("operation_id")!=operation_id or evidence.get("instance_id")!=instance_id
+                or evidence.get("agent_id")!=agent or evidence.get("original_save_confirmed") is not False
+                or evidence.get("execution_authorized") is not False):
+            raise ValueError("invalid reconciliation evidence")
+        result.update(observed_proposal_sha256=evidence["observed_proposal_sha256"],
+                      show_operation_id=evidence["show_operation_id"],original_save_confirmed=False,
+                      reconciled_at=evidence["reconciled_at"],
+                      message="Revisão desejada observada; recibo original não confirmado.")
+        return result
     if row["status"]!="completed":
-        if row["status"]=="failed":
+        if action=="save" and operations.save_needs_reconciliation(row):
+            result.update(reconciliation_required=True,proposal_sha256=(row.get("payload") or {}).get("proposal_sha256"),
+                          message="Gravação incerta. Após a janela de entrega, solicite uma nova leitura e reconcilie somente a revisão desejada.")
+        elif row["status"]=="failed":
             result["message"]=("Consulta expirada ou instância reatribuída; solicite uma nova consulta." if row.get("last_error") in {"policy_read_expired","policy_read_reassigned"} else
                                "Operação não confirmada. Consulte a política armazenada antes de repetir uma gravação.")
         return result

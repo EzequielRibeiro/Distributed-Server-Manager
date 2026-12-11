@@ -251,3 +251,104 @@ def test_hybrid_negotiates_embedded_contract_without_helper(monkeypatch):
     assert worker.process_hybrid_dayz_operation_cycle(None,ROOT,AGENT)=={"status":"idle"}
     ops.command_for_agent.assert_called_once_with(AGENT,capabilities={})
     ops.mark_delivered.assert_not_called()
+
+
+@pytest.mark.parametrize("receipt_mode",["lost","failed","malformed","late_valid"])
+def test_uncertain_save_reconciliation(fixture,monkeypatch,receipt_mode):
+    import json,sqlite3
+    monkeypatch.syspath_prepend(str(ROOT/"database"))
+    monkeypatch.syspath_prepend(str(ROOT))
+    from dayz_management_repository import DayZManagementRepository,DayZOperationConflict
+    from dayz_management_schema import dayz_management_ddl
+    db=sqlite3.connect(":memory:");db.row_factory=sqlite3.Row
+    db.executescript("CREATE TABLE agents(id TEXT PRIMARY KEY,status TEXT);"
+                     "CREATE TABLE instances(id TEXT PRIMARY KEY,agent_id TEXT,game_id TEXT);"
+                     "CREATE TABLE agent_runtime_inventory(agent_id TEXT PRIMARY KEY,capabilities_json TEXT);"
+                     "INSERT INTO agents VALUES ('agent-a','active'),('agent-b','active');"
+                     "INSERT INTO instances VALUES ('fixture','agent-a','dayz');"+dayz_management_ddl("sqlite"))
+    db.executemany("INSERT INTO agent_runtime_inventory VALUES (?,?)",[(a,json.dumps(CAP)) for a in (AGENT,"agent-b")]);db.commit()
+    class Backend:
+        name="sqlite"
+        @contextmanager
+        def connect(self):yield db
+        @contextmanager
+        def transaction(self):
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                yield db
+    repo,_,record,_,send,_=fixture
+    ops=DayZManagementRepository(Backend())
+    def enqueue(body):return queue_policy(user=ADMIN,repo=repo,operations=ops,instance_id=ID,payload=body)["operation_id"]
+    def status(action,oid):return policy_status(user=ADMIN,repo=repo,operations=ops,instance_id=ID,action=action,operation_id=oid)
+    def report(command,body):return {"operation_id":command["operation_id"],"instance_id":ID,"action":command["action"],"status":"completed","result":body}
+    def show():
+        oid=enqueue({"action":"show","instance_id":ID})
+        cmd=ops.command_for_agent(AGENT,capabilities=CAP)
+        assert cmd["operation_id"]==oid
+        ops.mark_delivered(oid)
+        ops.apply_result(AGENT,report(cmd,handle_policy({"agent_id":AGENT},record,ID,cmd,send=send)))
+        return oid
+    def reconcile(oid,confirm=ID,user=ADMIN):
+        return queue_policy(user=user,repo=repo,operations=ops,instance_id=ID,payload={"action":"reconcile","instance_id":ID,"save_operation_id":sid,"show_operation_id":oid,"confirm":confirm})
+    try:
+        checked=prepare_proposal(user=ADMIN,repo=repo,instance_id=ID)
+        proposal=checked["proposal"]
+        save={k:proposal[k] for k in ("instance_id","policy","investigation_holds")}
+        save.update(action="save",expected="absent",confirm=ID,proposal_sha256=checked["proposal_sha256"])
+        sid=enqueue(save)
+        cmd=ops.command_for_agent(AGENT,capabilities=CAP)
+        assert cmd["operation_id"]==sid
+        ops.mark_delivered(sid)
+        # Simulate persistence followed by lost/failed/malformed transport receipt.
+        actual=report(cmd,handle_policy({"agent_id":AGENT},record,ID,cmd,send=send))
+        if receipt_mode!="lost":
+            bad={**actual,"status":"failed","error":"simulated lost response"} if receipt_mode in {"failed","late_valid"} else {**actual,"result":{**actual["result"],"request_id":"foreign"}}
+            ack=ops.apply_result(AGENT,bad)
+            assert ack["receipt_acknowledged"] is True and ack["status"]=="failed"
+            assert ops.snapshot(sid)["status"]=="delivered"
+            assert status("save",sid)["reconciliation_required"] is True
+            assert ops.command_for_agent(AGENT,capabilities=CAP) is None
+        if receipt_mode=="late_valid":
+            ops.apply_result(AGENT,actual)
+            assert status("save",sid)["status"]=="completed"
+            return
+        early=show()
+        with pytest.raises((ValueError,DayZOperationConflict)):reconcile(early)
+        # Advance only the disposable database's scheduled timestamp; no host clock changes.
+        old=(datetime.now(timezone.utc)-timedelta(seconds=400)).isoformat()
+        db.execute("UPDATE dayz_operations SET scheduled_at=? WHERE operation_id=?",(old,sid))
+        db.execute("UPDATE dayz_operations SET created_at=? WHERE operation_id=?",(old,early));db.commit()
+        assert status("save",sid)["reconciliation_required"] is True
+        assert ops.command_for_agent(AGENT,capabilities=CAP) is None
+        with pytest.raises(DayZOperationConflict):enqueue({**save,"expected":"b"*64})
+        with pytest.raises(ValueError):reconcile(early)
+        fresh=show()
+        with pytest.raises(PermissionError):reconcile(fresh,user={"role":"customer"})
+        with pytest.raises(ValueError):reconcile(fresh,confirm="another")
+        # A valid read of a different policy cannot authorize reconciliation.
+        other=prepare_proposal(user=ADMIN,repo=repo,instance_id=ID,payload={"instance_id":ID,"policy":{**proposal["policy"],"log":{"days":8,"count":100}},"investigation_holds":[]})
+        alternate=other["proposal_sha256"]
+        row=ops.snapshot(fresh);body=row["result"]
+        body["result"]["proposal_sha256"]=alternate
+        body["result"]["policy"]["proposal_sha256"]=alternate
+        body["result"]["policy"]["proposal"]=other["proposal"]
+        db.execute("UPDATE dayz_operations SET result_json=? WHERE operation_id=?",(json.dumps(body),fresh));db.commit()
+        with pytest.raises(DayZOperationConflict,match="desired revision"):reconcile(fresh)
+        assert ops.snapshot(sid)["status"]=="delivered"
+        # A prior Agent observation cannot clear a pending write after reassignment.
+        db.execute("UPDATE instances SET agent_id='agent-b' WHERE id=?",(ID,));db.commit();record["agent_id"]="agent-b"
+        with pytest.raises(PermissionError):reconcile(fresh)
+        db.execute("UPDATE instances SET agent_id=? WHERE id=?",(AGENT,ID));db.commit();record["agent_id"]=AGENT
+        fresh=show()
+        evidence=reconcile(fresh)
+        assert evidence["status"]=="reconciled" and evidence["original_save_confirmed"] is False
+        assert evidence["observed_proposal_sha256"]==save["proposal_sha256"]
+        assert evidence["execution_authorized"] is False
+        assert ops.snapshot(sid)["status"]=="reconciled"
+        assert status("save",sid)["status"]=="reconciled"
+        assert reconcile(fresh)==evidence
+        # Late original success acknowledges transport without rewriting history.
+        assert ops.apply_result(AGENT,actual)["persisted_status"]=="reconciled"
+        assert ops.snapshot(sid)["result"]==evidence
+        assert enqueue({**save,"expected":save["proposal_sha256"]})!=sid
+    finally:db.close()
