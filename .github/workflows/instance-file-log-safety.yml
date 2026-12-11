@@ -1,0 +1,83 @@
+name: Instance File and Log Safety
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/instance-file-log-safety.yml'
+      - 'agents/linux/runtime/**'
+      - 'agents/linux/services/capivara-dayz-log-policy*'
+      - 'update-manager/provision-dayz-log-policy.py'
+      - 'update-manager/game-uptime-release-provenance.py'
+      - 'agents/windows/runtime/**'
+      - 'dashboard/**'
+      - 'database/instance_file_repository.py'
+      - 'tests/instance_file_*'
+      - 'tests/customer_instance_file_security_test.py'
+      - 'tests/dayz_log_*'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/instance-file-log-safety.yml'
+      - 'agents/linux/runtime/**'
+      - 'agents/linux/services/capivara-dayz-log-policy*'
+      - 'update-manager/provision-dayz-log-policy.py'
+      - 'update-manager/game-uptime-release-provenance.py'
+      - 'agents/windows/runtime/**'
+      - 'dashboard/**'
+      - 'database/instance_file_repository.py'
+      - 'tests/instance_file_*'
+      - 'tests/customer_instance_file_security_test.py'
+      - 'tests/dayz_log_*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: instance-file-log-safety-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  isolated:
+    name: Isolated file listing and log policy regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install test runner in isolated environment
+        run: |
+          python -m venv "$RUNNER_TEMP/dsm-file-tests"
+          "$RUNNER_TEMP/dsm-file-tests/bin/python" -m pip install --disable-pip-version-check pytest==8.4.2
+      - name: Validate file manager and log module syntax
+        run: |
+          node --check dashboard/web/customer-instance-v2.js
+          node --check dashboard/web/controller-instance-core.js
+          python -m py_compile agents/linux/runtime/instance_files_client.py agents/windows/runtime/instance_files_client.py agents/linux/runtime/dayz_log_diagnostics.py agents/linux/runtime/dayz_log_retention.py agents/linux/runtime/local_cli.py
+      - name: Exercise large listings, filters, snapshots and browser cache
+        run: |
+          test "$(id -u)" != 0
+          PY="$RUNNER_TEMP/dsm-file-tests/bin/python"
+          "$PY" -m pytest -q tests/instance_file_pagination_test.py
+          "$PY" -m pytest -q tests/instance_file_page_cache_test.py
+          "$PY" -m pytest -q tests/customer_instance_file_security_test.py
+          "$PY" -m pytest -q tests/instance_file_queue_priority_test.py
+      - name: Exercise read-only diagnostics, holds and retention planning
+        run: |
+          PY="$RUNNER_TEMP/dsm-file-tests/bin/python"
+          "$PY" -m pytest -q tests/dayz_log_diagnostics_test.py
+          "$PY" -m pytest -q tests/dayz_log_retention_test.py
+          "$PY" -m pytest -q tests/dayz_log_diagnostics_cli_test.py
+          "$PY" -m pytest -q tests/dayz_log_policy_store_test.py
+          "$PY" -m pytest -q tests/dayz_log_admin_proposal_test.py
+          "$PY" -m pytest -q tests/dayz_log_remote_preview_test.py
+          "$PY" -m pytest -q tests/dayz_log_policy_helper_test.py
+          "$PY" -m pytest -q tests/dayz_log_policy_provision_test.py
+          "$PY" -m pytest -q tests/dayz_log_policy_transport_test.py
+          "$PY" -m pytest -q tests/dayz_log_policy_remote_test.py

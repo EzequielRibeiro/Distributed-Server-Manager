@@ -169,6 +169,7 @@ def detect_capabilities() -> dict[str, object]:
         "content_providers": content_providers,
         "content_security_contract": 1,
         "content_security": content_security,
+        "dayz_log_policy_contract": 1,  # protocol only, not helper readiness or authorization
         "native-linux": True,
         "systemd": Path("/run/systemd/system").exists(),
         "steamcmd": steamcmd_ready,

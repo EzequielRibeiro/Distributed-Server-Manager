@@ -1,6 +1,6 @@
 """Agent-owned safe file manager for Windows game-server instances."""
 from __future__ import annotations
-import base64,io,json,os,shutil,tarfile,tempfile,zipfile
+import base64,io,json,os,shutil,stat,tarfile,tempfile,zipfile
 from datetime import datetime,timezone
 from pathlib import Path
 from typing import Any
@@ -75,18 +75,202 @@ def _quota(root,policy,added,replacing=None):
  if limit is None:return
  previous=replacing.stat().st_size if replacing is not None and replacing.is_file() and not replacing.is_symlink() else 0;projected=_usage(root)-previous+max(0,int(added))
  if projected>limit:raise OSError(f"storage quota exceeded: {projected} > {limit}")
-def _entry(root,p):
- s=p.stat();return {"name":p.name,"path":p.relative_to(root).as_posix(),"directory":p.is_dir(),"size":None if p.is_dir() else s.st_size,"modified_at":int(s.st_mtime),"editable":p.is_file() and p.suffix.lower() in EDITABLE_SUFFIXES and s.st_size<=2*1024*1024}
-def _list(root,path,policy):
- d=_resolve(root,path)
- if not d.is_dir():raise ValueError("path is not a directory")
- out=[]
- for p in sorted(d.iterdir(),key=lambda x:(not x.is_dir(),x.name.lower())):
-  if p.is_symlink():continue
-  try:_guard(p.relative_to(root),policy)
-  except PermissionError:continue
-  out.append(_entry(root,p))
- return {"path":d.relative_to(root).as_posix() or ".","entries":out,"usage_bytes":_usage(root),"limit_bytes":_limit(policy)}
+def _entry(root, path, info=None):
+    """One non-following stat for metadata; never expose links or reparse points."""
+    info = info if info is not None else path.lstat()
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+        return None
+    directory = stat.S_ISDIR(info.st_mode)
+    return {
+        "name": path.name,
+        "path": path.relative_to(root).as_posix(),
+        "directory": directory,
+        "size": None if directory else info.st_size,
+        "modified_at": int(info.st_mtime),
+        "editable": stat.S_ISREG(info.st_mode) and path.suffix.lower() in EDITABLE_SUFFIXES and info.st_size <= 2 * 1024 * 1024,
+    }
+
+
+# Bound work per paginated command; never return a misleading partial total.
+_MAX_PAGED_DIRECTORY_ENTRIES = 50000
+
+
+def _listing_scan_options(payload):
+    if not payload or "list_version" not in payload:
+        return None, None
+    # Validate the entire request before any directory enumeration.
+    _page_listing({"entries": []}, payload)
+    options = payload.get("filters", {})
+    query = options.get("query", "").strip().lower()
+    extension = options.get("extension", "").strip().lower().lstrip(".")
+    if not query and not extension:
+        return None, _MAX_PAGED_DIRECTORY_ENTRIES
+    def matches(name):
+        lowered = name.lower()
+        return (not query or query in lowered) and (not extension or lowered.endswith("." + extension))
+    return matches, _MAX_PAGED_DIRECTORY_ENTRIES
+
+
+def _scan_children(directory, virtual_names=None, *, name_matches=None, scan_limit=None):
+    """Enumerate one directory, including the virtual DayZ root without readdir."""
+    if virtual_names is not None:
+        for name in virtual_names:
+            if name_matches is not None and not name_matches(name):
+                continue
+            path = directory / name
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                yield path, info
+        return
+    with os.scandir(directory) as children:
+        for index, child in enumerate(children):
+            if scan_limit is not None and index >= scan_limit:
+                raise ValueError("directory listing exceeds safe scan limit; organize directory before retrying")
+            if name_matches is not None and not name_matches(child.name):
+                continue
+            try:
+                info = child.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                # A concurrent log rotation removed this name.
+                continue
+            yield directory / child.name, info
+
+
+def _filter_listing(entries, options):
+    """Validate and apply customer listing filters before pagination."""
+    if not isinstance(options, dict) or set(options) - {"query", "extension", "sort", "kind", "modified_from", "modified_before", "min_bytes", "max_bytes"}:
+        raise ValueError("invalid directory listing filters")
+    query = options.get("query", "")
+    extension = options.get("extension", "")
+    sort = options.get("sort", "name")
+    kind = options.get("kind", "all")
+    if not isinstance(query, str) or len(query) > 200:
+        raise ValueError("invalid directory search")
+    if not isinstance(extension, str) or len(extension) > 32:
+        raise ValueError("invalid directory extension")
+    extension = extension.strip().lower().lstrip(".")
+    if extension and (not extension.isascii() or not all(c.isalnum() or c in "._-" for c in extension)):
+        raise ValueError("invalid directory extension")
+    if sort not in ("name", "modified", "size") or kind not in ("all", "files", "directories"):
+        raise ValueError("invalid directory listing order or kind")
+    # UTC epoch seconds and byte counts; reject booleans and coercion.
+    bounds = {}
+    for key in ("modified_from", "modified_before", "min_bytes", "max_bytes"):
+        if key not in options:
+            continue
+        value = options[key]
+        if type(value) is not int or not 0 <= value <= 9007199254740991:
+            raise ValueError("invalid directory listing range")
+        bounds[key] = value
+    if ("modified_from" in bounds and "modified_before" in bounds
+            and bounds["modified_from"] >= bounds["modified_before"]):
+        raise ValueError("invalid directory modification range")
+    if ("min_bytes" in bounds and "max_bytes" in bounds
+            and bounds["min_bytes"] > bounds["max_bytes"]):
+        raise ValueError("invalid directory size range")
+    query = query.strip().lower()
+    filtered = []
+    for entry in entries:
+        directory = entry["directory"]
+        name = entry["name"]
+        if kind == "files" and directory or kind == "directories" and not directory:
+            continue
+        if query and query not in name.lower():
+            continue
+        if extension and (directory or not name.lower().endswith("." + extension)):
+            continue
+        if "modified_from" in bounds and entry["modified_at"] < bounds["modified_from"]:
+            continue
+        if "modified_before" in bounds and entry["modified_at"] >= bounds["modified_before"]:
+            continue
+        if "min_bytes" in bounds or "max_bytes" in bounds:
+            size = entry["size"]
+            if directory or type(size) is not int or size < 0:
+                continue
+            if size < bounds.get("min_bytes", 0) or size > bounds.get("max_bytes", 9007199254740991):
+                continue
+        filtered.append(entry)
+    def key(entry):
+        directory = entry["directory"]
+        name = entry["name"]
+        value = 0
+        if sort == "modified":
+            value = -entry["modified_at"]
+        elif sort == "size" and not directory:
+            value = -(entry["size"] or 0)
+        return (not directory, value, name.lower(), name)
+    return sorted(filtered, key=key)
+
+
+def _page_listing(result, payload):
+    """Opt-in v1 pagination; legacy callers still receive the complete list."""
+    if not payload or "list_version" not in payload:
+        return result
+    if type(payload["list_version"]) is not int or payload["list_version"] != 1:
+        raise ValueError("unsupported directory listing version")
+    offset = payload.get("offset", 0)
+    limit = payload.get("limit", 100)
+    if type(offset) is not int or not 0 <= offset <= 2147483647:
+        raise ValueError("invalid directory listing offset")
+    if type(limit) is not int or not 1 <= limit <= 200:
+        raise ValueError("invalid directory listing limit")
+    entries = result["entries"]
+    metadata = {}
+    if "filters" in payload or "range_filters" in payload:
+        import hashlib
+        filters = payload.get("filters", {})
+        ranges = payload.get("range_filters", {})
+        if not isinstance(filters, dict) or not isinstance(ranges, dict) or set(ranges) - {"modified_from", "modified_before", "min_bytes", "max_bytes"}:
+            raise ValueError("invalid directory listing filters")
+        entries = _filter_listing(entries, {**filters, **ranges})
+        # Hash only the ordered names/types, not live file sizes or timestamps.
+        # Metadata changes that reorder the selected results change this token.
+        identity = [[e["name"], e["directory"]] for e in entries]
+        token = hashlib.sha256(json.dumps(identity, ensure_ascii=True, separators=(",", ":")).encode("ascii")).hexdigest()
+        previous = payload.get("snapshot")
+        if previous is not None and (not isinstance(previous, str) or len(previous) != 64
+                                     or any(c not in "0123456789abcdef" for c in previous)):
+            raise ValueError("invalid directory listing snapshot")
+        changed = previous is not None and previous != token
+        if changed:
+            offset = 0
+        metadata = {"filters_applied": True, "snapshot": token, "snapshot_changed": changed}
+        if "range_filters" in payload:
+            metadata["ranges_applied"] = True
+    total = len(entries)
+    offset = min(offset, ((total - 1) // limit) * limit if total else 0)
+    end = min(offset + limit, total)
+    return {**result, "entries": entries[offset:end], "pagination": {
+        "version": 1, "offset": offset, "limit": limit, "total": total,
+        "next_offset": end if end < total else None,
+        "previous_offset": max(0, offset - limit) if offset else None,
+        **metadata,
+    }}
+
+
+def _list(root, path, policy, payload=None):
+    directory = _resolve(root, path)
+    _guard(directory.relative_to(root), policy)
+    if not directory.is_dir():
+        raise ValueError("path is not a directory")
+    name_matches, scan_limit = _listing_scan_options(payload)
+    entries = []
+    for child, info in _scan_children(directory, name_matches=name_matches, scan_limit=scan_limit):
+        try:
+            _guard(child.relative_to(root), policy)
+        except PermissionError:
+            continue
+        entry = _entry(root, child, info)
+        if entry is not None:
+            entries.append(entry)
+    if not payload or ("filters" not in payload and "range_filters" not in payload) or "list_version" not in payload:
+        entries.sort(key=lambda entry: (not entry["directory"], entry["name"].lower(), entry["name"]))
+    return {"path": directory.relative_to(root).as_posix() or ".", "entries": entries, "usage_bytes": None, "limit_bytes": _limit(policy)}
+
+
 def _read_text(root,path,policy):
  p=_resolve(root,path);rel=p.relative_to(root);_guard(rel,policy)
  if not p.is_file() or p.suffix.lower() not in EDITABLE_SUFFIXES:raise ValueError("file is not editable text")
@@ -189,7 +373,7 @@ def execute(config,command):
   if isinstance(supplied.get("fields"),dict) and supplied.get("fields"):surface_spec["catalog_server_settings"]=supplied
   elif not isinstance(declaration.get("fields"),dict) or not declaration.get("fields"):surface_spec["catalog_server_settings"]=supplied
   return observed_surface(surface_spec)
- if action=="list":return _list(root,path,policy)
+ if action=="list":return _page_listing(_list(root,path,policy,payload),payload)
  if action=="usage":return {"usage_bytes":_usage(root),"limit_bytes":_limit(policy)}
  if action=="read_text":return _read_text(root,path,policy)
  if action=="write_text":return _write_text(root,path,payload,policy)

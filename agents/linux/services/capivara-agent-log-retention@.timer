@@ -1,0 +1,11 @@
+[Unit]
+Description=Optional daily log retention simulation for %i
+
+[Timer]
+OnCalendar=*-*-* 09:00:00 UTC
+Persistent=false
+AccuracySec=1min
+Unit=capivara-agent-log-retention@%i.service
+
+[Install]
+WantedBy=timers.target

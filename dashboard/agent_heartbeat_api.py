@@ -202,8 +202,10 @@ def _native_restart_exchange(agent_id,body,*,backend,deliver_commands=True):
 def _dayz_operation_exchange(agent_id,body,*,backend,deliver_commands=True):
  repo=DayZManagementRepository(backend);repo.initialize();state=None;reported=body.get("dayz_operation_result")
  if isinstance(reported,dict):state=repo.apply_result(agent_id,reported)
- cmd=repo.command_for_agent(agent_id) if deliver_commands else None
- if cmd is not None:repo.mark_delivered(str(cmd["operation_id"]))
+ cmd=repo.command_for_agent(agent_id,capabilities=body.get("capabilities")) if deliver_commands else None
+ if cmd is not None:
+  delivered=repo.mark_delivered(str(cmd["operation_id"]))
+  if cmd.get("action") in {"log_policy_show","log_policy_save","log_policy_audit_show"} and (not isinstance(delivered,dict) or delivered.get("status")!="delivered"):cmd=None
  return cmd,state
 
 def _storage_pool_migration_exchange(agent_id,body,*,backend):

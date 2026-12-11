@@ -506,16 +506,43 @@ def process_hybrid_dayz_operation_cycle(backend, root: Path, agent_id: str) -> d
     """Execute one due DayZ map/wipe operation through the embedded Agent."""
     repository = DayZManagementRepository(backend)
     repository.initialize()
-    command = repository.command_for_agent(agent_id)
-    if not isinstance(command, dict):
-        return {"status": "idle"}
-    operation_id = str(command.get("operation_id") or "").strip()
-    repository.mark_delivered(operation_id)
     runtime_dir = root / "agents" / "linux" / "runtime"
     common_dir = root / "agents" / "common"
     for item in (runtime_dir, common_dir):
         if str(item) not in sys.path:sys.path.insert(0,str(item))
+    # Check the embedded runtime rather than relying on cached inventory.
+    capabilities = {}
+    try:
+        from dayz_log_policy_remote import POLICY_CONTRACT
+        capabilities["dayz_log_policy_contract"] = POLICY_CONTRACT
+    except ImportError:
+        pass
     import dayz_operation_client
+    # Flush a persisted administrative receipt independently of whether its
+    # original command is still eligible for dispatch. This is essential after
+    # a worker crash between helper persistence and the database acknowledgement.
+    policy_actions={"log_policy_show","log_policy_save","log_policy_audit_show"}
+    if capabilities.get("dayz_log_policy_contract")==1:
+        pending=dayz_operation_client.read_result(actions=policy_actions)
+        if isinstance(pending,dict):
+            oid=str(pending.get("operation_id") or "")
+            try:
+                accepted=repository.apply_result(agent_id,pending)
+            except (KeyError,PermissionError,ValueError):
+                # Keep rejected evidence for an administrator; do not abort
+                # the rest of the Hybrid heartbeat (telemetry/backup/etc.).
+                return {"status":"policy_receipt_rejected","operation_id":oid}
+            if isinstance(accepted,dict) and accepted.get("status") in {"completed","failed","canceled"}:
+                dayz_operation_client.clear_result(oid)
+            else:
+                return {"status":"policy_receipt_pending","operation_id":oid}
+    command = repository.command_for_agent(agent_id,capabilities=capabilities)
+    if not isinstance(command, dict):
+        return {"status": "idle"}
+    operation_id = str(command.get("operation_id") or "").strip()
+    delivered=repository.mark_delivered(operation_id)
+    if command.get("action") in policy_actions and (not isinstance(delivered,dict) or delivered.get("status")!="delivered"):
+        return {"status":"idle"}
     previous_template = os.environ.get("CAPIVARA_MATERIALIZER_UNIT_TEMPLATE")
     os.environ["CAPIVARA_MATERIALIZER_UNIT_TEMPLATE"] = "dsm-hybrid-agent-materialize@{instance_id}.service"
     try:
