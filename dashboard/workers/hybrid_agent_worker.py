@@ -499,15 +499,22 @@ def process_hybrid_dayz_operation_cycle(backend, root: Path, agent_id: str) -> d
     """Execute one due DayZ map/wipe operation through the embedded Agent."""
     repository = DayZManagementRepository(backend)
     repository.initialize()
-    command = repository.command_for_agent(agent_id)
-    if not isinstance(command, dict):
-        return {"status": "idle"}
-    operation_id = str(command.get("operation_id") or "").strip()
-    repository.mark_delivered(operation_id)
     runtime_dir = root / "agents" / "linux" / "runtime"
     common_dir = root / "agents" / "common"
     for item in (runtime_dir, common_dir):
         if str(item) not in sys.path:sys.path.insert(0,str(item))
+    # Check the embedded runtime rather than relying on cached inventory.
+    capabilities = {}
+    try:
+        from dayz_log_policy_remote import POLICY_CONTRACT
+        capabilities["dayz_log_policy_contract"] = POLICY_CONTRACT
+    except ImportError:
+        pass
+    command = repository.command_for_agent(agent_id,capabilities=capabilities)
+    if not isinstance(command, dict):
+        return {"status": "idle"}
+    operation_id = str(command.get("operation_id") or "").strip()
+    repository.mark_delivered(operation_id)
     import dayz_operation_client
     previous_template = os.environ.get("CAPIVARA_MATERIALIZER_UNIT_TEMPLATE")
     os.environ["CAPIVARA_MATERIALIZER_UNIT_TEMPLATE"] = "dsm-hybrid-agent-materialize@{instance_id}.service"

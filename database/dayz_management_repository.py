@@ -18,6 +18,12 @@ _POLICY_READ_SQL="('log_policy_show','log_policy_audit_show')"
 _CURRENT_ASSIGNMENT_SQL="EXISTS (SELECT 1 FROM instances i WHERE i.id=dayz_operations.instance_id AND i.agent_id=dayz_operations.agent_id AND LOWER(i.game_id)='dayz')"
 
 
+def supports_policy_contract(capabilities):
+    return (isinstance(capabilities,dict)
+            and type(capabilities.get("dayz_log_policy_contract")) is int
+            and capabilities["dayz_log_policy_contract"] == 1)
+
+
 def _preview_cutoff():
     return (datetime.now(timezone.utc)-timedelta(seconds=PREVIEW_TTL_SECONDS)).isoformat().replace("+00:00","Z")
 VALID_ACTIONS={"discover_missions","change_mission","wipe","apply_battleye_directory"}|ADMIN_ACTIONS
@@ -52,6 +58,15 @@ class DayZManagementRepository:
         s.execute(f"UPDATE dayz_operations SET status='failed',last_error='policy_read_reassigned',completed_at={ph},updated_at={ph}"+base+" AND NOT "+_CURRENT_ASSIGNMENT_SQL,(now,now,scope_value))
         s.execute(f"UPDATE dayz_operations SET status='failed',last_error='policy_read_expired',completed_at={ph},updated_at={ph}"+base+f" AND created_at<={ph}",(now,now,scope_value,_preview_cutoff()))
 
+    def _advertised_policy_contract(self,s,agent_id):
+        ph=self.dialect.placeholder
+        row=s.execute(f"SELECT capabilities_json FROM agent_runtime_inventory WHERE agent_id={ph}",(agent_id,)).fetchone()
+        if row is None:return False
+        raw=row["capabilities_json"]
+        try:capabilities=raw if isinstance(raw,dict) else json.loads(raw or "{}")
+        except (TypeError,ValueError):return False
+        return supports_policy_contract(capabilities)
+
     def refresh_admin_policy_reads(self,instance_id):
         with self.session(transaction=True) as s:
             self._retire_policy_reads(s,scope_column="instance_id",scope_value=instance_id)
@@ -82,6 +97,8 @@ class DayZManagementRepository:
                     if existing["agent_id"]!=agent_id and action=="log_policy_save":
                         raise DayZOperationConflict("previous Agent policy save is unconfirmed; administrative reconciliation required")
                     raise DayZOperationConflict("a different policy operation is already pending")
+                if not self._advertised_policy_contract(s,agent_id):
+                    raise ValueError("Agent does not advertise DayZ log policy contract v1")
             if action == ADMIN_PREVIEW_ACTION:
                 # Expire only read-only previews, never lifecycle operations.
                 now=utc_timestamp()
@@ -115,12 +132,15 @@ class DayZManagementRepository:
             try:value[target]=json.loads(raw) if raw else None
             except (TypeError,ValueError):value[target]=None
         return value
-    def command_for_agent(self,agent_id:str)->dict[str,Any]|None:
+    def command_for_agent(self,agent_id:str,*,capabilities=None)->dict[str,Any]|None:
         ph=self.dialect.placeholder;now=utc_timestamp()
         with self.session(transaction=True) as s:
             s.execute(f"UPDATE dayz_operations SET status='failed',last_error='preview_expired',completed_at={ph},updated_at={ph} WHERE agent_id={ph} AND action={ph} AND status IN ('queued','delivered') AND created_at<={ph}",(now,now,str(agent_id),ADMIN_PREVIEW_ACTION,_preview_cutoff()))
             self._retire_policy_reads(s,scope_column="agent_id",scope_value=str(agent_id))
-            row=s.execute("SELECT operation_id FROM dayz_operations "+f"WHERE agent_id={ph} AND status IN ('queued','delivered') AND scheduled_at<={ph} AND (action NOT IN ('log_policy_show','log_policy_save','log_policy_audit_show') OR {_CURRENT_ASSIGNMENT_SQL}) ORDER BY CASE WHEN action='log_retention_preview' THEN 1 ELSE 0 END,CASE WHEN action IN ('log_policy_show','log_policy_save','log_policy_audit_show') THEN 1 ELSE 0 END,scheduled_at,created_at LIMIT 1",(str(agent_id),now)).fetchone()
+            # A live transport must affirm the exact protocol; stored inventory
+            # alone is insufficient after downgrade or a mixed-version restart.
+            policy_filter="" if supports_policy_contract(capabilities) else " AND action NOT IN ('log_policy_show','log_policy_save','log_policy_audit_show')"
+            row=s.execute("SELECT operation_id FROM dayz_operations "+f"WHERE agent_id={ph} AND status IN ('queued','delivered') AND scheduled_at<={ph} AND (action NOT IN ('log_policy_show','log_policy_save','log_policy_audit_show') OR {_CURRENT_ASSIGNMENT_SQL}){policy_filter} ORDER BY CASE WHEN action='log_retention_preview' THEN 1 ELSE 0 END,CASE WHEN action IN ('log_policy_show','log_policy_save','log_policy_audit_show') THEN 1 ELSE 0 END,scheduled_at,created_at LIMIT 1",(str(agent_id),now)).fetchone()
         if row is None:return None
         state=self.snapshot(str(row["operation_id"]))
         return {k:state.get(k) for k in ("operation_id","agent_id","instance_id","action","scheduled_at","payload")}

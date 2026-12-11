@@ -303,3 +303,16 @@ Agent remain available. This does not establish a distributed reassignment fence
 or prove that a previously dispatched write was not committed. No service or
 permissions are enabled; version negotiation and isolated systemd/Hybrid
 acceptance remain separate gates.
+
+
+## Increment 16 — mixed-version contract gate
+
+Linux advertises integer dayz_log_policy_contract=1 as a protocol marker,
+not a claim of socket readiness, enrollment or permission. New policy requests
+require a matching stored Agent inventory; delivery additionally requires the
+exact marker in the current authenticated heartbeat or embedded Hybrid runtime.
+Missing, malformed, boolean, string or unknown versions fail closed for these
+three actions only; ordinary DayZ operations and existing remote preview are
+unchanged. Pending saves are retained and late results still accepted for
+reconciliation, including during a downgrade. No service activation or access
+grant is implied. A fresh inventory after upgrade is required for new requests.

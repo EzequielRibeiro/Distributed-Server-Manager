@@ -15,6 +15,7 @@ try:
 finally:
     del sys.path[:2]
 ID="fixture";AGENT="agent-a";OID="dayz-op-"+"a"*32;ADMIN={"role":"admin","username":"tester"}
+CAP={"dayz_log_policy_contract":1}
 
 
 @pytest.fixture
@@ -104,7 +105,9 @@ def test_sql_policy_queue(fixture):
     db.executescript("CREATE TABLE agents(id TEXT PRIMARY KEY,status TEXT);"
                      "CREATE TABLE instances(id TEXT PRIMARY KEY,agent_id TEXT,game_id TEXT);"
                      "INSERT INTO agents VALUES ('agent-a','active'),('agent-b','active');"
-                     "INSERT INTO instances VALUES ('fixture','agent-a','dayz');"+dayz_management_ddl("sqlite"))
+                     "INSERT INTO instances VALUES ('fixture','agent-a','dayz');"
+                     "CREATE TABLE agent_runtime_inventory(agent_id TEXT PRIMARY KEY,capabilities_json TEXT);"
+                     +dayz_management_ddl("sqlite"))
     db.commit()
     class Backend:
         name="sqlite"
@@ -119,6 +122,15 @@ def test_sql_policy_queue(fixture):
     ops=DayZManagementRepository(Backend())
     try:
         show={"action":"show","instance_id":ID}
+        import json
+        with pytest.raises(ValueError,match="contract v1"):
+            queue_policy(user=ADMIN,repo=repo,operations=ops,instance_id=ID,payload=show)
+        for bad in ({}, {"dayz_log_policy_contract":True}, {"dayz_log_policy_contract":"1"}, {"dayz_log_policy_contract":2}):
+            db.execute("INSERT OR REPLACE INTO agent_runtime_inventory VALUES (?,?)",(AGENT,json.dumps(bad)));db.commit()
+            with pytest.raises(ValueError,match="contract v1"):
+                queue_policy(user=ADMIN,repo=repo,operations=ops,instance_id=ID,payload=show)
+        db.executemany("INSERT OR REPLACE INTO agent_runtime_inventory VALUES (?,?)",
+                       [(a,json.dumps(CAP)) for a in (AGENT,"agent-b")]);db.commit()
         oid=queue_policy(user=ADMIN,repo=repo,operations=ops,instance_id=ID,payload=show)["operation_id"]
         assert queue_policy(user=ADMIN,repo=repo,operations=ops,instance_id=ID,payload=show)["operation_id"]==oid
         assert ops.list_for_instance(ID)==[]
@@ -126,7 +138,11 @@ def test_sql_policy_queue(fixture):
         normal=ops.enqueue(agent_id=AGENT,instance_id=ID,action="discover_missions")
         assert ops.command_for_agent(AGENT)["operation_id"]==normal["operation_id"]
         ops.apply_result(AGENT,{"operation_id":normal["operation_id"],"instance_id":ID,"status":"completed","action":"discover_missions"})
-        command=ops.command_for_agent(AGENT)
+        # Current heartbeat capability, not cached inventory, controls delivery.
+        for cap in (None,{},{"dayz_log_policy_contract":True},{"dayz_log_policy_contract":"1"},{"dayz_log_policy_contract":2}):
+            assert ops.command_for_agent(AGENT,capabilities=cap) is None
+            assert ops.snapshot(oid)["status"]=="queued"
+        command=ops.command_for_agent(AGENT,capabilities=CAP)
         assert command["operation_id"]==oid
         report={"operation_id":oid,"instance_id":ID,"action":command["action"],"status":"completed",
                 "result":handle_policy({"agent_id":AGENT},record,ID,command,send=send)}
@@ -142,7 +158,9 @@ def test_sql_policy_queue(fixture):
         sid=queue_policy(user=ADMIN,repo=repo,operations=ops,instance_id=ID,payload=save)["operation_id"]
         ops.mark_delivered(sid)
         db.execute("UPDATE dayz_operations SET created_at=? WHERE operation_id=?",("2020-01-01T00:00:00Z",sid));db.commit()
-        assert ops.command_for_agent(AGENT)["operation_id"]==sid
+        assert ops.command_for_agent(AGENT) is None
+        assert ops.snapshot(sid)["status"]=="delivered"
+        assert ops.command_for_agent(AGENT,capabilities=CAP)["operation_id"]==sid
         assert ops.snapshot(sid)["status"]=="delivered"
         assert queue_policy(user=ADMIN,repo=repo,operations=ops,instance_id=ID,payload=save)["operation_id"]==sid
         with pytest.raises(DayZOperationConflict):
@@ -169,7 +187,7 @@ def test_sql_policy_queue(fixture):
         assert ops.snapshot(sid)["status"]=="delivered"
         aid3=queue_policy(user=ADMIN,repo=repo,operations=ops,instance_id=ID,payload=audit)["operation_id"]
         assert aid3!=aid2
-        assert ops.command_for_agent("agent-b")["operation_id"]==aid3
+        assert ops.command_for_agent("agent-b",capabilities=CAP)["operation_id"]==aid3
         with pytest.raises(DayZOperationConflict,match="reconciliation"):
             queue_policy(user=ADMIN,repo=repo,operations=ops,instance_id=ID,payload=save)
         with pytest.raises(PermissionError):
@@ -188,3 +206,48 @@ def test_policy_controls_and_customer_boundary():
     assert 'id="log-store-save" type="button" class="btn primary" disabled' in html
     assert 'storeShowVerified=false' in js and 'window.confirm(' in js
     assert 'current.get("action") in {"log_policy_show","log_policy_save","log_policy_audit_show"}' in customer
+
+
+def test_heartbeat_negotiates_live_contract_and_accepts_old_receipt(monkeypatch):
+    import sys
+    monkeypatch.syspath_prepend(str(ROOT/"database"))
+    monkeypatch.syspath_prepend(str(ROOT/"dashboard"))
+    import agent_heartbeat_api as heartbeat
+    ops=Mock()
+    ops.command_for_agent.return_value=None
+    ops.apply_result.return_value={"status":"completed"}
+    monkeypatch.setattr(heartbeat,"DayZManagementRepository",lambda backend:ops)
+    report={"operation_id":OID,"status":"completed"}
+    assert heartbeat._dayz_operation_exchange(AGENT,{"dayz_operation_result":report},backend=None)==(None,{"status":"completed"})
+    ops.apply_result.assert_called_once_with(AGENT,report)
+    ops.command_for_agent.assert_called_once_with(AGENT,capabilities=None)
+    ops.reset_mock()
+    ops.command_for_agent.return_value={"operation_id":OID}
+    assert heartbeat._dayz_operation_exchange(AGENT,{"capabilities":CAP},backend=None)[0]=={"operation_id":OID}
+    ops.command_for_agent.assert_called_once_with(AGENT,capabilities=CAP)
+    ops.mark_delivered.assert_called_once_with(OID)
+    ops.reset_mock()
+    heartbeat._dayz_operation_exchange(AGENT,{"capabilities":CAP,"dayz_operation_result":report},backend=None,deliver_commands=False)
+    ops.command_for_agent.assert_not_called()
+    ops.apply_result.assert_called_once_with(AGENT,report)
+
+
+def test_hybrid_negotiates_embedded_contract_without_helper(monkeypatch):
+    import sys
+    from types import ModuleType
+    monkeypatch.syspath_prepend(str(ROOT/"database"))
+    monkeypatch.syspath_prepend(str(ROOT/"dashboard"))
+    monkeypatch.syspath_prepend(str(ROOT/"dashboard/workers"))
+    import hybrid_agent_worker as worker
+    ops=Mock()
+    ops.command_for_agent.return_value=None
+    monkeypatch.setattr(worker,"DayZManagementRepository",lambda backend:ops)
+    assert worker.process_hybrid_dayz_operation_cycle(None,ROOT,AGENT)=={"status":"idle"}
+    ops.command_for_agent.assert_called_once_with(AGENT,capabilities=CAP)
+    ops.mark_delivered.assert_not_called()
+    ops.reset_mock()
+    # A legacy embedded runtime has no protocol marker.
+    monkeypatch.setitem(sys.modules,"dayz_log_policy_remote",ModuleType("dayz_log_policy_remote"))
+    assert worker.process_hybrid_dayz_operation_cycle(None,ROOT,AGENT)=={"status":"idle"}
+    ops.command_for_agent.assert_called_once_with(AGENT,capabilities={})
+    ops.mark_delivered.assert_not_called()

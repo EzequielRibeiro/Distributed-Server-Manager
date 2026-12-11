@@ -200,7 +200,7 @@ def _native_restart_exchange(agent_id,body,*,backend,deliver_commands=True):
 def _dayz_operation_exchange(agent_id,body,*,backend,deliver_commands=True):
  repo=DayZManagementRepository(backend);repo.initialize();state=None;reported=body.get("dayz_operation_result")
  if isinstance(reported,dict):state=repo.apply_result(agent_id,reported)
- cmd=repo.command_for_agent(agent_id) if deliver_commands else None
+ cmd=repo.command_for_agent(agent_id,capabilities=body.get("capabilities")) if deliver_commands else None
  if cmd is not None:repo.mark_delivered(str(cmd["operation_id"]))
  return cmd,state
 

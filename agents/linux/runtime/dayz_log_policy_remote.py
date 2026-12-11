@@ -4,6 +4,8 @@ import re
 from dayz_log_policy_transport import request_policy
 from dayz_log_policy_store import _validate_proposal, proposal_hash
 
+POLICY_CONTRACT = 1
+
 ACTIONS = {"log_policy_show":"show", "log_policy_save":"save", "log_policy_audit_show":"audit-show"}
 
 
