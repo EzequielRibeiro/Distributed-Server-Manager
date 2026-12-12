@@ -232,7 +232,10 @@ def record_agent_heartbeat(authenticated_agent_id,payload,*,backend,root=None):
  body=payload if isinstance(payload,dict) else {};claimed=str(body.get("agent_id") or agent_id).strip()
  if claimed!=agent_id:raise PermissionError("Agent identity mismatch")
  _validate_host_identity(agent_id,body,backend=backend)
- metadata_body={METADATA_KEY:None,**body} if agent_id in configured_probes() else body
+ # A result-only flush is not a fresh probe announcement. Preserve the
+ # previous timestamp (and its expiry) unless the Agent explicitly reports
+ # a new value. A full heartbeat without a configured probe claim revokes it.
+ metadata_body={METADATA_KEY:None,**body} if not body.get("result_flush") and agent_id in configured_probes() else body
  permission_report=normalize_permission_report(body.get("permission_integrity"))
  _store_agent_metadata(agent_id,metadata_body,backend=backend,
                        permissions_reported=None if body.get("result_flush") else permission_report is not None)
