@@ -112,10 +112,26 @@ def _make_directory(path, mode):
 
 def _check_pool(pool, agent_uid):
     # An intact leaf is insufficient if the runtime can replace an ancestor.
+    runtime = pool.parent
+    # The Hybrid root helper's service environment identifies the canonical
+    # storage pool. Its installer deliberately leaves runtime/ root-owned
+    # and sticky/group-writable for service-owned siblings of the private pool.
+    hybrid = (
+        pool.name == "hybrid-instance-storage"
+        and runtime.name == "runtime"
+        and Path(os.environ.get("CAPIVARA_AGENT_ROOT", "")) == runtime.parent / "agents/linux"
+        and Path(os.environ.get("CAPIVARA_AGENT_STATE_DIR", "")) == runtime / "hybrid-agent-state"
+    )
+    owners = {_OWNER} if hybrid else {_OWNER, agent_uid}
     for path in (Path("/"), *reversed(pool.parents[:-1]), pool):
         info = path.lstat()
-        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in {_OWNER, agent_uid}
-                or info.st_mode & 0o022):
+        # Sticky, root-owned runtime/ cannot have its root-owned pool
+        # replaced by the service. No other writable ancestor is admitted.
+        protected_runtime = (
+            hybrid and path == runtime and stat.S_IMODE(info.st_mode) == 0o1775
+        )
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in owners
+                or (info.st_mode & 0o022 and not protected_runtime)):
             raise RuntimeError(f"unsafe DayZ projection storage ancestor: {path}")
     _safe_directory(pool)
 

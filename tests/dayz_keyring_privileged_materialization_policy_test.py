@@ -360,3 +360,144 @@ def test_dayz_projection_cleanup_removes_legacy_alias_when_disabled(tmp_path, mo
     assert not alias.is_symlink()
     assert other.is_symlink()
     assert source.is_dir()
+
+@pytest.fixture
+def hybrid_projection_pool(monkeypatch):
+    root = Path("/opt/dsm-hybrid-test")
+    runtime = root / "runtime"
+    pool = runtime / "hybrid-instance-storage"
+    monkeypatch.setenv("CAPIVARA_AGENT_ROOT", str(root / "agents/linux"))
+    monkeypatch.setenv("CAPIVARA_AGENT_STATE_DIR", str(runtime / "hybrid-agent-state"))
+    metadata = {
+        path: SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o755)
+        for path in (*pool.parents, pool)
+    }
+    metadata[runtime].st_mode = stat.S_IFDIR | 0o1775
+    metadata[pool].st_mode = stat.S_IFDIR | 0o711
+    return pool, metadata
+
+
+def _check_projection_metadata(pool, metadata):
+    original = Path.lstat
+
+    def lstat(path, *args, **kwargs):
+        if path in metadata:
+            return metadata[path]
+        return original(path, *args, **kwargs)
+
+    with mock.patch.object(Path, "lstat", lstat):
+        projection._check_pool(pool, 12345)
+
+
+def test_dayz_projection_accepts_installer_hybrid_sticky_runtime(hybrid_projection_pool):
+    pool, metadata = hybrid_projection_pool
+    _check_projection_metadata(pool, metadata)
+
+
+@pytest.mark.parametrize(("component", "mode", "uid"), [
+    ("runtime", stat.S_IFDIR | 0o775, 0),     # no sticky bit
+    ("runtime", stat.S_IFDIR | 0o1777, 0),    # world-writable
+    ("runtime", stat.S_IFDIR | 0o1775, 12345),  # service-owned parent
+    ("runtime", stat.S_IFLNK | 0o1775, 0),    # symlink
+    ("pool", stat.S_IFDIR | 0o731, 0),         # writable pool
+    ("pool", stat.S_IFDIR | 0o711, 12345),     # service-owned pool
+    ("pool", stat.S_IFLNK | 0o711, 0),         # symlink
+    ("root", stat.S_IFDIR | 0o1775, 0),        # sticky exception cannot move up
+    ("root", stat.S_IFDIR | 0o755, 12345),     # service could replace runtime
+])
+def test_dayz_projection_rejects_unsafe_hybrid_ancestor(
+    hybrid_projection_pool, component, mode, uid,
+):
+    pool, metadata = hybrid_projection_pool
+    path = {"runtime": pool.parent, "pool": pool, "root": pool.parent.parent}[component]
+    metadata[path] = SimpleNamespace(st_uid=uid, st_mode=mode)
+    with pytest.raises(RuntimeError, match="unsafe DayZ projection storage ancestor") as exc:
+        _check_projection_metadata(pool, metadata)
+    assert str(exc.value).endswith(str(path))
+
+
+@pytest.mark.parametrize(("variable", "value"), [
+    ("CAPIVARA_AGENT_ROOT", "/opt/capivara-agent"),
+    ("CAPIVARA_AGENT_STATE_DIR", "/var/lib/capivara-agent"),
+])
+def test_dayz_projection_rejects_sticky_runtime_outside_hybrid_service(
+    hybrid_projection_pool, monkeypatch, variable, value,
+):
+    pool, metadata = hybrid_projection_pool
+    monkeypatch.setenv(variable, value)
+    with pytest.raises(RuntimeError, match="unsafe DayZ projection storage ancestor") as exc:
+        _check_projection_metadata(pool, metadata)
+    assert str(exc.value).endswith(str(pool.parent))
+
+
+def test_dayz_projection_rejects_noncanonical_hybrid_pool(hybrid_projection_pool):
+    pool, metadata = hybrid_projection_pool
+    other = pool.with_name("other-storage")
+    metadata[other] = metadata.pop(pool)
+    with pytest.raises(RuntimeError, match="unsafe DayZ projection storage ancestor") as exc:
+        _check_projection_metadata(other, metadata)
+    assert str(exc.value).endswith(str(pool.parent))
+
+
+def test_dayz_projection_preserves_standalone_pool_policy(hybrid_projection_pool, monkeypatch):
+    pool, metadata = hybrid_projection_pool
+    monkeypatch.setenv("CAPIVARA_AGENT_ROOT", "/opt/capivara-agent")
+    monkeypatch.setenv("CAPIVARA_AGENT_STATE_DIR", "/var/lib/capivara-agent")
+    metadata[pool.parent] = SimpleNamespace(st_uid=12345, st_mode=stat.S_IFDIR | 0o755)
+    _check_projection_metadata(pool, metadata)
+
+def test_dayz_projection_materializes_and_prunes_hybrid_pool(tmp_path, monkeypatch):
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    runtime.chmod(0o1775)
+    pool = runtime / "hybrid-instance-storage"
+    pool.mkdir()
+    pool.chmod(0o711)
+    state = pool / "cli-000001-dayz-001"
+    source = state / "content/workshop/steam-workshop:123"
+    source.mkdir(parents=True)
+    working = tmp_path / "serverfiles"
+    working.mkdir()
+    alias = f"@dsm-{state.name}-123"
+    spec = {
+        "instance_id": state.name,
+        "game_id": "dayz",
+        "instance_state_root": str(state),
+        "working_directory": str(working),
+        "content_dayz_mod_aliases": [
+            {"alias": alias, "source": str(source), "target": str(working / alias)},
+        ],
+    }
+    pbo = source / "content.pbo"
+    pbo.write_bytes(b"first")
+    uid = os.getuid()
+    monkeypatch.setattr(projection, "_OWNER", uid)
+    monkeypatch.setenv("CAPIVARA_AGENT_ROOT", str(tmp_path / "agents/linux"))
+    monkeypatch.setenv("CAPIVARA_AGENT_STATE_DIR", str(runtime / "hybrid-agent-state"))
+    original = Path.lstat
+
+    def lstat(path, *args, **kwargs):
+        # The scratch directory may have a writable external ancestor such as
+        # /tmp. Model those as trusted; runtime, pool and payload use real stat.
+        if path in runtime.parents:
+            return SimpleNamespace(st_uid=uid, st_mode=stat.S_IFDIR | 0o755)
+        return original(path, *args, **kwargs)
+
+    with mock.patch.object(Path, "lstat", lstat):
+        assert projection.prepare_mod_projection(spec, pool, uid)
+        assert not projection.prepare_mod_projection(spec, pool, uid)
+        assert projection.sync_working_aliases(spec) == [str(working / alias)]
+        [(_, [(first, _)])] = projection.mount_entries(spec)
+        assert first.read_bytes() == b"first"
+        pbo.unlink()
+        pbo.write_bytes(b"next")
+        assert projection.prepare_mod_projection(spec, pool, uid)
+        [(_, [(second, _)])] = projection.mount_entries(spec)
+        assert second.read_bytes() == b"next"
+        projection.prune_projection(spec, pool, uid)
+        assert not first.exists()
+        projection.prune_projection({**spec, "content_dayz_mod_aliases": []}, pool, uid)
+        assert not projection.projection_root(spec).exists()
+    assert _mode(runtime) == 0o1775
+    assert _mode(pool) == 0o711
+
