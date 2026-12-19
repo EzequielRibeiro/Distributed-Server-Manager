@@ -229,6 +229,18 @@
         "release/RELEASE_NOTES_2.0.133-rc.33.md",
         "release/private-candidate-source-map.json"
       ]
+    },
+    {
+      "version": "2.0.133-rc.34",
+      "package_commit": "03a963143ebf5c9ea0de28be0a4834c5e882eb0e",
+      "approved_source_commit": "5f18b0eecab6fd21aa44b07a39759aef99065ec5",
+      "approved_source_tree": "2e10f813d7e8dc27ea7f309aec35861875905e68",
+      "packaging_only_paths": [
+        "version",
+        "release/readiness-v2.json",
+        "release/RELEASE_NOTES_2.0.133-rc.34.md",
+        "release/private-candidate-source-map.json"
+      ]
     }
   ]
 }
