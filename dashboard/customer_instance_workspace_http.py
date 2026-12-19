@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """HTTP integration for Customer Instance Workspace v2."""
 from __future__ import annotations
+from customer_instance_workspace_service import confirm_customer_risk
 
 import hashlib
 import json
@@ -338,6 +339,7 @@ def install_customer_instance_workspace(legacy, authenticate):
         target_name=None,
         details=None,
         result="accepted",
+        required=False,
     ):
         try:
             context = api.repo.instance_context(instance_id)
@@ -354,7 +356,8 @@ def install_customer_instance_workspace(legacy, authenticate):
                 details=details,
             )
         except Exception:
-            pass
+            if required:
+                raise
 
     def error(self, exc):
         if isinstance(exc, DayZOperationConflict):
@@ -522,6 +525,8 @@ def install_customer_instance_workspace(legacy, authenticate):
                     result="success",
                 )
             elif path == PREFIX + "/minecraft-runtime":
+                context = api.require(user, instance_id, "instance.update")
+                confirm_customer_risk(backend(), user, context, instance_id, body, "minecraft_runtime", body.get("runtime_id"))
                 data = MinecraftRuntimeMigrationService(backend(), legacy.DSM_ROOT).request(
                     user,
                     instance_id,
@@ -570,6 +575,8 @@ def install_customer_instance_workspace(legacy, authenticate):
                     result="success",
                 )
             elif path == PREFIX + "/minecraft-update":
+                context = api.require(user, instance_id, "instance.update")
+                confirm_customer_risk(backend(), user, context, instance_id, body, "minecraft_version", body.get("version"))
                 data = MinecraftVersionUpdateService(backend(), legacy.DSM_ROOT).request(
                     user,
                     instance_id,
@@ -632,7 +639,17 @@ def install_customer_instance_workspace(legacy, authenticate):
                     )
             elif path == PREFIX + "/backups":
                 action = str(body.get("action") or "").lower()
-                data = api.request_backup(user, instance_id, action, body.get("backup_id"))
+                confirmed = body.get("confirm_risk") is True
+                if action in {"restore", "delete"} and confirmed:
+                    api.require(user, instance_id, f"backup.{action}")
+                    record(
+                        api, user, instance_id, "BACKUP_RESPONSIBILITY_CONFIRMED", "backup",
+                        target_type="backup", target_name=body.get("backup_id"),
+                        details={"action": action, "backup_responsibility_confirmed": True},
+                        result="confirmed", required=True,
+                    )
+                data = api.request_backup(user, instance_id, action, body.get("backup_id"),
+                                          confirm_risk=confirmed)
                 code = 202
                 record(
                     api,
@@ -642,7 +659,8 @@ def install_customer_instance_workspace(legacy, authenticate):
                     "backup",
                     target_type="backup",
                     target_name=body.get("backup_id"),
-                    details={"job_id": data.get("job_id") or data.get("command_id")},
+                    details={"job_id": data.get("job_id") or data.get("command_id"),
+                             "backup_responsibility_confirmed": confirmed},
                 )
             else:
                 data = api.request_upgrade(user, instance_id, body.get("profile_id"))
@@ -710,6 +728,7 @@ def install_customer_instance_workspace(legacy, authenticate):
                         "enabled": bool(body.get("enabled", True)),
                         "schedule_time": body.get("schedule_time"),
                         "schedule_timezone": body.get("schedule_timezone"),
+                        "retention_mode": data.get("retention_mode"),
                     },
                     result="success",
                 )

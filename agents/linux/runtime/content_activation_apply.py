@@ -4,6 +4,8 @@ from __future__ import annotations
 from typing import Any
 import instance_runtime
 import privileged_materialization
+from dayz_mod_projection import workshop_aliases
+from materializers import resolve_materializer
 from content_activation_runtime import materialize_content_activation,project_runtime_spec
 from content_activation_projection import runtime_projection_inputs
 
@@ -36,6 +38,11 @@ def apply_activation_snapshots(config:dict[str,Any],snapshots:list[dict[str,Any]
   previous,snapshot=runtime_projection_inputs(iid,previous,snapshot)
   projected=project_runtime_spec(previous,snapshot);old_checksum=str(previous.get("content_activation_checksum") or "");new_checksum=str(projected.get("content_activation_checksum") or "")
   if old_checksum==new_checksum:
+   if workshop_aliases(projected) and not resolve_materializer(projected).inspect(projected).get("matches"):
+    if instance_runtime.status(config,iid).get("observed_state") not in {"stopped","failed"}:
+     results.append({"instance_id":iid,"changed":False,"checksum":new_checksum,"deferred":True,"reason":"dayz_projection_requires_stop"});continue
+    _materialize(config,projected)
+    results.append({"instance_id":iid,"changed":True,"checksum":new_checksum,"restarted":False});continue
    results.append({"instance_id":iid,"changed":False,"checksum":new_checksum});continue
   if _runtime_effective_spec(previous)==_runtime_effective_spec(projected):
    instance_runtime.register_instance(projected)

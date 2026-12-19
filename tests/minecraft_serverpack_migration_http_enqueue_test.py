@@ -100,6 +100,7 @@ class MigrationEnqueueHTTPTest(unittest.TestCase):
                 "content_type":"modpack",
                 "metadata":{"serverpack":{"format":"official-serverpack-v1"}},
                 "migration_plan_sha256":"b"*64,
+                "confirm_risk":True,
                 # These must not be forwarded into the read-only preview body.
                 "install_allowed":True,
                 "unexpected":"ignored",
@@ -122,7 +123,7 @@ class MigrationEnqueueHTTPTest(unittest.TestCase):
             self.assertEqual(call["fingerprint"],"b"*64)
             self.assertEqual(
                 set(call["body"]),
-                {"instance_id","transfer_id","content_id","content_type","metadata"},
+                {"instance_id","transfer_id","content_id","content_type","metadata","confirm_risk"},
             )
             self.assertNotIn("migration_plan_sha256",call["body"])
             self.assertNotIn("install_allowed",call["body"])
@@ -150,6 +151,7 @@ class MigrationEnqueueHTTPTest(unittest.TestCase):
                 "content_type":"modpack",
                 "metadata":{},
                 "migration_plan_sha256":"b"*64,
+                "confirm_risk":True,
             }
             req=urllib.request.Request(
                 f"http://127.0.0.1:{server.server_address[1]}"+

@@ -12,6 +12,9 @@ import backup_client as backup
 
 
 class BackupArchiveGuards(unittest.TestCase):
+    def setUp(self):
+        state = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(backup, "STATE_ROOT", Path(state)))
     def test_empty_selection_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

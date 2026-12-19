@@ -35,7 +35,7 @@ AFTER="$(sha256sum "${INSTALL_DIR}/.local/share/Steam/config/config.vdf" | awk '
 stop_services(){ :; }
 restart_services(){ :; }
 restore_database_backup(){ :; }
-systemctl(){ :; }
+update_systemctl(){ :; }
 rollback >/dev/null
 [[ "$(sha256sum "${INSTALL_DIR}/.local/share/Steam/config/config.vdf" | awk '{print $1}')" == "${BEFORE}" ]]
 [[ -L "${INSTALL_DIR}/.steam/steam" ]]

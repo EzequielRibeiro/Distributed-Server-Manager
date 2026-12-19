@@ -84,10 +84,16 @@ printf '%s\n' "${{EVENTS[@]}}"
         self.assertEqual(events, [])
 
     def test_installer_invokes_account_reconciliation_and_checks_dependencies(self):
-        self.assertIn(
-            "for cmd in python3 install systemctl getent groupadd useradd id setfacl; do",
-            self.installer,
+        preflight = re.search(
+            r'^for cmd in ([a-z0-9 ]+); do command -v "\$cmd" >/dev/null '
+            r'\|\| fail "[^"]+"; done$', self.installer, re.MULTILINE,
         )
+        self.assertIsNotNone(preflight)
+        self.assertTrue(
+            {"python3", "install", "systemctl", "getent", "groupadd",
+             "useradd", "id", "setfacl", "flock", "stat"}.issubset(preflight[1].split()),
+        )
+        self.assertLess(preflight.end(), self.installer.index('flock -n -x'))
         self.assertIn("ensure_agent_account\ninstall -d", self.installer)
         self.assertNotIn(
             "id capivara-agent >/dev/null 2>&1 || useradd",

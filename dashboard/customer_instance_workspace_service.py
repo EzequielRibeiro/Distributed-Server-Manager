@@ -21,9 +21,23 @@ from instance_file_repository import InstanceFileRepository
 from configuration_repository import ConfigurationRepository
 from runtime_secret_repository import RuntimeSecretOutbox
 from instance_workspace_policy import INSTANCE_PERMISSIONS,content_ui_sections,effective_content_policy,enforce_managed_content_mutation,require_permission,validate_server_settings,validate_startup_values
+from instance_activity_repository import InstanceActivityRepository
 from instance_workspace_repository import InstanceWorkspaceRepository
 from runtime_instance_projection import project_runtime_state
 from runtime_workspace_catalog import allowed_runtimes,contract_entitlements,runtime_workspace_capabilities
+
+def confirm_customer_risk(backend, user, context, instance_id, payload, action, target=None):
+    if payload.get("confirm_risk") is not True:
+        raise ValueError("Confirme a responsabilidade pelo backup antes de prosseguir.")
+    InstanceActivityRepository(backend).record(
+        instance_id=instance_id, customer_id=context.get("customer_id"),
+        username=str(user.get("username") or user.get("id") or ""),
+        role=str(user.get("role") or ""), activity="BACKUP_RESPONSIBILITY_CONFIRMED",
+        category="operation", result="confirmed", target_type=action, target_name=target,
+        details={"summary": f"{user.get('username') or 'Usuário'} confirmou a responsabilidade pelo backup para {action}.",
+                 "changes": {"operation": action, "backup_responsibility_confirmed": True}},
+    )
+
 
 def _json(value,default):
  if isinstance(value,(dict,list)):return value
@@ -83,7 +97,7 @@ class CustomerInstanceWorkspaceService:
      ).fetchall()
      agents={str(row["id"]):_json(row["metadata_json"],{}) for row in rows}
    finally:session.close()
-  instance_total=backup_total=0
+  instance_total=backup_total=physical_total=0
   complete=True
   for item in instances:
    metadata=agents.get(str(item.get("agent_id") or ""),{})
@@ -97,14 +111,21 @@ class CustomerInstanceWorkspaceService:
        or type(backup_value) is not int or backup_value<0):
     complete=False
     continue
+   physical=sample.get("storage_used_bytes")
+   if type(physical) is not int or physical<instance_value+backup_value:
+    if any(sample.get(key) is not None for key in ("managed_staging_bytes","temporary_recovery_bytes")):
+     complete=False
+     continue
+    physical=instance_value+backup_value
    instance_total+=instance_value
    backup_total+=backup_value
+   physical_total+=physical
   return {
    "status":"ok" if complete else "incomplete",
    "instance_count":len(instances),
    "instance_used_bytes":instance_total if complete else None,
    "backup_used_bytes":backup_total if complete else None,
-   "total_used_bytes":(instance_total+backup_total) if complete else None,
+   "total_used_bytes":physical_total if complete else None,
   }
 
  def _runtime_projection(self,context):
@@ -139,7 +160,7 @@ class CustomerInstanceWorkspaceService:
   context=self.require(user,instance_id,"instance.view");runtime=self._runtime_projection(context);policy=self._resolved_resource_policy(context,self.repo.workspace_policy(instance_id));permissions=self.permissions(user,instance_id);telemetry=(self.repo.telemetry(instance_id,1) or [{}])[-1];location=self._location(str(context.get("agent_id") or ""));capabilities,content=self._contract_policy(context,policy);agent_meta=location.get("agent_metadata") if isinstance(location.get("agent_metadata"),dict) else {};latest={}
   for item in agent_meta.get("instance_telemetry") or []:
    if isinstance(item,dict) and str(item.get("instance_id"))==instance_id:latest=item
-  telemetry={**latest,**telemetry};storage_limit=policy.get("storage_limit_bytes");used=telemetry.get("storage_used_bytes");storage_pct=(float(used)/float(storage_limit)*100) if used is not None and storage_limit else None;inventory_ok=telemetry.get("backup_inventory_status")=="ok" and isinstance(telemetry.get("backup_storage_used_bytes"),int);customer_storage=self._customer_storage_summary(user,context) if context.get("customer_id") is not None else None;metadata=context.get("instance_metadata") if isinstance(context.get("instance_metadata"),dict) else {};legacy_provision=metadata.get("provision") if isinstance(metadata,dict) else None;distributed_provision=self.provisioning.latest_for_instance(instance_id);provision=dashboard_provision_state(distributed_provision) if distributed_provision is not None else legacy_provision
+  telemetry={**latest,**telemetry};storage_limit=policy.get("storage_limit_bytes");used=latest.get("instance_storage_used_bytes");used=used if type(used) is int and used>=0 else None;storage_pct=(float(used)/float(storage_limit)*100) if used is not None and storage_limit else None;inventory_ok=telemetry.get("backup_inventory_status")=="ok" and isinstance(telemetry.get("backup_storage_used_bytes"),int);customer_storage=self._customer_storage_summary(user,context) if context.get("customer_id") is not None else None;metadata=context.get("instance_metadata") if isinstance(context.get("instance_metadata"),dict) else {};legacy_provision=metadata.get("provision") if isinstance(metadata,dict) else None;distributed_provision=self.provisioning.latest_for_instance(instance_id);provision=dashboard_provision_state(distributed_provision) if distributed_provision is not None else legacy_provision
   if isinstance(provision,dict) and str(provision.get("stage") or "").lower()=="completed" and int(provision.get("progress") or 0)>=100:provision=None
   recovery=None
   if (str(context.get("game_id") or "").lower()=="minecraft"
@@ -164,7 +185,7 @@ class CustomerInstanceWorkspaceService:
   probe_url=None
   if str((user or {}).get("role") or "").lower()=="customer" and location.get("agent_status")=="active":
    probe_url=approved_probe(str(context.get("agent_id") or ""),agent_meta)
-  return {"instance":instance,"runtime":runtime,"client_latency_probe_url":probe_url,"permissions":sorted(permissions),"policy":policy,"content_policy":content.as_dict(),"content_sections":content_ui_sections(content),"runtime_capabilities":capabilities,"ports":self._ports(instance_id),"location":{k:location.get(k) for k in ("public_host","datacenter_id","datacenter_name","city","country_code","region_id","region_name","region_country_code","agent_name")},"telemetry":telemetry, "storage":{"used_bytes":used,"limit_bytes":storage_limit,"percent":storage_pct,"accounting_status":"ok" if inventory_ok else "incomplete","instance_used_bytes":telemetry.get("instance_storage_used_bytes") if inventory_ok else None,"backup_used_bytes":telemetry.get("backup_storage_used_bytes") if inventory_ok else None,"backup_files":telemetry.get("backup_storage_file_count") if inventory_ok else None,"manifest_only_files":telemetry.get("backup_manifest_only_count") if inventory_ok else None,"invalid_files":telemetry.get("backup_invalid_count") if inventory_ok else None},"customer_storage":customer_storage,"provision":provision,"recovery":recovery,"console":{"read":"console.read" in permissions,"execute":"console.execute" in permissions,"supported":bool((capabilities.get("console") or {}).get("supported"))},"upgrade":{"allowed":"contract.upgrade" in permissions,"current_profile_id":policy.get("resource_profile_id")}}
+  return {"instance":instance,"runtime":runtime,"client_latency_probe_url":probe_url,"permissions":sorted(permissions),"policy":policy,"content_policy":content.as_dict(),"content_sections":content_ui_sections(content),"runtime_capabilities":capabilities,"ports":self._ports(instance_id),"location":{k:location.get(k) for k in ("public_host","datacenter_id","datacenter_name","city","country_code","region_id","region_name","region_country_code","agent_name")},"telemetry":telemetry, "storage":{"used_bytes":used,"limit_bytes":storage_limit,"percent":storage_pct,"accounting_status":"ok" if inventory_ok else "incomplete","instance_used_bytes":used,"backup_used_bytes":telemetry.get("backup_storage_used_bytes") if inventory_ok else None,"backup_files":telemetry.get("backup_storage_file_count") if inventory_ok else None,"manifest_only_files":telemetry.get("backup_manifest_only_count") if inventory_ok else None,"invalid_files":telemetry.get("backup_invalid_count") if inventory_ok else None},"customer_storage":customer_storage,"provision":provision,"recovery":recovery,"console":{"read":"console.read" in permissions,"execute":"console.execute" in permissions,"supported":bool((capabilities.get("console") or {}).get("supported"))},"upgrade":{"allowed":"contract.upgrade" in permissions,"current_profile_id":policy.get("resource_profile_id")}}
  def telemetry(self,user,instance_id,limit=240):self.require(user,instance_id,"instance.view");return self.repo.telemetry(instance_id,limit)
  def console_output(self,user,instance_id,limit=300):self.require(user,instance_id,"console.read");return self.repo.console_output(instance_id,limit)
  def console_command_status(self,user,instance_id,command_id):
@@ -328,8 +349,11 @@ class CustomerInstanceWorkspaceService:
   self.require(user,instance_id,"files.read");state=self.files.snapshot(str(command_id or ""))
   if str(state.get("instance_id") or "")!=str(instance_id):raise PermissionError("file command belongs to another instance")
   return state
- def backup_policy(self,user,instance_id):self.require(user,instance_id,"backup.read");return self.repo.backup_policy(instance_id)
- def save_backup_policy(self,user,instance_id,body):self.require(user,instance_id,"backup.create");return self.repo.save_backup_policy(instance_id,enabled=bool(body.get("enabled",True)),schedule_time=body.get("schedule_time") or "04:00",schedule_timezone=body.get("schedule_timezone") or "UTC",healthy_only=True)
+ def backup_policy(self,user,instance_id):
+  self.require(user,instance_id,"backup.read")
+  policy=self.repo.backup_policy(instance_id)
+  return {**policy,"retention_status":self.backups.retention_status(instance_id,policy.get("retention_mode"))}
+ def save_backup_policy(self,user,instance_id,body):self.require(user,instance_id,"backup.create");return self.repo.save_backup_policy(instance_id,enabled=bool(body.get("enabled",True)),schedule_time=body.get("schedule_time") or "04:00",schedule_timezone=body.get("schedule_timezone") or "UTC",healthy_only=True,retention_mode=body.get("retention_mode"))
  def backup_jobs(self,user,instance_id):self.require(user,instance_id,"backup.read");self.backups.initialize();return annotate_backup_jobs(self.backups.list_effective_jobs(instance_id=instance_id,limit=100))
  def backup_catalog(self,user,instance_id):
   """Per-instance physical inventory from the authenticated owning Agent.
@@ -363,10 +387,13 @@ class CustomerInstanceWorkspaceService:
           "total_bytes":inventory.get("total_bytes"),
           "checked_at":inventory.get("checked_at"),
           "truncated":bool(inventory.get("truncated"))}
- def request_backup(self,user,instance_id,action,backup_id=None):
+ def request_backup(self,user,instance_id,action,backup_id=None,*,confirm_risk=False):
   action=str(action or "").lower();required={"create":"backup.create","restore":"backup.restore","delete":"backup.delete"}.get(action)
   if required is None:raise ValueError("invalid backup action")
-  self.require(user,instance_id,required);self.backups.initialize()
+  self.require(user,instance_id,required)
+  if action in {"delete","restore"} and confirm_risk is not True:
+   raise ValueError("explicit backup responsibility confirmation required")
+  self.backups.initialize()
   if action=="delete":
    target=str(backup_id or "").strip()
    if not target:raise ValueError("backup ID required for customer deletion")

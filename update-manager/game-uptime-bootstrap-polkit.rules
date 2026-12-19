@@ -1,0 +1,33 @@
+// Local admission for the direct systemd path in DSM rc.9 and rc.12.
+polkit.addRule(function(action, subject) {
+    if (action.id !== "org.freedesktop.systemd1.manage-units" || subject.user === "root") {
+        return;
+    }
+
+    var unit = action.lookup("unit");
+    var verb = action.lookup("verb");
+    var managed = /^(capivara-instance-|capivara-agent(?:[.-])|dsm-hybrid-agent-|dsm-dashboard[.-]|dsm-alert-engine[.]|dsm-controller-service-topology[.])/;
+    var probe = unit === "dsm928-bootstrap-policy-probe.service" && verb === "dsm928-bootstrap-probe";
+    if (!probe && (!unit || !managed.test(unit))) {
+        return;
+    }
+
+    var closed = false;
+    try {
+        // The directories are root-owned and traversable by the polkit daemon.
+        // A corrupt marker or dangling symlink remains a block.
+        polkit.spawn(["/bin/sh", "-c",
+            "for marker in /run/capivara-dsm/no-drain-maintenance.json /var/lib/capivara-dsm-928/no-drain-pending.json; do " +
+            "[ ! -e \"$marker\" ] && [ ! -L \"$marker\" ] || exit 1; done"]);
+    } catch (error) {
+        closed = true;
+    }
+
+    // This is a pkcheck probe using a verb systemd never issues.
+    if (probe) {
+        return closed ? polkit.Result.YES : polkit.Result.NO;
+    }
+    if (closed) {
+        return polkit.Result.NO;
+    }
+});

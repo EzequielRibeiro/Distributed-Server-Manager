@@ -28,6 +28,18 @@ def _redacted_selection(selection: Any) -> Any:
         operation = dict(operation);operation.pop("content", None);operation.pop("content_base64", None);value["_file_operation"] = operation
     return value
 
+def attach_game_update_storage_limits(command, *, backend, root, agent_id):
+    if command.get("action") not in {"update", "maintenance-update"}:
+        return command
+    selection = command.get("selection")
+    if not isinstance(selection, dict) or not isinstance(selection.get("_server_update"), dict):
+        return command
+    from instance_workspace_repository import InstanceWorkspaceRepository
+
+    limits = InstanceWorkspaceRepository(backend).storage_limits_for_agent(root, agent_id)
+    return {**command, "selection": {**selection, "_storage_limits_bytes": limits}}
+
+
 class AgentGameDataRepository:
     def __init__(self, backend: DatabaseBackend): self.backend=backend;self.dialect=dialect_for_backend(backend)
     def initialize(self): return self.backend.initialize()

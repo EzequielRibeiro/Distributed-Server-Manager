@@ -86,7 +86,7 @@ def dispatch_instance_lifecycle_post(path: str, payload: dict[str, Any], *, user
     return status, operation
 
 
-def dispatch_instance_reinstall_post(path: str, payload: dict[str, Any], *, user: dict[str, Any] | None, resolve_instance: Callable[[str, str, str], Path | str], can_access: Callable[..., bool], reinstall_busy: Callable[[str], bool], reinstall_instance: Callable[..., dict[str, Any]], runner: Callable[[bool], dict[str, Any]], deletion_status: Callable[[Path, str], dict[str, Any]] | None = None, root: Path | None = None) -> tuple[int, dict[str, Any]] | None:
+def dispatch_instance_reinstall_post(path: str, payload: dict[str, Any], *, user: dict[str, Any] | None, resolve_instance: Callable[[str, str, str], Path | str], can_access: Callable[..., bool], reinstall_busy: Callable[[str], bool], reinstall_instance: Callable[..., dict[str, Any]], runner: Callable[[bool], dict[str, Any]], audit_confirmation: Callable[[], None], deletion_status: Callable[[Path, str], dict[str, Any]] | None = None, root: Path | None = None) -> tuple[int, dict[str, Any]] | None:
     if path != REINSTALL_PATH:
         return None
     server, game, instance_id = _identity_from_payload(payload)
@@ -104,5 +104,8 @@ def dispatch_instance_reinstall_post(path: str, payload: dict[str, Any], *, user
         return 409, {"error": "Já existe uma operação incompatível em andamento para esta instância.", "busy": True, "instance_id": instance_id}
     preserve_config = payload.get("preserve_config", True) is True
     preserve_map = payload.get("preserve_map", True) is True
+    if payload.get("confirm_risk") is not True:
+        raise ValueError("Confirme a responsabilidade pelo backup antes de reinstalar.")
+    audit_confirmation()
     result = reinstall_instance(instance_path, preserve_config=preserve_config, preserve_map=preserve_map, runner=runner)
     return 200, result

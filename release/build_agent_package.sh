@@ -23,8 +23,16 @@ CHANNEL=stable; [[ "${VERSION}" == *-* ]] && CHANNEL=beta
 PACKAGE_NAME="capivara-agent-linux-${VERSION}"; ARCHIVE_NAME="${PACKAGE_NAME}.tar.gz"
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/capivara-agent-package.XXXXXX"); PACKAGE_ROOT="${WORK_DIR}/${PACKAGE_NAME}"
 cleanup(){ rm -rf -- "${WORK_DIR}"; }; trap cleanup EXIT
-mkdir -p "${PACKAGE_ROOT}/agent/common" "${PACKAGE_ROOT}/agent/runtime" "${PACKAGE_ROOT}/agent/privileged" "${PACKAGE_ROOT}/agent/updater" "${PACKAGE_ROOT}/agent/policy" "${PACKAGE_ROOT}/services" "${PACKAGE_ROOT}/config"
-copy(){ mkdir -p "$(dirname "${PACKAGE_ROOT}/$2")"; git -C "${ROOT}" show "${REF}:$1" >"${PACKAGE_ROOT}/$2"; }
+# The signing pipeline uses umask 077 for artifacts. Apply 022 only to the
+# application staging directories, including intermediate parents.
+(
+  umask 022
+  mkdir -p "${PACKAGE_ROOT}/agent/common" "${PACKAGE_ROOT}/agent/runtime" "${PACKAGE_ROOT}/agent/privileged" "${PACKAGE_ROOT}/agent/updater" "${PACKAGE_ROOT}/agent/policy" "${PACKAGE_ROOT}/services" "${PACKAGE_ROOT}/config"
+)
+copy(){
+  (umask 022; mkdir -p "$(dirname "${PACKAGE_ROOT}/$2")")
+  git -C "${ROOT}" show "${REF}:$1" >"${PACKAGE_ROOT}/$2"
+}
 
 copy agents/linux/installer/install-agent.sh install-agent.sh
 
@@ -99,11 +107,22 @@ chmod 0755 "${PACKAGE_ROOT}/agent/privileged/materialize_instance.py" "${PACKAGE
 find "${PACKAGE_ROOT}/agent" -type f ! -perm -0100 -exec chmod 0644 {} +
 chmod 0644 "${PACKAGE_ROOT}/services/"* "${PACKAGE_ROOT}/VERSION" "${PACKAGE_ROOT}/config/README.md"
 python3 - "${PACKAGE_ROOT}" "${VERSION}" "${COMMIT}" "${CHANNEL}" <<'PY'
-import hashlib, json, pathlib, sys
+import ast, hashlib, json, pathlib, sys
 root=pathlib.Path(sys.argv[1]);version,commit,channel=sys.argv[2:]
 required=sorted(p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file() and p.name!='manifest.json')
 files={relative:{"sha256":hashlib.sha256((root/relative).read_bytes()).hexdigest(),"size":(root/relative).stat().st_size} for relative in required}
 manifest={"schema_version":1,"kind":"CapivaraAgentPackage","platform":"linux","version":version,"git_commit":commit,"channel":channel,"required_files":required,"files":files}
+# Derive the claim from the packaged revision, which can differ from this builder.
+policy = root / "agent/runtime/permission_lock_migration.py"
+if policy.is_file():
+    for statement in ast.parse(policy.read_text(encoding="utf-8")).body:
+        if isinstance(statement, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "PACKAGE_BACKUP_LOCK_CONTRACT"
+            for target in statement.targets
+        ):
+            contract = ast.literal_eval(statement.value)
+            if contract == "protected-v1":
+                manifest["backup_lock_contract"] = contract
 (root/"manifest.json").write_text(json.dumps(manifest,indent=2,sort_keys=True)+"\n",encoding="utf-8")
 PY
 chmod 0644 "${PACKAGE_ROOT}/manifest.json"

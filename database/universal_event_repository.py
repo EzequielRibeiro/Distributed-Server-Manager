@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import sys
 from pathlib import Path
@@ -107,7 +108,25 @@ class UniversalEventRepository:
             finally:
                 session.close()
 
-    def _insert_events_idempotent(self, events: Iterable[Mapping[str, Any]]) -> int:
+    @contextmanager
+    def _event_write_session(self, session):
+        if session is not None:
+            yield session
+            return
+        with self.backend.transaction() as connection:
+            current = AlertSession(self.backend, connection)
+            try:
+                yield current
+            finally:
+                current.close()
+
+    def publish_batch(self, raw_events: Iterable[Mapping[str, Any]], *, session=None) -> int:
+        """Persist Controller events, optionally in the caller's transaction."""
+        return self._insert_events_idempotent(
+            (normalize_event(raw) for raw in raw_events), session=session
+        )
+
+    def _insert_events_idempotent(self, events: Iterable[Mapping[str, Any]], *, session=None) -> int:
         values = list(events)
         if not values:
             return 0
@@ -137,25 +156,21 @@ class UniversalEventRepository:
         )
         received_at = utc_now()
         created = 0
-        with self.backend.transaction() as connection:
-            session = AlertSession(self.backend, connection)
-            try:
-                for event in values:
-                    cursor = session.execute(sql, (
-                        event["event_id"], event["schema_version"], event["event_type"],
-                        event["occurred_at"], received_at, event["source"], event["source_id"],
-                        event["severity"], event["agent_id"], event["instance_id"],
-                        event["correlation_id"], event["causation_id"], event["actor_type"],
-                        event["actor_id"],
-                        json.dumps(event["data"], sort_keys=True, separators=(",", ":")),
-                    ))
-                    rowcount = getattr(cursor, "rowcount", None)
-                    if rowcount is None or int(rowcount) < 0:
-                        created += 1
-                    else:
-                        created += int(rowcount)
-            finally:
-                session.close()
+        with self._event_write_session(session) as writer:
+            for event in values:
+                cursor = writer.execute(sql, (
+                    event["event_id"], event["schema_version"], event["event_type"],
+                    event["occurred_at"], received_at, event["source"], event["source_id"],
+                    event["severity"], event["agent_id"], event["instance_id"],
+                    event["correlation_id"], event["causation_id"], event["actor_type"],
+                    event["actor_id"],
+                    json.dumps(event["data"], sort_keys=True, separators=(",", ":")),
+                ))
+                rowcount = getattr(cursor, "rowcount", None)
+                if rowcount is None or int(rowcount) < 0:
+                    created += 1
+                else:
+                    created += int(rowcount)
         return created
 
     def ingest_agent_events(

@@ -95,6 +95,18 @@ class RuntimeReconcilerTest(unittest.TestCase):
         instance_runtime.HISTORY_DIR = self.old_history
         self.temp.cleanup()
 
+    def test_expected_update_admission_contention_does_not_write_failure(self):
+        from unittest.mock import patch
+        from game_update_admission import UpdateAdmissionBusy
+        before = instance_runtime.get_instance("instance-one")
+        with patch.object(runtime_reconciler, "runtime_operation", side_effect=UpdateAdmissionBusy("busy")), \
+             patch.object(runtime_reconciler, "_failure") as failure:
+            result = runtime_reconciler.reconcile_instance(self.config, "instance-one")
+        self.assertEqual(result["status"], "held")
+        self.assertTrue(result["skipped"])
+        failure.assert_not_called()
+        self.assertEqual(instance_runtime.get_instance("instance-one"), before)
+
     def test_dead_process_is_recovered_to_desired_running_state(self):
         runtime_reconciler.resolve_materializer = lambda spec: FakeMaterializer({"exists": True, "owned": True, "matches": True})
         runtime_reconciler.resolve_adapter = lambda spec: FakeAdapter(False)

@@ -10,6 +10,8 @@ on:
       - 'database/agent_game_data_repository.py'
       - 'database/schema_baseline.py'
       - 'agents/linux/runtime/server_update_*'
+      - 'agents/linux/runtime/game_update_admission.py'
+      - 'tests/game_update_admission_test.py'
       - 'agents/linux/runtime/content_update_*'
       - 'agents/linux/runtime/content_client.py'
       - 'agents/linux/runtime/agent.py'
@@ -52,6 +54,8 @@ on:
       - 'database/server_update_*'
       - 'database/content_update_dispatch_repository.py'
       - 'agents/linux/runtime/server_update_*'
+      - 'agents/linux/runtime/game_update_admission.py'
+      - 'tests/game_update_admission_test.py'
       - 'agents/linux/runtime/content_update_*'
       - 'agents/linux/runtime/content_client.py'
       - 'agents/linux/runtime/agent.py'
@@ -94,6 +98,8 @@ jobs:
         run: sudo unshare --mount --propagation private python3 tests/dayz_bind_mount_smoke.py
       - name: Run Universal Server Update tests
         run: python3 -m unittest tests/universal_server_update_test.py tests/universal_content_update_policy_test.py tests/controller_content_update_detector_test.py tests/minecraft_modpack_update_resolver_test.py tests/customer_content_update_policy_surface_test.py tests/customer_game_update_concurrency_test.py
+      - name: Test cross-process game update admission
+        run: python3 -m unittest tests/game_update_admission_test.py tests/dayz_update_lock_integration_test.py
       - name: Run Hybrid instance update routing regression tests
         run: python3 -m unittest tests/hybrid_instance_update_fail_closed_test.py
       - name: Validate dashboard worker supervision

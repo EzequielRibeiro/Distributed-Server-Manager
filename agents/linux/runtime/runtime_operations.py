@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import time
+import tempfile
 from typing import Any, Iterator
 
 import instance_runtime
@@ -46,12 +47,20 @@ def _preserve_owner(temp: Path, owner: tuple[int, int] | None) -> None:
 def _atomic(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     owner = _existing_owner(path)
-    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    temp = Path(name)
     try:
-        temp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        os.chmod(temp, 0o600)
-        _preserve_owner(temp, owner)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            stream.flush()
+            _preserve_owner(temp, owner)
+            os.fsync(stream.fileno())
         os.replace(temp, path)
+        parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
     finally:
         try:
             temp.unlink()

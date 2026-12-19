@@ -22,6 +22,7 @@ def default_instance_backup_policy(instance_id: str) -> dict[str, Any]:
         "schedule_timezone": DEFAULT_SCHEDULE_TIMEZONE,
         "healthy_only": DEFAULT_HEALTHY_ONLY,
         "keep_single_operational": DEFAULT_KEEP_SINGLE_OPERATIONAL,
+        "retention_mode": "protected",
     }
 
 

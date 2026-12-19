@@ -274,6 +274,9 @@ reconcile_managed_tls_permissions(){
 select_role_and_database
 select_web_transport
 select_initial_topology
+if [[ "${DSM_NODE_ROLE:-}" == "hybrid" && " ${*} " != *" --dry-run "* ]]; then
+    /usr/bin/python3 -I -B "${ROOT}/agents/linux/runtime/permission_lock_cutover.py" check hybrid-linux
+fi
 prepare_web_transport_certificate "$@"
 retire_obsolete_systemd_units "$@"
 "${CORE_INSTALLER}" "$@"

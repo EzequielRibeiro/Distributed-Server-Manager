@@ -122,6 +122,8 @@ def execute_minecraft_serverpack_migration(
                 "migration fingerprint changed under lock", tuple(trace)
             )
         trace.append("revalidated")
+        if isinstance(operation_journal, dict):
+            operation_journal["migration_plan_sha256"] = evidence["migration_plan_sha256"]
 
         capacity = callbacks["capacity"](dict(evidence))
         if (
@@ -134,6 +136,9 @@ def execute_minecraft_serverpack_migration(
                 "exclusive migration capacity check failed", tuple(trace)
             )
         trace.append("capacity_checked")
+        prepare_inputs = hooks.get("prepare_inputs")
+        if callable(prepare_inputs):
+            prepare_inputs(dict(evidence))
 
         try:
             # Stop under the exclusive lock before requesting a stopped-consistency backup.

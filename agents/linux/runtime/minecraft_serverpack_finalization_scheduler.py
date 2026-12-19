@@ -100,12 +100,16 @@ def scan_pending_finalizations(
             if not isinstance(fresh, dict) or fresh != payload:
                 results.append({"status": "rejected", "reason": "result_changed"})
                 continue
+            final_preview = detail_preview.get("finalization") if isinstance(detail_preview, dict) else None
+            cleanup_retry = (reconciliable and isinstance(final_preview, dict)
+                             and final_preview.get("cleanup_attested") is True)
             outer = read_operation(instance_id)
             if (not isinstance(outer, Mapping)
                     or outer.get("agent_id") != agent_id
                     or outer.get("instance_id") != instance_id
                     or outer.get("operation") != "minecraft_serverpack_migration"
-                    or outer.get("status") != "finalization_pending"):
+                    or (outer.get("status") != "finalization_pending"
+                        and not (cleanup_retry and outer.get("status") == "completed"))):
                 results.append({"status": "rejected", "reason": "operation_mismatch"})
                 continue
             detail = fresh.get("minecraft_serverpack_migration")

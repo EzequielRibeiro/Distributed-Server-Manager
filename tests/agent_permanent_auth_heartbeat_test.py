@@ -84,6 +84,57 @@ class AgentPermanentHeartbeatTest(unittest.TestCase):
         self.assertTrue(runtime[1])
 
 
+    def test_result_flush_preserves_probe_age_and_permission_metadata(self):
+        import json
+        import os
+        from unittest.mock import patch
+        from customer_latency_probe import METADATA_KEY, approved_probe
+
+        agent_id = "agent-probe"
+        url = "https://probe.example.net/.well-known/capivara-latency-v1"
+        repository = AgentPairingRepository(self.backend)
+        token = repository.issue_token(controller_id="controller-main")
+        identity = repository.enroll(
+            pairing_token=token.token, agent_id=agent_id,
+            node_id="node-probe", name="Probe Agent",
+            fingerprint="sha256:probe",
+        )
+
+        def heartbeat(**fields):
+            return authenticated_agent_heartbeat(
+                self.backend, credential_id=identity.credential_id,
+                credential_secret=identity.credential_secret,
+                fingerprint="sha256:probe",
+                payload={"agent_id": agent_id, **fields},
+            )
+
+        def metadata():
+            with sqlite3.connect(self.database_path) as connection:
+                return json.loads(connection.execute(
+                    "SELECT metadata_json FROM agents WHERE id=?", (agent_id,)
+                ).fetchone()[0])
+
+        with patch.dict(os.environ, {
+            "CAPIVARA_CLIENT_LATENCY_PROBES": json.dumps({agent_id: url})
+        }):
+            heartbeat(hostname="probe-agent", **{METADATA_KEY: url})
+            before = metadata()
+            self.assertEqual(approved_probe(agent_id, before), url)
+            self.assertIs(before["permission_reporting_supported"], False)
+            heartbeat(result_flush=True)
+            after = metadata()
+            self.assertEqual(after[METADATA_KEY], before[METADATA_KEY])
+            self.assertEqual(after["permission_reporting_supported"],
+                             before["permission_reporting_supported"])
+            self.assertIsNone(approved_probe(
+                agent_id, after, now=before[METADATA_KEY]["seen_at"] + 121))
+            heartbeat(result_flush=True, **{METADATA_KEY: None})
+            self.assertNotIn(METADATA_KEY, metadata())
+            heartbeat(**{METADATA_KEY: url})
+            self.assertEqual(approved_probe(agent_id, metadata()), url)
+            heartbeat(hostname="probe-agent")
+            self.assertNotIn(METADATA_KEY, metadata())
+
     def test_decommissioned_agent_cannot_record_authenticated_heartbeat(self):
         repository = AgentPairingRepository(self.backend)
         token = repository.issue_token(controller_id="controller-main")

@@ -12,6 +12,7 @@ import time
 from typing import Any, Iterator
 
 import instance_runtime
+from game_update_admission import operation_gate
 
 
 class RuntimeLockTimeout(RuntimeError):
@@ -32,6 +33,13 @@ def _token(value: Any) -> str:
 
 @contextmanager
 def instance_lock(instance_id: str, operation: str, *, timeout_seconds: float = 5.0) -> Iterator[dict[str, Any]]:
+    with operation_gate(instance_runtime.STATE_DIR, instance_id, timeout=timeout_seconds):
+        with _instance_lock(instance_id, operation, timeout_seconds=timeout_seconds) as metadata:
+            yield metadata
+
+
+@contextmanager
+def _instance_lock(instance_id: str, operation: str, *, timeout_seconds: float = 5.0) -> Iterator[dict[str, Any]]:
     instance_id = _token(instance_id)
     operation = str(operation or "").strip()
     if not operation:

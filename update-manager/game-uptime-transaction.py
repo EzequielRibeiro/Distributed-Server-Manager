@@ -330,13 +330,58 @@ def _bound_distributed_fixture(receipt: Mapping, options: Mapping,
         from game_uptime_hold_coordinator import retain_distributed_agent_sessions
     finally:
         sys.path.remove(runtime)
+
+    def persist_fixture_ack(agent_id: str, ack: dict, recovering_agent: bool) -> bool:
+        """Durably retain the exact ACK received over the isolated test channel.
+
+        The disposable systemd rehearsal uses the same coordinator contract as
+        the installed path. Its socketpair Agent is real, but its controller
+        journal must still be persisted before the coordinator accepts PREPARE.
+        """
+        parent = Path(options["pending_path"]).parent
+        name = ("distributed-ack-" + receipt["transaction_id"] + "-" +
+                agent_id + ("-recovery" if recovering_agent else "-prepare") + ".json")
+        path = parent / name
+        record = {"kind": "DSM928DisposableControllerReceivedAgentAck",
+                  "transaction_id": receipt["transaction_id"],
+                  "release_sha256": receipt["release_sha256"],
+                  "agent_id": agent_id, "recovery_scope": recovering_agent,
+                  "ack": ack, "live_no_drain_authorized": False}
+        encoded = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        if os.path.lexists(path):
+            st = path.lstat()
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid()
+                    or st.st_mode & 0o077 or path.read_bytes() != encoded):
+                raise TransactionSafetyError("conflicting durable disposable Agent ACK")
+            return True
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(encoded)
+                stream.flush()
+                os.fsync(stream.fileno())
+            directory = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except BaseException:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            raise
+        return True
+
     return retain_distributed_agent_sessions(
         transaction_id=receipt["transaction_id"],
         release_sha256=receipt["release_sha256"],
         issued_at=marker["issued_at"], expires_at=marker["expires_at"],
         expected_agent_ids=receipt["agent_ids"],
         local_hybrid_agent_id=hybrid_id, session_openers=openers,
-        recover_existing=recovery, operator_reviewed=recovery)
+        recover_existing=recovery, operator_reviewed=recovery,
+        ack_writer=persist_fixture_ack)
 
 
 def _scope_binding(scope: Mapping | None) -> dict | None:

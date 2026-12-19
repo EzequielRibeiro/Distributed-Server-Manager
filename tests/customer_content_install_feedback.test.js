@@ -45,7 +45,7 @@ function runFixture(request,loadContent) {
     "content-upload-button":upload,"content-upload-url-button":importUrl,
     "content-type":type,"content-query":query,"content-upload-file":file,
     "content-upload-url":preDisabled};
-  const context = {request,loadContent,api:"/api/test",iid:"minecraft-003",
+  const context = {request,loadContent,confirm:()=>true,api:"/api/test",iid:"minecraft-003",
     $:id=>elements[id],contentInstallLock:null,contentSearchResults:[{}],contentUploadActive:false,contentUploadTransferId:null,can:()=>true,setManagedUploadUi:()=>{},toast:text=>notices.push(text)};
   const install = vm.runInNewContext(helpers+source.slice(start,end)+
     "\ninstallDiscoveredContent",context);
@@ -61,6 +61,7 @@ async function main(){
     requests++;
     assert.equal(url,"/api/test/content");
     assert.equal(JSON.parse(options.body).artifact.project_id,"123");
+    assert.equal(JSON.parse(options.body).confirm_risk,true);
     return pending;
   },async()=>{});
   const first=fixture.install(item,fixture.button,fixture.feedback);
@@ -169,3 +170,18 @@ assert(source.includes('clearContentUploadInflight(transferId);'),
 assert(!source.includes('xhr.upload.onload=()=>request(api+"/content/upload"'),
   "recovery must not automatically duplicate the original upload");
 console.log("PASS: interrupted transfer is recoverable with user-controlled discard");
+
+// Unsaved mod controls must survive a live render even after mobile keyboard blur.
+{
+ const start=source.indexOf("const contentDrafts=new Map();"),end=source.indexOf("function contentReconcileState(",start);
+ const calls=[];let accept;
+ const context={mutateContent:(item,action,extra,onAccepted)=>{calls.push({item,action,extra});accept=onAccepted},document:{activeElement:null},$:()=>({contains:()=>true})};
+ const helpers=vm.runInNewContext(source.slice(start,end)+"\n({bindContentDraft,saveContentDraft,contentDraftFocused,contentRejectionLabel})",context);
+ const item={content_id:"steam-workshop:123"};const other={content_id:"steam-workshop:456"};
+ const field=value=>({value,dataset:{},listeners:{},addEventListener(k,fn){this.listeners[k]=fn}});
+ const first=field("0");helpers.bindContentDraft(item,"order",first);first.value="27";first.listeners.input();context.document.activeElement=first;assert.equal(helpers.contentDraftFocused(),true);context.document.activeElement=null;assert.equal(helpers.contentDraftFocused(),false);
+ const refreshed=field("0");helpers.bindContentDraft(item,"order",refreshed);assert.equal(refreshed.value,"27");const independent=field("0");helpers.bindContentDraft(other,"order",independent);assert.equal(independent.value,"0");
+ helpers.saveContentDraft(item,"reorder",{activation_order:27},["order"]);assert.equal(calls[0].extra.activation_order,27);const failed=field("0");helpers.bindContentDraft(item,"order",failed);assert.equal(failed.value,"27");failed.value="31";failed.listeners.input();accept();const newer=field("27");helpers.bindContentDraft(item,"order",newer);assert.equal(newer.value,"31");helpers.saveContentDraft(item,"reorder",{activation_order:31},["order"]);accept();const saved=field("31");helpers.bindContentDraft(item,"order",saved);assert.equal(saved.value,"31");
+ const rejection=last_error=>({effective_security_state:"blocked",reconciliation:{aligned:true,status:"security_blocked",last_error}});
+ assert.equal(helpers.contentRejectionLabel(rejection("content scan tree contains a symbolic link")),"Rejeição estrutural");assert.equal(helpers.contentRejectionLabel(rejection("YARA-X matched content")),"Detecção por regra YARA-X");assert.equal(helpers.contentRejectionLabel(rejection("unknown reason")),null);const stale=rejection("YARA-X matched content");stale.reconciliation.aligned=false;assert.equal(helpers.contentRejectionLabel(stale),null);
+}

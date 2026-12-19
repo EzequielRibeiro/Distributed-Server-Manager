@@ -445,8 +445,50 @@ class PostgreSQLBackendTest(
                 result = PostgreSQLBackend(self.config()).backup(str(target))
             command = runner.call_args.args[0]
             self.assertEqual(command[0], "pg_dump")
-            self.assertNotIn("password", " ".join(command).lower())
+            self.assertIn("--no-password", command)
+            self.assertFalse(any(arg == "--password" or arg.startswith("--password=") for arg in command))
             self.assertEqual(result["size"], 4)
+
+    def test_recovery_proof_uses_a_private_database_and_cleans_up_failed_restore(self):
+        def run(command, **kwargs):
+            statement = command[-1]
+            if statement.startswith("SELECT session_user"):
+                return subprocess.CompletedProcess(command, 0, "capivara|capivara|t\n")
+            return subprocess.CompletedProcess(command, 0, "")
+
+        with (
+            patch("subprocess.run", side_effect=run) as runner,
+            patch.object(PostgreSQLBackend, "backup", autospec=True) as dump,
+            patch.object(
+                PostgreSQLBackend, "restore", autospec=True,
+                side_effect=DatabaseError("restore refused"),
+            ) as restore,
+        ):
+            with self.assertRaisesRegex(DatabaseError, "restore refused"):
+                PostgreSQLBackend(self.config()).verify_recovery("application")
+
+        scratch = restore.call_args.args[0].config.database
+        self.assertRegex(scratch, r"^dsm_recovery_[0-9a-f]{32}$")
+        self.assertEqual(dump.call_args.args[0].config.database, "capivara")
+        self.assertTrue(restore.call_args.kwargs["preserve_ownership"])
+        statements = [call.args[0][-1] for call in runner.call_args_list]
+        self.assertEqual(statements[1:], [
+            f'CREATE DATABASE "{scratch}" TEMPLATE template0 ALLOW_CONNECTIONS false',
+            f'REVOKE CONNECT ON DATABASE "{scratch}" FROM PUBLIC',
+            f'ALTER DATABASE "{scratch}" ALLOW_CONNECTIONS true',
+            f'DROP DATABASE "{scratch}"',
+        ])
+
+    def test_recovery_proof_rejects_unprivileged_identity_before_backup(self):
+        with (
+            patch("subprocess.run", return_value=subprocess.CompletedProcess(
+                ["psql"], 0, "capivara|capivara|f\n"
+            )),
+            patch.object(PostgreSQLBackend, "backup") as backup,
+        ):
+            with self.assertRaisesRegex(DatabaseError, "maintenance superuser"):
+                PostgreSQLBackend(self.config()).verify_recovery("application")
+            backup.assert_not_called()
 
     def test_restore_uses_pg_restore(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -457,7 +499,18 @@ class PostgreSQLBackendTest(
             command = runner.call_args.args[0]
             self.assertEqual(command[0], "pg_restore")
             self.assertIn("--single-transaction", command)
+            self.assertIn("--no-owner", command)
+            self.assertIn("--no-acl", command)
             self.assertEqual(result["kind"], "DatabaseRestore")
+
+            with patch("subprocess.run") as runner:
+                PostgreSQLBackend(self.config()).restore(
+                    str(source), preserve_ownership=True
+                )
+            command = runner.call_args.args[0]
+            self.assertIn("--single-transaction", command)
+            self.assertNotIn("--no-owner", command)
+            self.assertNotIn("--no-acl", command)
 
     def test_restore_surfaces_pg_restore_stderr(self):
         with tempfile.TemporaryDirectory() as temporary:

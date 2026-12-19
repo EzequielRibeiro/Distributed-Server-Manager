@@ -48,7 +48,7 @@ def test_hybrid_firewall_unit_uses_hybrid_state_and_root_helper():
         in unit
     )
     assert (
-        "ExecStart=/usr/bin/python3 "
+        "ExecStart=/usr/bin/python3 -B "
         "@DSM_ROOT@/agents/linux/privileged/reconcile_firewall.py %i"
         in unit
     )

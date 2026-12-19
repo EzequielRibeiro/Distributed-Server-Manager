@@ -33,7 +33,8 @@ mkdir -p "$SYSTEMD_DIR" "$BACKUP_DIR"
 
 # Guard all callbacks of the real rollback that would otherwise touch systemd
 # or a live database. File/data preservation functions remain unchanged.
-systemctl() {
+update_systemctl() {
+    [[ "$1" != list-units ]] || return 0
     if [[ "$1" == "daemon-reload" ]]; then
         [[ "$MODE" == rollback_reload_failure ]] && return 42
         return 0

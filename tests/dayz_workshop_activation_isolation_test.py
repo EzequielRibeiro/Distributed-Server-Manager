@@ -36,16 +36,20 @@ class DayZWorkshopActivationIsolationTest(unittest.TestCase):
         result = _run(
             "linux",
             r'''
+import os
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 from content_activation_runtime import project_runtime_spec, materialize_content_activation
 from runtime_spec import validate_runtime_spec
 from materializers.systemd import render_unit
+import dayz_mod_projection as projection
 
 with tempfile.TemporaryDirectory() as td:
-    root=Path(td);state=root/'state';work=root/'serverfiles';state.mkdir();work.mkdir();(work/'keys').mkdir()
+    root=Path(td);state=root/'dayz-a';work=root/'serverfiles';state.mkdir();work.mkdir();(work/'keys').mkdir()
     (work/'keys'/'dayz_base.bikey').write_bytes(b'base')
-    mod_a=state/'content'/'workshop'/'111';mod_b=state/'content'/'workshop'/'222'
+    mod_a=state/'content'/'workshop'/'steam-workshop:111';mod_b=state/'content'/'workshop'/'steam-workshop:222'
     (mod_a/'keys').mkdir(parents=True);(mod_b/'Keys').mkdir(parents=True)
     (mod_a/'keys'/'a.bikey').write_bytes(b'a-key');(mod_b/'Keys'/'b.bikey').write_bytes(b'b-key')
     exe=work/'DayZServer';exe.write_bytes(b'x')
@@ -70,8 +74,13 @@ with tempfile.TemporaryDirectory() as td:
     written=materialize_content_activation(validated)
     assert set(p.name for p in (state/'.dsm/dayz-keys').iterdir())=={'dayz_base.bikey','a.bikey','b.bikey'}
     assert '.dsm/dayz-keys/a.bikey' in written and '.dsm/dayz-keys/b.bikey' in written
-    unit=render_unit(validated)
+    with patch.object(projection, '_OWNER', os.getuid()), patch.object(projection, '_check_pool'):
+        projection.prepare_mod_projection(validated, root, os.getuid())
+        with patch('materializers.systemd.pwd.getpwnam', return_value=SimpleNamespace(pw_uid=1234,pw_gid=1235)):
+            unit=render_unit(validated)
     assert f'BindPaths={keyring}:{target}' in unit
+    assert unit.count('TemporaryFileSystem=')==2
+    assert unit.count('BindReadOnlyPaths=')==2
 ''',
         )
         self.assert_ok(result)
@@ -169,41 +178,6 @@ with tempfile.TemporaryDirectory() as td:
     content_client.instance_runtime.get_instance=lambda iid:dict(minecraft)
     _,selected=content_client._owned({'agent_id':'agent-a'},{'instance_id':'dayz-a','game_id':'minecraft'})
     assert selected==work.resolve()
-''',
-        )
-        self.assert_ok(result)
-
-    def test_linux_privileged_materializer_manages_instance_scoped_relative_aliases(self) -> None:
-        result = _run(
-            "linux",
-            r'''
-import importlib.util
-import tempfile
-from pathlib import Path
-
-path=Path.cwd()/'agents/linux/privileged/materialize_instance.py'
-specmod=importlib.util.spec_from_file_location('dayz_privileged_materializer_test',path)
-module=importlib.util.module_from_spec(specmod);specmod.loader.exec_module(module)
-
-with tempfile.TemporaryDirectory() as td:
-    root=Path(td);state=root/'state';work=root/'serverfiles';source=state/'content'/'workshop'/'steam-workshop:111'
-    source.mkdir(parents=True);work.mkdir()
-    alias='@dsm-dayz-a-111';target=work/alias
-    spec={
-      'instance_id':'dayz-a','game_id':'dayz','instance_state_root':str(state),
-      'working_directory':str(work),
-      'content_dayz_mod_aliases':[{'alias':alias,'source':str(source),'target':str(target)}],
-    }
-    first=module._sync_dayz_mod_aliases(spec)
-    assert first[0]['changed'] is True and target.is_symlink() and target.resolve()==source.resolve()
-    second=module._sync_dayz_mod_aliases(spec)
-    assert second[0]['changed'] is False
-    other=work/'@dsm-dayz-b-111';other.symlink_to(source,target_is_directory=True)
-    stale=work/'@dsm-dayz-a-999';stale.symlink_to(source,target_is_directory=True)
-    module._sync_dayz_mod_aliases(spec)
-    assert not stale.exists() and not stale.is_symlink() and other.is_symlink()
-    removed=module._remove_dayz_mod_aliases(spec)
-    assert str(target) in removed and not target.exists() and other.is_symlink()
 ''',
         )
         self.assert_ok(result)

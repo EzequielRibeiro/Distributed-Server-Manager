@@ -13,7 +13,8 @@ polkit.addRule(function(action, subject) {
     }
 
     if (/^capivara-instance-[A-Za-z0-9._-]{1,191}\.service$/.test(unit)) {
-        if (verb === "start" || verb === "stop" || verb === "restart") {
+        // Explicit Stop normalizes a residual failed instance unit.
+        if (verb === "start" || verb === "stop" || verb === "restart" || verb === "reset-failed") {
             return polkit.Result.YES;
         }
         return polkit.Result.NOT_HANDLED;

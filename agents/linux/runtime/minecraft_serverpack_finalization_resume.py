@@ -65,15 +65,16 @@ def resume_committed_migration(
     # an untrusted history string in a Controller-supplied payload.
     try:
         checkpoint = discover_committed_checkpoint(
-            instance_root, plan_sha256=plan, loader_version=loader)
+            instance_root, plan_sha256=plan, loader_version=loader,
+            instance_id=instance_id, agent_id=agent_id)
     except Exception as exc:
         raise ResumeError("committed checkpoint could not be verified") from exc
     observed = observe_service()
     if observed not in {"active", "inactive"}:
         raise ResumeError("service state is unsafe or ambiguous")
     if checkpoint["status"] == "active":
-        if observed != "inactive":
-            raise ResumeError("service must be stopped before archiving")
+        if observed == "active" and original != "active":
+            raise ResumeError("unexpected active service before archiving")
         evidence = archive_committed()
         if (not isinstance(evidence, Mapping)
                 or evidence.get("status") not in {"archived", "already_archived"}
@@ -81,7 +82,8 @@ def resume_committed_migration(
             raise ResumeError("privileged archival evidence differs")
         try:
             checkpoint = discover_committed_checkpoint(
-                instance_root, plan_sha256=plan, loader_version=loader)
+                instance_root, plan_sha256=plan, loader_version=loader,
+            instance_id=instance_id, agent_id=agent_id)
         except Exception as exc:
             raise ResumeError("archived checkpoint could not be independently verified") from exc
         if checkpoint["status"] != "archived":

@@ -44,6 +44,34 @@ class AgentGameDataJobsTest(unittest.TestCase):
     def selection():
         return {"schema_version":2,"kind":"RuntimeSelection","runtime_definition":"dayz.stable","game":"dayz","variant":"stable","version":"current","provider":"steam","auth":"required","install":{"package_id":223350},"install_dir":"/opt/dsm/game-data/dayz/serverfiles","executable":"DayZServer"}
 
+    def test_update_delivery_resolves_catalog_quota_for_legacy_instances(self):
+        from contextlib import contextmanager
+        from unittest.mock import Mock, patch
+        from agent_game_data_repository import attach_game_update_storage_limits
+        from instance_workspace_repository import InstanceWorkspaceRepository
+
+        owned = ("dayz-002", "dayz-003")
+        session = Mock()
+        session.execute.return_value.fetchall.return_value = [{"id": iid} for iid in owned]
+
+        @contextmanager
+        def fake_session(_):
+            yield session
+
+        context = {"game_id": "dayz", "agent_id": "agent-game-data",
+                   "contract_metadata": {"resource_profile_id": "low"}}
+        for action in ("update", "maintenance-update"):
+            command = {"action": action, "selection": {"_server_update": {"instance_id": owned[0]}}}
+            with (patch.object(InstanceWorkspaceRepository, "session", fake_session),
+                  patch.object(InstanceWorkspaceRepository, "instance_context", return_value=context),
+                  patch.object(InstanceWorkspaceRepository, "workspace_policy", return_value={})):
+                delivered = attach_game_update_storage_limits(
+                    command, backend=self.backend, root=ROOT, agent_id="agent-game-data",
+                )
+            self.assertEqual(delivered["selection"]["_storage_limits_bytes"],
+                             dict.fromkeys(owned, 32212254720))
+            self.assertNotIn("_storage_limits_bytes", command["selection"])
+
     def test_repository_queues_and_tracks_agent_owned_job(self):
         created = self.jobs.enqueue(agent_id="agent-game-data",action="install",environment_id="dayz.stable",selector="current",selection=self.selection(),requested_by="admin")
         self.assertEqual(created["status"], "queued")

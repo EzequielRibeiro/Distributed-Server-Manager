@@ -10,7 +10,7 @@ import subprocess
 import sys
 from typing import Any
 
-from agent_game_data_repository import AgentGameDataRepository
+from agent_game_data_repository import AgentGameDataRepository, attach_game_update_storage_limits
 
 
 def _job_root(root: Path) -> Path:
@@ -105,6 +105,7 @@ def process_hybrid_game_data_cycle(backend, root: Path, agent_id: str) -> dict[s
     command = repository.command_for_agent(agent_id)
     staged = False
     if command:
+        command = attach_game_update_storage_limits(command, backend=backend, root=root, agent_id=agent_id)
         state = repository.mark_delivered(str(command["job_id"]))
         staged = _stage(root, command)
     return {"state": state or {"status": "idle"}, "command": command, "staged": staged}

@@ -5,6 +5,7 @@ After=network-online.target capivara-agent-runtime-identity.service capivara-age
 Wants=network-online.target capivara-agent-console-reader.service
 
 [Service]
+Environment=PYTHONDONTWRITEBYTECODE=1
 Type=simple
 User=capivara-agent
 Group=capivara-agent

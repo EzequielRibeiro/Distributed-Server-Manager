@@ -84,13 +84,7 @@ class Connection:
             self.schedule_exists = True
             return Cursor()
 
-        if (
-            "SELECT enabled,schedule_time,"
-            "schedule_timezone,healthy_only,"
-            "keep_single_operational "
-            "FROM instance_backup_policy"
-            in normalized
-        ):
+        if "SELECT * FROM instance_backup_policy" in normalized:
             if not self.schedule_exists:
                 return Cursor(row=None)
 
@@ -165,6 +159,7 @@ class WorkspaceDefaultReconciliationTest(unittest.TestCase):
                 "schedule_timezone": "UTC",
                 "healthy_only": True,
                 "keep_single_operational": True,
+                "retention_mode": "protected",
             },
         )
 
@@ -193,6 +188,7 @@ class WorkspaceDefaultReconciliationTest(unittest.TestCase):
                     "UTC",
                     True,
                     True,
+                    "protected",
                 )
             ],
         )

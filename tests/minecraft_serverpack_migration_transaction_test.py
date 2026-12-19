@@ -99,6 +99,17 @@ class TransactionTest(unittest.TestCase):
     ["lock","revalidate","capacity","stop","backup","stage","swap","readiness","commit","unlock"])
    self.assertEqual(locks[0][1],"minecraft_serverpack_migration")
 
+ def test_input_preparation_failure_never_stops_the_live_instance(self):
+  module,events,_,hooks=self._run()
+  def fail(*_):
+   events.append("prepare_inputs")
+   raise OSError("invalid staging input")
+  hooks["prepare_inputs"]=fail
+  with self.assertRaisesRegex(OSError,"invalid staging input"):
+   module.execute_minecraft_serverpack_migration(
+    {"agent_id":"agent-test"},VALID["instance_id"],VALID,hooks)
+  self.assertEqual(events,["lock","revalidate","capacity","prepare_inputs","unlock"])
+
  def test_prior_committed_journal_collision_never_rolls_back_previous_transaction(self):
   for platform in ("linux", "windows"):
    with self.subTest(platform=platform):

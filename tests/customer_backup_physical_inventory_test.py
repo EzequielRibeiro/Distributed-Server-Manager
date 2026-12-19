@@ -53,7 +53,7 @@ class CustomerBackupPhysicalInventoryTest(unittest.TestCase):
         self.assertNotIn("artifact_path", catalog["files"][0])
 
     def test_manual_delete_queues_only_a_fresh_listed_archive(self):
-        result = self.service.request_backup(self.user, self.iid, "delete", "import-416")
+        result = self.service.request_backup(self.user, self.iid, "delete", "import-416", confirm_risk=True)
         self.assertEqual(result["command_id"], "delete-1")
         self.service.backups.request.assert_called_once_with(
             self.iid, action="delete", backup_id="import-416",
@@ -63,10 +63,10 @@ class CustomerBackupPhysicalInventoryTest(unittest.TestCase):
     def test_refuse_guessed_id_partial_or_stale_catalog(self):
         for bid in ("guessed", "unknown.part"):
             with self.subTest(bid=bid), self.assertRaises(ValueError):
-                self.service.request_backup(self.user, self.iid, "delete", bid)
+                self.service.request_backup(self.user, self.iid, "delete", bid, confirm_risk=True)
         self.sample["backup_physical_catalog"]["checked_at"] = "2020-01-01T00:00:00Z"
         with self.assertRaisesRegex(ValueError, "stale"):
-            self.service.request_backup(self.user, self.iid, "delete", "import-416")
+            self.service.request_backup(self.user, self.iid, "delete", "import-416", confirm_risk=True)
         self.service.backups.request.assert_not_called()
 
     def test_cannot_list_archive_of_different_instance_or_agent(self):
@@ -74,7 +74,7 @@ class CustomerBackupPhysicalInventoryTest(unittest.TestCase):
         result = self.service.backup_catalog(self.user, self.iid)
         self.assertEqual(result["status"], "unavailable")
         with self.assertRaises(ValueError):
-            self.service.request_backup(self.user, self.iid, "delete", "import-416")
+            self.service.request_backup(self.user, self.iid, "delete", "import-416", confirm_risk=True)
         self.service.backups.request.assert_not_called()
 
     def test_permission_required_even_for_inventory(self):
@@ -93,7 +93,7 @@ class CustomerBackupPhysicalInventoryTest(unittest.TestCase):
         self.assertIn('/customer-instance-v2.js?v=36', page)
         self.assertIn('/customer-backup-transfer.js?v=2', page)
         self.assertIn("Pelo menos", main)
-        self.assertIn("Uso mínimo comprovado pelos backups", main)
+        self.assertIn("Backups ficam fora da cota", main)
 
     def test_customer_ui_has_explicit_confirmation_and_legacy_fallback(self):
         source = (ROOT / "dashboard/web/customer-instance-v2.js").read_text()

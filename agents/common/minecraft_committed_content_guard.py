@@ -8,11 +8,50 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
+import stat
 from pathlib import Path
 
 
 class MinecraftCommittedContentGuardError(RuntimeError):
     pass
+
+
+def _completed_cleanup(root, archive, journal, digest):
+    """A missing rollback is valid only with root-issued completion evidence."""
+    receipt = archive / "minecraft-serverpack-finalization-receipt.json"
+    try:
+        if not hasattr(os, "O_NOFOLLOW"):
+            return False
+        fd = os.open(receipt, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                    or stat.S_IMODE(info.st_mode) != 0o644 or not 0 < info.st_size <= 1024 * 1024):
+                return False
+            value = json.loads(stream.read(1024 * 1024 + 1))
+        data = json.loads(journal.read_bytes())
+        backup = (data.get("backup") or {}).get("sha256")
+        plan = data.get("migration_plan_sha256")
+        return (isinstance(value, dict) and data.get("phase") == "committed"
+                and re.fullmatch(r"[0-9a-f]{64}", str(backup or "")) is not None
+                and re.fullmatch(r"[0-9a-f]{64}", str(plan or "")) is not None
+                and value.get("schema_version") in {1, 2}
+                and (value["schema_version"] == 1 or (
+                    value.get("cleanup_state") == "completed"
+                    and isinstance(value.get("rollback_identity"), list)
+                    and len(value["rollback_identity"]) == 2
+                    and all(type(n) is int and n >= 0 for n in value["rollback_identity"])))
+                and value.get("journal_sha256") == digest and value.get("instance_id") == root.name
+                and bool(value.get("agent_id")) and bool(value.get("provisioning_id"))
+                and value.get("observed_state") in {"running", "stopped"}
+                and value.get("migration_plan_sha256") == plan
+                and bool(data.get("target_loader_version"))
+                and value.get("target_loader_version") == data.get("target_loader_version")
+                and value.get("backup_sha256") == backup)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
 
 
 def refuse_content_sync_during_serverpack_transaction(instance_root: Path) -> None:
@@ -59,9 +98,10 @@ def refuse_content_sync_during_serverpack_transaction(instance_root: Path) -> No
             raise MinecraftCommittedContentGuardError("unsafe archival evidence")
         if journal.exists() or journal.is_symlink():
             raise MinecraftCommittedContentGuardError("Server Pack archival is still pending")
-        if (not historical_journal.is_file() or not retained.is_dir()
-                or old_rollback.exists()
-                or hashlib.sha256(historical_journal.read_bytes()).hexdigest() != sha):
+        if (not historical_journal.is_file() or old_rollback.exists()
+                or hashlib.sha256(historical_journal.read_bytes()).hexdigest() != sha
+                or (not retained.is_dir() and (retained.exists()
+                    or not _completed_cleanup(root, archived, historical_journal, sha)))):
             raise MinecraftCommittedContentGuardError("Server Pack archival is incomplete")
         return
     if not journal.exists():

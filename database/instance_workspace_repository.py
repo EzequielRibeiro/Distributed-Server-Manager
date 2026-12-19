@@ -64,6 +64,24 @@ class InstanceWorkspaceRepository:
             except (TypeError, ValueError): pass
         return None
 
+    def storage_limits_for_agent(self, root, agent_id):
+        from core.workspace_resource_policy import resolve_workspace_resource_policy
+
+        ph = self.dialect.placeholder
+        with self.session() as session:
+            rows = session.execute(f"SELECT id FROM instances WHERE agent_id={ph}", (agent_id,)).fetchall()
+        limits = {}
+        for row in rows:
+            iid = str(row["id"])
+            context = self.instance_context(iid)
+            if str(context.get("agent_id") or "") != str(agent_id):
+                continue
+            policy = self.workspace_policy(iid, context=context)
+            limit = resolve_workspace_resource_policy(root, context, policy).get("storage_limit_bytes")
+            if type(limit) is int and limit > 0:
+                limits[iid] = limit
+        return limits
+
     def instance_context(self, instance_id: str) -> dict[str, Any]:
         instance_id = str(instance_id or "").strip()
         if not instance_id:
@@ -239,7 +257,9 @@ class InstanceWorkspaceRepository:
             result[key] = bool(result.get(key))
         return result
 
-    def save_backup_policy(self, instance_id: str, *, enabled: bool, schedule_time: str, schedule_timezone: str = "UTC", healthy_only: bool = True) -> dict[str, Any]:
+    def save_backup_policy(self, instance_id: str, *, enabled: bool, schedule_time: str, schedule_timezone: str = "UTC", healthy_only: bool = True, retention_mode: str | None = None) -> dict[str, Any]:
+        if retention_mode is not None and retention_mode not in ("simple", "protected"):
+            raise ValueError("invalid backup retention mode")
         self.instance_context(instance_id)
         schedule_time = str(schedule_time or "").strip(); parts = schedule_time.split(":")
         if len(parts) != 2: raise ValueError("schedule_time must be HH:MM")
@@ -252,18 +272,27 @@ class InstanceWorkspaceRepository:
         except ZoneInfoNotFoundError as exc: raise ValueError("invalid schedule timezone") from exc
         ph = self.dialect.placeholder
         with self.session(transaction=True) as session:
-            row = session.execute(f"SELECT 1 FROM instance_backup_policy WHERE instance_id={ph}", (instance_id,)).fetchone()
+            row = session.execute(f"SELECT retention_mode FROM instance_backup_policy WHERE instance_id={ph}",
+                                  (instance_id,)).fetchone()
             if row is None:
+                mode = retention_mode or "protected"
                 session.execute(
-                    "INSERT INTO instance_backup_policy(instance_id,enabled,schedule_time,schedule_timezone,healthy_only,keep_single_operational) "
-                    f"VALUES ({self.dialect.parameters(6)})",
-                    (instance_id, self._bool(enabled), schedule_time, schedule_timezone, self._bool(healthy_only), self._bool(True)),
+                    "INSERT INTO instance_backup_policy(instance_id,enabled,schedule_time,schedule_timezone,healthy_only,keep_single_operational,retention_mode) "
+                    f"VALUES ({self.dialect.parameters(7)})",
+                    (instance_id, self._bool(enabled), schedule_time, schedule_timezone,
+                     self._bool(healthy_only), self._bool(True), mode),
                 )
             else:
                 session.execute(
-                    f"UPDATE instance_backup_policy SET enabled={ph},schedule_time={ph},schedule_timezone={ph},healthy_only={ph},keep_single_operational={ph},updated_at={self.dialect.current_timestamp} WHERE instance_id={ph}",
-                    (self._bool(enabled), schedule_time, schedule_timezone, self._bool(healthy_only), self._bool(True), instance_id),
+                    f"UPDATE instance_backup_policy SET enabled={ph},schedule_time={ph},schedule_timezone={ph},healthy_only={ph},updated_at={self.dialect.current_timestamp} WHERE instance_id={ph}",
+                    (self._bool(enabled), schedule_time, schedule_timezone, self._bool(healthy_only), instance_id),
                 )
+                if retention_mode is not None and retention_mode != row["retention_mode"]:
+                    from event_platform import utc_now
+                    session.execute(
+                        f"UPDATE instance_backup_policy SET retention_mode={ph},retention_changed_at={ph} WHERE instance_id={ph}",
+                        (retention_mode, utc_now(), instance_id),
+                    )
         return self.backup_policy(instance_id)
 
     # ------------------------------------------------------------ upgrade workflow
