@@ -101,6 +101,8 @@ BACKUP_PROCESS_PID=""
 DATABASE_BACKUP_FILE=""
 UPDATE_TRANSACTION_STARTED=0
 UPDATE_FILES_STARTED=0
+HYBRID_PRIVATE_ROTATE=0
+HYBRID_BACKUP_WAS_ENABLED=0
 # These trees are renamed on the same filesystem, never archived or copied.
 PRESERVED_TREES=(
     "instances"
@@ -1218,6 +1220,11 @@ capture_service_state() {
 
         case "${ACTIVE_STATE}" in
             active|activating|reloading)
+                # Never stop an in-flight private backup to make room for an update.
+                if [[ "${SERVICE_NAME}" == dsm-hybrid-agent-backup-create@*.service ]]; then
+                    echo "[ERROR] Hybrid backup active; wait for completion." >&2
+                    return 1
+                fi
                 ACTIVE_SERVICES+=("${SERVICE_NAME}")
                 STOP_SERVICES+=("${SERVICE_NAME}")
                 ;;
@@ -1424,7 +1431,15 @@ apply_update() {
             rmdir "${STAGING_DIR}/${TREE}" || return 1
         fi
     done
+    # Check once more before starting the file transaction. Revoke future
+    # helper starts before replacing product files, with rollback available.
+    if [[ "${HYBRID_PRIVATE_ROTATE}" -eq 1 ]]; then
+        hybrid_backup_idle || return 1
+    fi
     UPDATE_FILES_STARTED=1
+    if [[ "${HYBRID_PRIVATE_ROTATE}" -eq 1 ]]; then
+        revoke_hybrid_backup_starts || return 1
+    fi
     park_preserved_data || return 1
     rm -rf "${INSTALL_DIR}" || return 1
     mv "${STAGING_DIR}" "${INSTALL_DIR}" || return 1
@@ -1601,6 +1616,103 @@ has_hybrid_runtime() {
         grep -Eq "^[[:space:]]*DSM_NODE_ROLE=(hybrid|\"hybrid\"|'hybrid')[[:space:]]*$" "${config}" 2>/dev/null
 }
 
+
+# An existing admitted helper is a capability that must survive conventional
+# updates. New/legacy installs without an admission remain explicit opt-in.
+hybrid_backup_integration_count() {
+    local path count=0
+    for path in "${SYSTEMD_DIR}/dsm-hybrid-agent-backup-create@.service" \
+                "${SYSTEMD_DIR}/dsm-dashboard-worker.service.d/41-hybrid-backup-create.conf" \
+                /etc/polkit-1/rules.d/49-capivara-hybrid-private-backup.rules; do
+        if [[ -e "${path}" || -L "${path}" ]]; then
+            [[ -f "${path}" && ! -L "${path}" && "$(stat -c '%u:%a' -- "${path}")" == "0:644" ]] || return 1
+            count=$((count + 1))
+        fi
+    done
+    printf '%s\n' "${count}"
+}
+
+hybrid_backup_idle() {
+    local helpers jobs
+    helpers="$(update_systemctl list-units --all --full --plain --no-legend \
+        --state=activating,active,deactivating,reloading,refreshing,maintenance \
+        'dsm-hybrid-agent-backup-create@*.service')" || return 1
+    jobs="$(update_systemctl list-jobs --no-legend 'dsm-hybrid-agent-backup-create@*.service')" || return 1
+    [[ -z "${helpers}" && -z "${jobs}" ]]
+}
+
+hybrid_private_update_preflight() {
+    [[ "${SYSTEMD_ENABLED}" -eq 1 ]] && has_hybrid_runtime || return 0
+    local snapshot=/usr/local/libexec/capivara-dsm-hybrid-private count
+    count="$(hybrid_backup_integration_count)" || return 1
+    if [[ -e "${snapshot}.previous" || -L "${snapshot}.previous" ]]; then
+        echo "[ERROR] Unfinished Hybrid helper rotation; recover before updating." >&2
+        return 1
+    fi
+    if [[ ! -e "${snapshot}" && ! -L "${snapshot}" && "${count}" -eq 0 ]]; then
+        return 0
+    fi
+    if [[ "${count}" -ne 0 && "${count}" -ne 3 ]]; then
+        echo "[ERROR] Incomplete Hybrid backup integration; reconcile before updating." >&2
+        return 1
+    fi
+    [[ "${NO_BACKUP}" -eq 0 ]] || {
+        echo "[ERROR] Hybrid helper rotation requires rollback backup." >&2
+        return 1
+    }
+    # The operator's target must be the independently signed, root-custodied
+    # reviewed tree. Do not execute a provisioner from the mutable installation.
+    [[ "${NEW_SRC}" == /var/lib/capivara-dsm-928/reviewed-release/payload &&
+       "${SCRIPT_DIR}" == "${NEW_SRC}" ]] || {
+        echo "[ERROR] Hybrid helper rotation requires the authenticated reviewed payload and its updater." >&2
+        return 1
+    }
+    /usr/bin/python3 -I -B -c 'import stat,sys;from pathlib import Path
+p=Path(sys.argv[1])
+for x in (*reversed(p.parents),p):
+    s=x.lstat()
+    if s.st_uid!=0 or s.st_mode&0o022 or not (stat.S_ISREG(s.st_mode) and s.st_nlink==1 if x==p else stat.S_ISDIR(s.st_mode)): raise SystemExit(1)
+' "${SCRIPT_DIR}/installer/hybrid_private_snapshot.py" || return 1
+    /usr/bin/python3 -I -B "${SCRIPT_DIR}/installer/hybrid_private_snapshot.py" preflight-update "${NEW_SRC}" || return 1
+    if [[ "${count}" -eq 3 ]]; then
+        /usr/bin/python3 -I -B "${SCRIPT_DIR}/installer/hybrid_private_snapshot.py" check "${INSTALL_DIR}" || return 1
+        HYBRID_BACKUP_WAS_ENABLED=1
+    fi
+    hybrid_backup_idle || {
+        echo "[ERROR] Hybrid backup helper active or queued; retry after it drains." >&2
+        return 1
+    }
+    HYBRID_PRIVATE_ROTATE=1
+}
+
+revoke_hybrid_backup_starts() {
+    rm -f /etc/polkit-1/rules.d/49-capivara-hybrid-private-backup.rules \
+          "${SYSTEMD_DIR}/dsm-dashboard-worker.service.d/41-hybrid-backup-create.conf" \
+          "${SYSTEMD_DIR}/dsm-hybrid-agent-backup-create@.service" || return 1
+    update_systemctl daemon-reload || return 1
+    hybrid_backup_idle
+}
+
+activate_hybrid_private_update() {
+    [[ "${HYBRID_PRIVATE_ROTATE}" -eq 1 ]] || return 0
+    hybrid_backup_idle || return 1
+    /usr/bin/python3 -I -B "${SCRIPT_DIR}/installer/hybrid_private_snapshot.py" activate-update "${NEW_SRC}" "${INSTALL_DIR}"
+}
+
+validate_hybrid_backup_integration() {
+    local count state
+    count="$(hybrid_backup_integration_count)" || return 1
+    [[ "${count}" -eq 3 ]] || {
+        echo "[ERROR] Authenticated Hybrid backup integration unavailable." >&2
+        return 1
+    }
+    /usr/bin/python3 -I -B "${SCRIPT_DIR}/installer/hybrid_private_snapshot.py" check "${INSTALL_DIR}" || return 1
+    state="$(update_systemctl show dsm-hybrid-agent-backup-create@update-validation.service -p LoadState --value)" || return 1
+    [[ "${state}" == loaded ]] || return 1
+    update_systemctl show dsm-dashboard-worker.service -p Environment --value |
+        grep -Fq 'CAPIVARA_BACKUP_CREATE_UNIT_TEMPLATE=dsm-hybrid-agent-backup-create@{command_id}.service'
+}
+
 reconcile_hybrid_runtime_substrate() {
     local INSTALLER="${INSTALL_DIR}/installer/install_hybrid_runtime_substrate.sh"
 
@@ -1622,7 +1734,10 @@ reconcile_hybrid_runtime_substrate() {
         return 1
     fi
 
-    DSM_ROOT="${INSTALL_DIR}" timeout --kill-after=2s 90s bash "${INSTALLER}"
+    DSM_ROOT="${INSTALL_DIR}" timeout --kill-after=2s 90s bash "${INSTALLER}" || return 1
+    if [[ "${HYBRID_PRIVATE_ROTATE}" -eq 1 ]]; then
+        validate_hybrid_backup_integration || return 1
+    fi
 }
 
 # =============================================================
@@ -2225,6 +2340,12 @@ main() {
     read_versions
     enforce_version_policy
     confirm_update
+    # Fail before stopping games or writing the installation if the signed
+    # helper transition cannot be admitted.
+    if ! hybrid_private_update_preflight; then
+        echo "[ERROR] Hybrid private backup preflight failed; update blocked." >&2
+        exit 2
+    fi
     verify_database_recovery_admission
     # Validate the target database and reject only unmanaged runtimes before
     # opening the maintenance window. Managed instance units are drained below.
@@ -2273,6 +2394,7 @@ main() {
     fix_permissions
     install_command
     update_systemd
+    activate_hybrid_private_update
     reconcile_hybrid_runtime_substrate
     # Inicialização | Startup
     restart_services
@@ -2281,9 +2403,23 @@ main() {
     validate_final_installation
     validate_runtime_readiness
     check_services
+    if [[ "${HYBRID_PRIVATE_ROTATE}" -eq 1 ]]; then
+        validate_hybrid_backup_integration
+    fi
     # Finalização | Finalization
     prune_update_backups || echo "Aviso: não foi possível aplicar a retenção de backups." >&2
     cleanup_update
+    # All product/health checks passed. Retire the prior helper only now;
+    # if final receipt archival fails, retain recovery evidence and require
+    # operator review rather than rolling a healthy release back with an
+    # already-retired snapshot.
+    if [[ "${HYBRID_PRIVATE_ROTATE}" -eq 1 ]]; then
+        trap - ERR INT TERM
+        if ! /usr/bin/python3 -I -B "${SCRIPT_DIR}/installer/hybrid_private_snapshot.py" finish-update "${INSTALL_DIR}"; then
+            echo "[ERROR] Hybrid helper rotation finalization incomplete; manual review required." >&2
+            exit 1
+        fi
+    fi
     update_summary
 }
 
@@ -2476,6 +2612,10 @@ rollback() {
             return 1
         fi
     fi
+    # Restore the prior root-controlled helper before rendering old units.
+    if [[ "${HYBRID_PRIVATE_ROTATE}" -eq 1 ]]; then
+        /usr/bin/python3 -I -B "${SCRIPT_DIR}/installer/hybrid_private_snapshot.py" rollback-update || return 1
+    fi
     # Reconcile privileged Hybrid substrate from the restored package.
     if [[ "${SYSTEMD_ENABLED}" -eq 1 ]]
     then
@@ -2489,6 +2629,9 @@ rollback() {
             }
             DSM_ROOT="${INSTALL_DIR}" timeout --kill-after=2s 90s bash "${RESTORED_HYBRID_INSTALLER}" || return 1
         fi
+    fi
+    if [[ "${HYBRID_BACKUP_WAS_ENABLED}" -eq 1 ]]; then
+        validate_hybrid_backup_integration || return 1
     fi
     # Atualizar Systemd | Update Systemd
     echo
