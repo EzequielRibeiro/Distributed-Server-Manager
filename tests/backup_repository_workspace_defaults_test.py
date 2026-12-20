@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[1]
 DATABASE = ROOT / "database"
@@ -14,6 +15,7 @@ if str(DATABASE) not in sys.path:
     sys.path.insert(0, str(DATABASE))
 
 from backup_repository import BackupRepository
+from instance_workspace_repository import InstanceWorkspaceRepository
 from instance_backup_policy_defaults import (
     default_instance_backup_policy,
 )
@@ -159,7 +161,7 @@ class WorkspaceDefaultReconciliationTest(unittest.TestCase):
                 "schedule_timezone": "UTC",
                 "healthy_only": True,
                 "keep_single_operational": True,
-                "retention_mode": "protected",
+                "retention_mode": "simple",
             },
         )
 
@@ -188,7 +190,7 @@ class WorkspaceDefaultReconciliationTest(unittest.TestCase):
                     "UTC",
                     True,
                     True,
-                    "protected",
+                    "simple",
                 )
             ],
         )
@@ -202,6 +204,45 @@ class WorkspaceDefaultReconciliationTest(unittest.TestCase):
                 )
             ],
         )
+
+    def test_first_workspace_save_uses_simple_unless_protected_is_explicit(self):
+        for requested, expected in ((None, "simple"), ("simple", "simple"), ("protected", "protected")):
+            with self.subTest(requested=requested):
+                backend = Backend(Connection())
+                repository = InstanceWorkspaceRepository(backend)
+                repository.instance_context = Mock(return_value={})
+                repository.backup_policy = Mock(return_value={"retention_mode": expected})
+                session = Mock()
+                session.execute.return_value.fetchone.return_value = None
+
+                @contextmanager
+                def transaction(*, transaction=False):
+                    self.assertTrue(transaction)
+                    yield session
+
+                repository.session = transaction
+                result = repository.save_backup_policy(
+                    "instance-1", enabled=True, schedule_time="04:00", retention_mode=requested)
+                self.assertEqual(expected, result["retention_mode"])
+                self.assertEqual(expected, session.execute.call_args.args[1][-1])
+
+    def test_existing_protected_choice_is_not_reset_by_default(self):
+        repository = InstanceWorkspaceRepository(Backend(Connection()))
+        repository.instance_context = Mock(return_value={})
+        repository.backup_policy = Mock(return_value={"retention_mode": "protected"})
+        session = Mock()
+        session.execute.return_value.fetchone.return_value = {"retention_mode": "protected"}
+
+        @contextmanager
+        def transaction(*, transaction=False):
+            self.assertTrue(transaction)
+            yield session
+
+        repository.session = transaction
+        result = repository.save_backup_policy("instance-1", enabled=True, schedule_time="04:00")
+        self.assertEqual("protected", result["retention_mode"])
+        self.assertEqual(2, session.execute.call_count)
+        self.assertNotIn("SET retention_mode=", session.execute.call_args.args[0])
 
     def test_existing_canonical_policy_preserves_legacy_interval_mode(self):
         connection = Connection(

@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from alert_repository import AlertSession, dialect_for_backend
 from backend import DatabaseBackend
 from customer_instance_policy import INSTANCE_PERMISSIONS, effective_permissions
-from instance_backup_policy_defaults import default_instance_backup_policy
+from instance_backup_policy_defaults import DEFAULT_RETENTION_MODE, default_instance_backup_policy
 
 FINAL_CONSOLE_STATES = {"completed", "failed"}
 CONTRACT_CHANGE_STATES = {
@@ -275,7 +275,7 @@ class InstanceWorkspaceRepository:
             row = session.execute(f"SELECT retention_mode FROM instance_backup_policy WHERE instance_id={ph}",
                                   (instance_id,)).fetchone()
             if row is None:
-                mode = retention_mode or "protected"
+                mode = retention_mode or DEFAULT_RETENTION_MODE
                 session.execute(
                     "INSERT INTO instance_backup_policy(instance_id,enabled,schedule_time,schedule_timezone,healthy_only,keep_single_operational,retention_mode) "
                     f"VALUES ({self.dialect.parameters(7)})",

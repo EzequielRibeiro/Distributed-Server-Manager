@@ -506,6 +506,27 @@ class BackupRepository:
         selected = min(recent, key=lambda item: item[:2], default=None)
         return selected[2] if selected else None
 
+    @staticmethod
+    def _retention_transition_allows(schedule, replacement_stamp, target_stamp, now):
+        """A simple policy needs a fresh replacement, not a 14-day grace.
+
+        Recheck at both enqueue and dispatch. A policy change alone never
+        authorizes pruning, and an invalid/future receipt or transition fails
+        closed. The protected mode retains its existing transition window.
+        """
+        if (replacement_stamp is None or target_stamp is None
+                or not target_stamp <= replacement_stamp <= now):
+            return False
+        raw_changed = schedule.get("retention_changed_at")
+        if raw_changed is None or raw_changed == "":
+            return True
+        changed = _datetime(raw_changed)
+        if changed is None or changed > now:
+            return False
+        if schedule.get("retention_mode") == "simple":
+            return replacement_stamp >= changed
+        return not (now - timedelta(days=14) < target_stamp < changed)
+
     def retention_status(self, instance_id, mode):
         if mode not in ("simple", "protected"):
             return {}
@@ -532,6 +553,8 @@ class BackupRepository:
         schedule = self._workspace_schedule(instance_id)
         if not schedule:
             return []
+        if "enabled" in schedule and not bool(schedule["enabled"]):
+            return []
         mode = schedule.get("retention_mode")
         if mode not in {"simple", "protected", None}:
             return []
@@ -542,6 +565,10 @@ class BackupRepository:
         completed = self._scheduled_backups(jobs)
         if not completed or str(completed[0]["backup_id"]) != str(completed_backup_id):
             return []  # fail closed if a newer completed backup exists
+        if mode and any(str(job.get("backup_id") or "") == str(completed_backup_id)
+                        and job.get("action") == "delete"
+                        and job.get("status") in {"pending", "running"} for job in jobs):
+            return []  # the confirmed successor must not be queued for deletion
         # A 14-day policy keeps EVERY completed backup in the window; an
         # unparseable timestamp is always retained, never guessed stale.
         # The latest confirmed backup is protected even beyond the window.
@@ -562,7 +589,6 @@ class BackupRepository:
                         and job.get("backup_id"))
         if mode:
             now = datetime.now(timezone.utc)
-            window = now - timedelta(days=14)
             known = [(job, _datetime(job.get("completed_at"))) for job in completed]
             if any(stamp is None or stamp > now for _, stamp in known):
                 return []
@@ -570,9 +596,9 @@ class BackupRepository:
                 protected = self._protected_backup(completed, now)
                 if protected:
                     excluded.add(str(protected["backup_id"]))
-            changed = _datetime(schedule.get("retention_changed_at"))
-            if changed is not None and changed > window:
-                excluded.update(str(job["backup_id"]) for job, stamp in known if stamp < changed and stamp > window)
+            replacement_stamp = known[0][1]
+            excluded.update(str(job["backup_id"]) for job, stamp in known[1:]
+                            if not self._retention_transition_allows(schedule, replacement_stamp, stamp, now))
         queued = []
         for job in completed[1:]:
             old_id = str(job["backup_id"])
@@ -625,12 +651,15 @@ class BackupRepository:
                 now = datetime.now(timezone.utc)
                 protected = self._protected_backup(completed, now) if schedule["retention_mode"] == "protected" else None
                 source = next((item for item in completed if str(item["backup_id"]) == target), None)
-                changed = _datetime(schedule.get("retention_changed_at"))
                 stamp = _datetime(source.get("completed_at")) if source else None
-                if (not completed or not stamp or stamp > now
+                replacement_stamp = _datetime(completed[0].get("completed_at")) if completed else None
+                if (not completed or ("enabled" in schedule and not bool(schedule["enabled"]))
+                        or not self._retention_transition_allows(schedule, replacement_stamp, stamp, now)
                         or str(completed[0]["backup_id"]) == target
                         or (protected and str(protected["backup_id"]) == target)
-                        or (changed and now - timedelta(days=14) < stamp < changed)
+                        or any(str(item.get("backup_id") or "") == str(completed[0]["backup_id"])
+                               and item.get("action") == "delete"
+                               and item.get("status") in {"pending", "running"} for item in history)
                         or any(str(item.get("backup_id") or "") == target and (
                             item.get("action") == "restore" and item.get("status") in {"pending", "running"}
                             or item.get("action") == "create" and item.get("reason") != "schedule"

@@ -98,14 +98,105 @@ class SingleOperationalRetentionTest(unittest.TestCase):
             job["backup_id"] for job in self.repo._single_operational_cleanup("instance", "new")
         ])
 
-    def test_simple_mode_transition_preserves_young_protected_backup(self):
-        now = datetime.now(timezone.utc)
+    def _transition_jobs(self, now, *, replacement_age=0):
         jobs = self._jobs()
-        jobs[0]["completed_at"] = now.isoformat()
+        jobs[0]["completed_at"] = (now - timedelta(days=replacement_age)).isoformat()
         jobs[1]["completed_at"] = (now - timedelta(days=7)).isoformat()
+        return jobs
+
+    def test_simple_mode_transition_prunes_young_backup_after_fresh_replacement(self):
+        now = datetime.now(timezone.utc)
+        jobs = self._transition_jobs(now)
         self.repo.list_jobs = Mock(return_value=jobs)
         self.repo._workspace_schedule.return_value = {
             "retention_mode": "simple", "retention_changed_at": (now - timedelta(days=1)).isoformat(),
+        }
+        self.assertEqual(["old"], [
+            job["backup_id"] for job in self.repo._single_operational_cleanup("instance", "new")
+        ])
+        self.repo.request.assert_called_once_with(
+            "instance", action="delete", backup_id="old",
+            reason="operational_retention", requested_by="scheduler")
+
+    def test_simple_transition_waits_for_valid_post_change_receipt(self):
+        now = datetime.now(timezone.utc)
+        schedule = {"retention_mode": "simple", "retention_changed_at": (now - timedelta(days=1)).isoformat()}
+        self.repo._workspace_schedule.return_value = schedule
+        for invalid in (
+            self._transition_jobs(now, replacement_age=2),
+            [{**self._transition_jobs(now)[0], "sha256": "invalid"}, self._transition_jobs(now)[1]],
+            [{**self._transition_jobs(now)[0], "completed_at": None}, self._transition_jobs(now)[1]],
+        ):
+            with self.subTest(invalid=invalid):
+                self.repo.list_jobs = Mock(return_value=invalid)
+                self.assertEqual([], self.repo._single_operational_cleanup("instance", "new"))
+        self.repo.request.assert_not_called()
+
+    def test_simple_transition_preserves_manual_restore_and_queued_successor(self):
+        now = datetime.now(timezone.utc)
+        self.repo._workspace_schedule.return_value = {
+            "retention_mode": "simple", "retention_changed_at": (now - timedelta(days=1)).isoformat()
+        }
+        jobs = self._transition_jobs(now)
+        for extra in (
+            {"action": "create", "reason": "manual", "backup_id": "old", "status": "completed"},
+            {"action": "restore", "backup_id": "old", "status": "running"},
+            {"action": "delete", "backup_id": "new", "status": "pending"},
+        ):
+            with self.subTest(extra=extra):
+                self.repo.list_jobs = Mock(return_value=[*jobs, extra])
+                self.assertEqual([], self.repo._single_operational_cleanup("instance", "new"))
+        self.repo.request.assert_not_called()
+
+    def _dispatch_transition(self, jobs, schedule):
+        pending = {
+            "command_id": "delete-old", "action": "delete", "instance_id": "instance",
+            "backup_id": "old", "reason": "operational_retention", "requested_by": "scheduler",
+            "status": "pending",
+        }
+        self.repo._workspace_schedule.return_value = schedule
+        self.repo.schedule_due = Mock(return_value=[])
+        self.repo.get_policy = Mock(return_value={})
+        self.repo.list_jobs = Mock(side_effect=lambda **filters: [pending] if filters.get("status") == "pending" else [*jobs, pending])
+        return self.repo.commands_for_agent("agent-test")
+
+    def test_dispatch_simple_transition_attests_fresh_replacement(self):
+        now = datetime.now(timezone.utc)
+        schedule = {
+            "retention_mode": "simple", "retention_changed_at": (now - timedelta(days=1)).isoformat()
+        }
+        jobs = self._transition_jobs(now)
+        commands = self._dispatch_transition(jobs, schedule)
+        self.assertEqual(["old"], [command["backup_id"] for command in commands])
+        self.assertEqual({"backup_id": "new", "size_bytes": 42, "sha256": "a" * 64},
+                         commands[0]["policy"]["retention_replacement"])
+
+    def test_dispatch_rechecks_policy_receipts_and_preserves_protected_mode(self):
+        now = datetime.now(timezone.utc)
+        changed = (now - timedelta(days=1)).isoformat()
+        simple = {"retention_mode": "simple", "retention_changed_at": changed}
+        jobs = self._transition_jobs(now)
+        for history, schedule in (
+            (self._transition_jobs(now, replacement_age=2), simple),
+            ([{**jobs[0], "sha256": "invalid"}, jobs[1]], simple),
+            ([{**jobs[0], "completed_at": None}, jobs[1]], simple),
+            ([*jobs, {"action": "restore", "backup_id": "old", "status": "pending"}], simple),
+            ([*jobs, {"action": "create", "reason": "manual", "backup_id": "old", "status": "completed"}], simple),
+            ([*jobs, {"action": "delete", "backup_id": "new", "status": "running"}], simple),
+            (jobs, {**simple, "retention_mode": "protected"}),
+            (jobs, {**simple, "enabled": False}),
+            (jobs, {**simple, "retention_changed_at": "invalid"}),
+        ):
+            with self.subTest(schedule=schedule, history=history):
+                self.assertEqual([], self._dispatch_transition(history, schedule))
+
+    def test_protected_transition_still_retains_pre_change_copies_in_window(self):
+        now = datetime.now(timezone.utc)
+        jobs = self._transition_jobs(now)
+        jobs.insert(1, {**jobs[1], "backup_id": "anchor", "completed_at": (now - timedelta(days=13)).isoformat()})
+        self.repo.list_jobs = Mock(return_value=jobs)
+        self.repo._workspace_schedule.return_value = {
+            "retention_mode": "protected", "retention_changed_at": (now - timedelta(days=1)).isoformat()
         }
         self.assertEqual([], self.repo._single_operational_cleanup("instance", "new"))
 

@@ -11,6 +11,7 @@ DEFAULT_SCHEDULE_TIME = "04:00"
 DEFAULT_SCHEDULE_TIMEZONE = "UTC"
 DEFAULT_HEALTHY_ONLY = True
 DEFAULT_KEEP_SINGLE_OPERATIONAL = True
+DEFAULT_RETENTION_MODE = "simple"
 
 
 def default_instance_backup_policy(instance_id: str) -> dict[str, Any]:
@@ -22,7 +23,7 @@ def default_instance_backup_policy(instance_id: str) -> dict[str, Any]:
         "schedule_timezone": DEFAULT_SCHEDULE_TIMEZONE,
         "healthy_only": DEFAULT_HEALTHY_ONLY,
         "keep_single_operational": DEFAULT_KEEP_SINGLE_OPERATIONAL,
-        "retention_mode": "protected",
+        "retention_mode": DEFAULT_RETENTION_MODE,
     }
 
 
@@ -32,5 +33,6 @@ __all__ = [
     "DEFAULT_SCHEDULE_TIMEZONE",
     "DEFAULT_HEALTHY_ONLY",
     "DEFAULT_KEEP_SINGLE_OPERATIONAL",
+    "DEFAULT_RETENTION_MODE",
     "default_instance_backup_policy",
 ]
