@@ -9,6 +9,7 @@ from backup_storage_accounting import source_size
 from permission_policy import require_content_replace_access, require_replacement_access
 from content_provider import resolve_source
 import content_provider_steam_workshop
+from dayz_workshop_payload import is_dayz_workshop, protected_payload_current, runtime_group, stage_protected_payload
 from content_activation_projection import synchronize_activation_state
 from content_activation_apply import ContentActivationApplyError,ContentActivationRollbackError,apply_activation_snapshots
 from content_security import ContentSecurityRejected,require_clean
@@ -251,7 +252,17 @@ def _serverpack_disk_preflight(source:Path,stage:Path):
  return expanded
 
 def _install(config,cmd):
- _validate_relations(cmd);_,instance=_owned(config,cmd);iid=str(cmd.get("instance_id") or "");target=_safe_target(instance,str(cmd.get("target") or "assets"));artifact=dict(cmd.get("artifact") or {});provider=str(cmd.get("provider") or artifact.get("provider") or "");parent=target.parent;parent.mkdir(parents=True,exist_ok=True);stage=Path(tempfile.mkdtemp(prefix=f".{target.name}.c4-",dir=str(parent)));security_context=_security_context(config,cmd)
+ _validate_relations(cmd);record,instance=_owned(config,cmd);iid=str(cmd.get("instance_id") or "");target=_safe_target(instance,str(cmd.get("target") or "assets"));artifact=dict(cmd.get("artifact") or {});provider=str(cmd.get("provider") or artifact.get("provider") or "");parent=target.parent
+ protected_dayz=is_dayz_workshop(record.get("game_id") or cmd.get("game_id"),provider,cmd.get("target"))
+ if protected_dayz and target!=instance/"content"/str(cmd["target"]):
+  raise ValueError("DayZ Workshop target is not canonical")
+ parent.mkdir(parents=True,exist_ok=True)
+ if protected_dayz:
+  for directory in (instance/"content",parent):
+   info=directory.lstat()
+   if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o022:
+    raise ContentPermissionPreflightError("DayZ Workshop parent is not protected Agent content")
+ stage=Path(tempfile.mkdtemp(prefix=f".{target.name}.c4-",dir=str(parent)));security_context=_security_context(config,cmd)
  try:
   if artifact.get("serverpack_v1") is True or artifact.get("serverpack_child_v1") is True:
    if str(artifact.get("serverpack_loader") or "")!="neoforge":raise ValueError("Unsupported Server Pack loader")
@@ -261,6 +272,8 @@ def _install(config,cmd):
   payload=stage/"payload";payload.mkdir();archive=provider=="http-archive" or bool(artifact.get("archive"));expanded_scan=None
   def materialize(source):
    nonlocal expanded_scan
+   if protected_dayz and (archive or source.is_symlink() or not source.is_dir()):
+    raise ValueError("DayZ Workshop requires a real provider directory")
    _verify_artifact(source,artifact)
    if artifact.get("serverpack_v1") is True:_serverpack_disk_preflight(source,stage)
    source_scan=require_clean(source,context=security_context)
@@ -269,7 +282,10 @@ def _install(config,cmd):
     if artifact.get("serverpack_v1") is True:prepare_serverpack_payload(payload,artifact)
     expanded_scan=require_clean(payload,context=security_context)
    elif source.is_dir():
-    if provider in {"steam","steam-workshop"}:
+    if protected_dayz:
+     stage_protected_payload(source,payload,gid=runtime_group())
+     expanded_scan=require_clean(payload,context=security_context)
+    elif provider in {"steam","steam-workshop"}:
      _materialize_workshop_tree(source,payload)
     else:
      shutil.copytree(source,payload,dirs_exist_ok=True)
@@ -341,7 +357,14 @@ def _reuse_installed(config,previous,cmd,source_meta):
   except (OSError,ValueError,PermissionError,LookupError):
    return False
  path=str(previous.get("managed_path") or "")
- return bool(path and _managed_path_current(config,cmd,path))
+ if not path or not _managed_path_current(config,cmd,path):return False
+ if is_dayz_workshop(source_meta.get("game_id"),source_meta.get("provider"),source_meta.get("target")):
+  # Only a new desired revision reaches this path. An unchanged applied
+  # revision remains a no-op; repairing a legacy tree must not implicitly
+  # restart an active game merely because the Agent was updated.
+  try:return protected_payload_current(Path(path),gid=runtime_group())
+  except (OSError,KeyError,ValueError):return False
+ return True
 def _content_permission_block(previous, *, instance_id, content_id, revision, checksum, error, source):
  same_request = (previous.get("desired_revision") == revision
                  and previous.get("desired_checksum") == checksum)
@@ -400,14 +423,14 @@ def _apply(config,cmd):
  except Exception as exc:
   artifact=cmd.get("artifact") if isinstance(cmd.get("artifact"),dict) else {}
   official=artifact.get("serverpack_v1") is True or artifact.get("serverpack_child_v1") is True
-  retain_dayz_map=source_meta.get("game_id")=="dayz" and source_meta.get("content_type")=="map"
+  retain_dayz_content=(source_meta.get("game_id")=="dayz" and source_meta.get("content_type")=="map") or is_dayz_workshop(source_meta.get("game_id"),source_meta.get("provider"),source_meta.get("target"))
   has_previous=(previous.get("status") in {"applied","rolled_back"}
                 and int(previous.get("applied_revision") or 0)>0
                 and bool(previous.get("applied_checksum"))
                 and bool(previous.get("installed_version"))
                 and _managed_path_current(config,cmd,previous.get("managed_path")))
-  if (official or retain_dayz_map) and has_previous:
-   # A rejected Server Pack update must never discard the last known-good
+  if (official or retain_dayz_content) and has_previous:
+   # A rejected protected content update must never discard the last known-good
    # installed revision and its original attestation. Signal Controller to
    # rollback the desired bundle revision rather than orphaning live files.
    preserved={key:previous.get(key) for key in ("provider","content_type","package_id",
