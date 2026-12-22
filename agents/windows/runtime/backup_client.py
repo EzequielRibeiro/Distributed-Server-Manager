@@ -132,6 +132,8 @@ def _restore(config,cmd):
  finally:shutil.rmtree(stage,ignore_errors=True)
  return {"backup_id":str(cmd.get("backup_id")),"artifact_path":str(artifact),"size_bytes":artifact.stat().st_size,"sha256":_digest(artifact)}
 def _delete(config,cmd):
+ if cmd.get("reason") == "game_update_checkpoint_retention":
+  raise PermissionError("game-update checkpoint retention is not supported by this Agent")
  # Scheduled/legacy deletes are disabled unless explicitly opted in.
  # Explicit customer/manual deletion keeps the existing permission workflow.
  if (str(cmd.get("reason") or "").strip().lower() not in {"manual", "customer"}

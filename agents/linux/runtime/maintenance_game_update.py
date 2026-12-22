@@ -190,7 +190,7 @@ def _prepare_locked(selection:dict[str,Any],target:Path,installer:Callable[[Path
         previous=activate(target,staging);staging=None;activated=True;after=detect_update(selection,target,steamcmd,force_refresh=True)
         if after.get("detector_supported") and after.get("state")!="up_to_date":raise MaintenanceGameUpdateError("activated server version validation failed")
         transaction_id="game-update-"+uuid.uuid4().hex;checkpoint={"schema_version":2,"kind":"CapivaraMaintenanceGameUpdateTransaction","transaction_id":transaction_id,"state":"prepared","instance_id":instance_id,"agent_id":str(record.get("agent_id") or ""),"game_id":game,"target":str(target),"previous":str(previous) if previous is not None else None,"provider_snapshot":_encode_snapshot(provider_snapshot),"affected_instances":affected};_write(_path(transaction_id),checkpoint)
-        return {"changed":True,"transaction_id":transaction_id,"affected_instances":affected,"backups":backups,"update_status_before":before,"update_status_after":after,"rollback_supported":True}
+        return {"changed":True,"transaction_id":transaction_id,"affected_instances":affected,"backups":backups,"checkpoint_retention_version":1,"update_status_before":before,"update_status_after":after,"rollback_supported":True}
     except Exception as original:
         # Fail closed: never report an original update error if rollback did
         # not restore the previous tree. Retain trees for manual recovery.

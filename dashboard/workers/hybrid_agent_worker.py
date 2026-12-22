@@ -858,7 +858,9 @@ def process_hybrid_backup_cycle(
     previous = [item for item in previous if isinstance(item, dict)]
     reported = repository.record_agent_state(agent_id, previous)
 
-    commands = repository.commands_for_agent(agent_id, root=root)
+    checkpoint_version = getattr(client, "CHECKPOINT_RETENTION_VERSION", None)
+    capability = {"checkpoint_retention_supported": True} if type(checkpoint_version) is int and checkpoint_version == 1 else {}
+    commands = repository.commands_for_agent(agent_id, root=root, **capability)
     if not isinstance(commands, list):
         raise RuntimeError("Hybrid backup repository returned an invalid command payload")
     commands = [item for item in commands if isinstance(item, dict)]

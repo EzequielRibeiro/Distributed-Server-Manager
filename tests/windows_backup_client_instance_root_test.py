@@ -252,6 +252,12 @@ class WindowsBackupClientInstanceRootTest(unittest.TestCase):
             "shared-still-safe",
         )
 
+    def test_unsupported_checkpoint_retention_is_rejected(self):
+        with patch.dict(os.environ, {"DSM_BACKUP_ALLOW_AUTOMATIC_DELETION": "1"}):
+            with self.assertRaisesRegex(PermissionError, "not supported"):
+                backup_client._delete(self.config, {"instance_id": "instance-safe", "backup_id": "old",
+                    "reason": "game_update_checkpoint_retention"})
+
     def test_delete_missing_artifact_is_idempotent(self):
         with patch.object(
             backup_client,

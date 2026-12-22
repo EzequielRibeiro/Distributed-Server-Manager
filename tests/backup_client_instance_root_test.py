@@ -372,6 +372,81 @@ class BackupClientInstanceRootTest(unittest.TestCase):
             "shared-still-safe",
         )
 
+
+    def _checkpoint_command(self, *, partial=False):
+        paths = self.private
+        dest = backup_client.BACKUP_ROOT / "instance-safe"
+        dest.mkdir(parents=True, exist_ok=True)
+        old, new = dest / "checkpoint.tar", dest / "new.tar"
+        for name, archive, selected in (
+            ("checkpoint", old, [paths]),
+            ("new", new, [paths / "save.txt"] if partial else [paths]),
+        ):
+            backup_client._create_archive(paths, selected, archive, "none", backup_client._manifest(self.record, name))
+        return old, new, {
+            "command_id": "expire-checkpoint", "instance_id": "instance-safe",
+            "backup_id": "checkpoint", "action": "delete", "reason": "game_update_checkpoint_retention",
+            "policy": {"retention_checkpoint": {"backup_id": "checkpoint", "size_bytes": old.stat().st_size,
+                "sha256": backup_client._digest(old), "transaction_id": "tx", "source_job_id": "job"},
+                "retention_replacement": {"backup_id": "new", "size_bytes": new.stat().st_size,
+                                          "sha256": backup_client._digest(new)}}}
+
+    def test_checkpoint_retention_deletes_only_with_verified_full_successor(self):
+        old, new, command = self._checkpoint_command()
+        with (patch.object(backup_client, "get_instance", return_value=self.record),
+              patch.dict(backup_client.os.environ, {"DSM_BACKUP_ALLOW_AUTOMATIC_DELETION": "1"})):
+            result = backup_client._delete(self.config, command)
+            self.assertFalse(result["already_absent"])
+            self.assertEqual("tx", result["retention_checkpoint"]["transaction_id"])
+            self.assertEqual("new", result["retention_replacement"]["backup_id"])
+            self.assertFalse(old.exists())
+            self.assertTrue(new.exists())
+            self.assertTrue(backup_client._delete(self.config, command)["already_absent"])
+
+    def test_checkpoint_retention_preserves_partial_successor(self):
+        old, new, command = self._checkpoint_command(partial=True)
+        with (patch.object(backup_client, "get_instance", return_value=self.record),
+              patch.dict(backup_client.os.environ, {"DSM_BACKUP_ALLOW_AUTOMATIC_DELETION": "1"})):
+            with self.assertRaisesRegex(PermissionError, "full instance archive"):
+                backup_client._delete(self.config, command)
+        self.assertTrue(old.exists())
+        self.assertTrue(new.exists())
+
+    def test_checkpoint_retention_preserves_wrong_instance_manifest(self):
+        old, new, command = self._checkpoint_command()
+        foreign = {**self.record, "instance_id": "different-instance"}
+        new.unlink()
+        backup_client._create_archive(self.private, [self.private], new, "none", backup_client._manifest(foreign, "new"))
+        command["policy"]["retention_replacement"]["size_bytes"] = new.stat().st_size
+        command["policy"]["retention_replacement"]["sha256"] = backup_client._digest(new)
+        with (patch.object(backup_client, "get_instance", return_value=self.record),
+              patch.dict(backup_client.os.environ, {"DSM_BACKUP_ALLOW_AUTOMATIC_DELETION": "1"})):
+            with self.assertRaisesRegex(PermissionError, "identity mismatch"):
+                backup_client._delete(self.config, command)
+        self.assertTrue(old.exists())
+        self.assertTrue(new.exists())
+
+    def test_checkpoint_retention_preserves_on_missing_proof_or_bad_digest(self):
+        old, new, command = self._checkpoint_command()
+        with (patch.object(backup_client, "get_instance", return_value=self.record),
+              patch.dict(backup_client.os.environ, {"DSM_BACKUP_ALLOW_AUTOMATIC_DELETION": "1"})):
+            with self.assertRaisesRegex(PermissionError, "proof missing"):
+                backup_client._delete(self.config, {**command, "policy": {}})
+            for field in ("retention_checkpoint", "retention_replacement"):
+                with self.subTest(field=field):
+                    original = command["policy"][field]["sha256"]
+                    command["policy"][field]["sha256"] = "f"*64
+                    with self.assertRaisesRegex(PermissionError, "integrity mismatch"):
+                        backup_client._delete(self.config, command)
+                    command["policy"][field]["sha256"] = original
+                    self.assertTrue(old.exists())
+                    self.assertTrue(new.exists())
+        with (patch.object(backup_client, "get_instance", return_value=self.record),
+              patch.dict(backup_client.os.environ, {"DSM_BACKUP_ALLOW_AUTOMATIC_DELETION": "0"})):
+            with self.assertRaisesRegex(ValueError, "automatic backup deletion is disabled"):
+                backup_client._delete(self.config, command)
+        self.assertTrue(old.exists())
+
     def test_delete_missing_artifact_is_idempotent(self):
         with patch.object(
             backup_client,

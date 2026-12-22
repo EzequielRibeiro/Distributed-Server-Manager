@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import sys
@@ -23,6 +24,7 @@ from backup_platform import BackupValidationError, normalize_policy
 from core.workspace_resource_policy import resolve_workspace_resource_policy
 from event_platform import utc_now
 from instance_backup_policy_defaults import default_instance_backup_policy
+from game_update_checkpoint_retention import REASON as CHECKPOINT_RETENTION, eligible_checkpoints
 
 
 def _datetime(value: Any) -> datetime | None:
@@ -148,7 +150,7 @@ class BackupRepository:
         ):
             raise BackupValidationError("backup deletion is already queued")
 
-    def request(self, instance_id, *, action="create", backup_id=None, reason="manual", requested_by=None, scheduled_day=None):
+    def request(self, instance_id, *, action="create", backup_id=None, reason="manual", requested_by=None, scheduled_day=None, checkpoint_replacement_id=None):
         instance=self._instance(instance_id)
         if instance is None:raise BackupValidationError("instance does not exist")
         if str(action).strip().lower()=="delete":
@@ -164,6 +166,11 @@ class BackupRepository:
         aid=str(dict(instance).get("agent_id") or "");policy=self.get_policy(instance_id);command_id=str(uuid.uuid4());now=utc_now()
         if scheduled_day is not None:
             command_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"capivara:backup:{instance_id}:{scheduled_day}"))
+        if checkpoint_replacement_id is not None:
+            if scheduled_day is not None or action != "delete" or reason != CHECKPOINT_RETENTION or not backup_id:
+                raise BackupValidationError("invalid checkpoint retention request")
+            command_id = str(uuid.uuid5(uuid.NAMESPACE_URL,
+                f"capivara:checkpoint-retention:{instance_id}:{backup_id}:{checkpoint_replacement_id}"))
         try:
             with self.backend.transaction() as connection:
                 session=AlertSession(self.backend,connection)
@@ -171,8 +178,11 @@ class BackupRepository:
                 finally:session.close()
         except Exception:
             # Only a committed winner for this occurrence can suppress the error.
-            winner = self.get_job(command_id) if scheduled_day is not None else None
-            if winner and winner["instance_id"] == instance_id and winner["reason"] == "schedule":
+            winner = self.get_job(command_id) if scheduled_day is not None or checkpoint_replacement_id is not None else None
+            if winner and winner["instance_id"] == instance_id and (
+                    (scheduled_day is not None and winner["reason"] == "schedule")
+                    or (checkpoint_replacement_id is not None and winner["reason"] == CHECKPOINT_RETENTION
+                        and winner["action"] == "delete" and str(winner["backup_id"]) == str(backup_id))):
                 return None
             raise
         return self.get_job(command_id)
@@ -447,7 +457,11 @@ class BackupRepository:
         for policy in self.list_policies(agent_id=agent_id):
             if not policy["enabled"]:continue
             jobs=self.list_effective_jobs(instance_id=policy["instance_id"],limit=100)
-            if any(job["status"] in {"pending","running"} for job in jobs):continue
+            # A deferred checkpoint cleanup must not prevent a newer daily
+            # operational backup from refreshing the successor evidence.
+            if any(job["status"] in {"pending","running"}
+                   and not (job["status"] == "pending" and job.get("reason") == CHECKPOINT_RETENTION)
+                   for job in jobs):continue
             schedule=self._workspace_schedule(policy["instance_id"])
             scheduled_day = None
             if schedule is not None:
@@ -615,7 +629,123 @@ class BackupRepository:
             excluded.add(old_id)
         return queued
 
-    def commands_for_agent(self, agent_id, *, root: Path | None = None):
+    def _checkpoint_receipts(self, agent_id, instance_id, replacement):
+        """Bounded read of official update/maintenance history; never infer
+        authority from a physical archive or an older unmarked update result."""
+        with self.backend.connect() as connection:
+            session = AlertSession(self.backend, connection)
+            try:
+                ph = self.ph
+                # Do not dispatch while another game update or maintenance
+                # transaction on this Agent could still hold recovery state.
+                for table, condition in (
+                    ("agent_game_data_jobs", "action='update' AND status IN ('queued','delivered','running')"),
+                    ("instance_update_state", "state='updating'"),
+                    ("instance_maintenance_runs", "status IN ('pending','running')"),
+                ):
+                    active = session.execute(
+                        f"SELECT agent_id FROM {table} WHERE agent_id={ph} AND {condition} LIMIT 1",
+                        (agent_id,)).fetchone()
+                    if active:
+                        return []
+                jobs = [dict(row) for row in session.execute(
+                    f"SELECT * FROM agent_game_data_jobs WHERE agent_id={ph} "
+                    "AND action='update' AND status='completed' ORDER BY completed_at DESC LIMIT 200",
+                    (agent_id,)).fetchall()]
+                updates = [dict(row) for row in session.execute(
+                    f"SELECT * FROM instance_update_runs WHERE agent_id={ph} "
+                    "AND status='completed' ORDER BY completed_at DESC LIMIT 200",
+                    (agent_id,)).fetchall()]
+                maintenance = [dict(row) for row in session.execute(
+                    f"SELECT * FROM instance_maintenance_runs WHERE agent_id={ph} "
+                    "AND status='completed' ORDER BY completed_at DESC LIMIT 200",
+                    (agent_id,)).fetchall()]
+            finally:
+                session.close()
+        return eligible_checkpoints(agent_id=agent_id, instance_id=instance_id,
+            game_jobs=jobs, update_runs=updates, maintenance_runs=maintenance,
+            replacement_created_at=replacement.get("created_at"))
+
+    def _checkpoint_retention_context(self, instance_id, history, *, pending_command_id=None):
+        """Return today's eligible target receipts and fully confirmed successor.
+
+        Re-evaluated before both enqueue and delivery. The checkpoint is not
+        inserted as an ordinary backup create and cannot satisfy daily health.
+        """
+        if os.environ.get("DSM_BACKUP_ALLOW_AUTOMATIC_DELETION", "").strip() != "1":
+            return [], None
+        if len(history) >= 2000:  # incomplete history cannot disprove ownership
+            return [], None
+        schedule = self._workspace_schedule(instance_id) or {}
+        if (schedule.get("retention_mode") != "simple" or not schedule.get("enabled")
+                or not schedule.get("healthy_only")):
+            return [], None
+        policy = self.get_policy(instance_id) or {}
+        if (not policy.get("enabled") or policy.get("mode") != "full"
+                or policy.get("include_paths") or policy.get("exclude_paths")
+                or not self._instance_is_healthy(instance_id)):
+            return [], None
+        completed = self._scheduled_backups(history)
+        if not completed:
+            return [], None
+        replacement = completed[0]
+        now = datetime.now(timezone.utc)
+        created, finished = (_datetime(replacement.get(key)) for key in ("created_at", "completed_at"))
+        agent_id = policy.get("agent_id")
+        if (not agent_id or replacement.get("agent_id") != agent_id
+                or replacement.get("instance_id") != instance_id
+                or type(policy.get("revision")) is not int
+                or replacement.get("policy_revision") != policy["revision"]
+                or not created or not finished or not created <= finished <= now
+                or not self._retention_transition_allows(schedule, finished, created, now)
+                or any(item.get("backup_id") == replacement["backup_id"]
+                       and item.get("action") == "delete" and item.get("status") in {"pending", "running"}
+                       for item in history)):
+            return [], None
+        try:
+            candidates = self._checkpoint_receipts(agent_id, instance_id, replacement)
+        except Exception:
+            # Mixed schema, unavailable receipt history or malformed state
+            # cannot authorize deletion or invalidate a completed backup.
+            logging.getLogger(__name__).warning("checkpoint retention evidence unavailable", exc_info=True)
+            return [], None
+        targets = []
+        for receipt in candidates:
+            target = receipt["backup_id"]
+            if target == replacement["backup_id"]:
+                continue
+            # An ordinary/manual create with the same identity is never
+            # eligible. A pending or active restore owns its archive.
+            if any(item.get("backup_id") == target and (
+                   item.get("action") == "create"
+                   or (item.get("action") == "restore" and item.get("status") in {"pending", "running"})
+                   or (item.get("action") == "delete" and item.get("status") in {"pending", "running", "completed"}
+                       and (pending_command_id is None or item.get("command_id") != pending_command_id)))
+                   for item in history):
+                continue
+            targets.append(receipt)
+        return targets, replacement
+
+    def _queue_checkpoint_cleanup(self, instance_id, completed_backup_id):
+        if os.environ.get("DSM_BACKUP_ALLOW_AUTOMATIC_DELETION", "").strip() != "1":
+            return []
+        history = self.list_jobs(instance_id=instance_id, limit=2000)
+        latest = self._scheduled_backups(history)
+        if not latest or latest[0]["backup_id"] != completed_backup_id:
+            return []
+        candidates, replacement = self._checkpoint_retention_context(instance_id, history)
+        if replacement is None or replacement["backup_id"] != completed_backup_id:
+            return []
+        queued = []
+        for item in candidates:
+            command = self.request(instance_id, action="delete", backup_id=item["backup_id"],
+                reason=CHECKPOINT_RETENTION, requested_by="scheduler",
+                checkpoint_replacement_id=replacement["backup_id"])
+            if command:
+                queued.append(command)
+        return queued
+
+    def commands_for_agent(self, agent_id, *, root: Path | None = None, checkpoint_retention_supported=False):
         self.schedule_due(agent_id);output=[]
         for job in reversed(self.list_jobs(agent_id=agent_id,status="pending",limit=100)):
             # Customer-initiated deletion is an explicit authorized request,
@@ -643,6 +773,21 @@ class BackupRepository:
             schedule=self._workspace_schedule(job["instance_id"])
             if schedule is not None:
                 policy["keep_single_operational"] = bool(schedule.get("keep_single_operational"))
+            if job["action"] == "delete" and job.get("reason") == CHECKPOINT_RETENTION:
+                if checkpoint_retention_supported is not True:
+                    continue  # no weaker legacy Agent deletion path
+                history = self.list_jobs(instance_id=job["instance_id"], limit=2000)
+                candidates, replacement = self._checkpoint_retention_context(
+                    job["instance_id"], history, pending_command_id=job["command_id"])
+                source = next((item for item in candidates if item["backup_id"] == job.get("backup_id")), None)
+                if not source or not replacement or replacement.get("agent_id") != agent_id:
+                    continue
+                policy["retention_checkpoint"] = {
+                    key: source[key] for key in ("backup_id", "size_bytes", "sha256", "transaction_id", "source_job_id")
+                }
+                policy["retention_replacement"] = {
+                    key: replacement[key] for key in ("backup_id", "size_bytes", "sha256")
+                }
             if (job["action"] == "delete" and job.get("reason") == "operational_retention"
                     and (schedule or {}).get("retention_mode") in {"simple", "protected"}):
                 history = self.list_jobs(instance_id=job["instance_id"], limit=2000)
@@ -698,6 +843,7 @@ class BackupRepository:
                 or not job.get("sha256") or not job.get("artifact_path")):
                 continue
             self._single_operational_cleanup(job["instance_id"], job["backup_id"])
+            self._queue_checkpoint_cleanup(job["instance_id"], job["backup_id"])
         return accepted
 
 

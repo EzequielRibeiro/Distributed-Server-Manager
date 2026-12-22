@@ -9,6 +9,7 @@ import pwd
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -36,6 +37,7 @@ BACKUP_ROOT = Path(
 RESULT_ROOT = STATE_ROOT / "backup-results"
 PRIVILEGED_RESTORE_ROOT = STATE_ROOT / "privileged-backup-restore"
 MANIFEST_NAME = ".capivara-backup-manifest.json"
+CHECKPOINT_RETENTION_VERSION = 1
 
 
 def _now():
@@ -1115,6 +1117,44 @@ def _restore_admitted(config, command):
     return _restore_direct(config, command)
 
 
+def _checkpoint_retention_manifest(record, artifact, backup_id):
+    # A full instance archive starts with the bounded identity manifest and
+    # root directory. Do not grant full-backup status to a partial selection.
+    with tarfile.open(artifact, "r:*") as archive:
+        item = archive.next()
+        if item is None or item.name != MANIFEST_NAME or not item.isfile() or not 0 < item.size <= 65536:
+            raise PermissionError("checkpoint retention backup manifest missing")
+        stream = archive.extractfile(item)
+        manifest = json.loads(stream.read().decode("utf-8")) if stream is not None else None
+        if (not isinstance(manifest, dict) or manifest.get("kind") != "CapivaraInstanceBackup"
+                or manifest.get("backup_format") != "capivara-instance"
+                or manifest.get("backup_id") != backup_id
+                or manifest.get("source_instance") != record.get("instance_id")
+                or not record.get("game_id") or manifest.get("game_id") != record["game_id"]
+                or not record.get("runtime_id") or manifest.get("runtime_id") != record["runtime_id"]):
+            raise PermissionError("checkpoint retention backup identity mismatch")
+        root = archive.next()
+        if root is None or root.name.rstrip("/") != "." or not root.isdir():
+            raise PermissionError("checkpoint retention requires a full instance archive")
+
+
+def _checkpoint_retention_proof(command):
+    policy = command.get("policy") or {}
+    checkpoint, replacement = policy.get("retention_checkpoint"), policy.get("retention_replacement")
+    if (not isinstance(checkpoint, dict) or not isinstance(replacement, dict)
+            or checkpoint.get("backup_id") != command.get("backup_id")
+            or checkpoint.get("backup_id") == replacement.get("backup_id")
+            or not checkpoint.get("transaction_id") or not checkpoint.get("source_job_id")):
+        raise PermissionError("checkpoint retention proof missing")
+    for receipt in (checkpoint, replacement):
+        if (not isinstance(receipt.get("backup_id"), str)
+                or type(receipt.get("size_bytes")) is not int or receipt["size_bytes"] <= 0
+                or not isinstance(receipt.get("sha256"), str)
+                or not re.fullmatch(r"[a-f0-9]{64}", receipt["sha256"])):
+            raise PermissionError("checkpoint retention receipt invalid")
+    return checkpoint, replacement
+
+
 def _delete(config, command):
     # Defense in depth for retention commands already delivered to the Agent.
     # Manual deletions are intentionally separate from automatic retention.
@@ -1124,14 +1164,21 @@ def _delete(config, command):
     instance_id = _safe(command["instance_id"])
     _owned(config, instance_id)
     replacement = (command.get("policy") or {}).get("retention_replacement")
+    if command.get("reason") == "game_update_checkpoint_retention":
+        _checkpoint_retention_proof(command)
     with operation_gate(STATE_ROOT, instance_id, exclusive=replacement is not None):
         return _delete_admitted(config, command)
 
 
 def _delete_admitted(config, command):
     instance_id = str(command["instance_id"])
-    _owned(config, instance_id)
+    record, _ = _owned(config, instance_id)
     backup_id = str(command.get("backup_id") or "")
+    checkpoint = None
+    audit = {}
+    if command.get("reason") == "game_update_checkpoint_retention":
+        checkpoint, replacement = _checkpoint_retention_proof(command)
+        audit = {"retention_checkpoint": checkpoint, "retention_replacement": replacement}
     try:
         artifact = _artifact(instance_id, backup_id)
     except FileNotFoundError:
@@ -1141,6 +1188,7 @@ def _delete_admitted(config, command):
             "backup_id": backup_id,
             "artifact_path": None,
             "already_absent": True,
+            **audit,
         }
     replacement = (command.get("policy") or {}).get("retention_replacement")
     if replacement is not None:
@@ -1152,11 +1200,18 @@ def _delete_admitted(config, command):
                 or _digest(successor) != replacement.get("sha256")):
             raise PermissionError("backup retention replacement integrity mismatch")
         _validate_archive_payload(successor)
+        if checkpoint is not None:
+            if (artifact.stat().st_size != checkpoint["size_bytes"]
+                    or _digest(artifact) != checkpoint["sha256"]):
+                raise PermissionError("checkpoint retention target integrity mismatch")
+            _checkpoint_retention_manifest(record, artifact, backup_id)
+            _checkpoint_retention_manifest(record, successor, replacement["backup_id"])
     artifact.unlink()
     return {
         "backup_id": backup_id,
         "artifact_path": str(artifact),
         "already_absent": False,
+        **audit,
     }
 
 

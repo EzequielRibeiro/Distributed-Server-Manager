@@ -349,6 +349,7 @@ def _perform_update_locked(
             "rollback_supported": True,
             "rollback_performed": False,
             "activation": "atomic-swap",
+            "checkpoint_retention_version": 1,
         }
     except Exception as exc:
         rollback_error: Exception | None = None

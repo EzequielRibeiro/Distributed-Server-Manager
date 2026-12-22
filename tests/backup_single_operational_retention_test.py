@@ -327,5 +327,176 @@ class SingleOperationalRetentionTest(unittest.TestCase):
                 self.assertNotIn("_retention(idir,", code)
 
 
+
+class GameUpdateCheckpointRetentionTest(unittest.TestCase):
+    def setUp(self):
+        from game_update_checkpoint_retention import REASON
+        self.reason = REASON
+        self.now = datetime.now(timezone.utc)
+        self.finished = (self.now - timedelta(hours=2)).isoformat()
+        self.created = (self.now - timedelta(hours=1)).isoformat()
+        self.token = "64e2e98a-e4dc-493e-a597-0bf413559d33"
+        self.detail = {"checkpoint_retention_version": 1, "affected_instances": ["instance"],
+            "backups": [{"instance_id": "instance", "backup_id": self.token, "size_bytes": 42, "sha256": "b"*64}],
+            "update_status_after": {"state": "up_to_date", "installed_version": "123", "available_version": "123"}}
+        self.job = {"agent_id": "agent", "job_id": "direct", "status": "completed",
+            "action": "update", "completed_at": self.finished,
+            "selection_json": {"_server_update": {"instance_id": "instance", "operation": "update"}},
+            "result_json": {"job_id": "direct", "status": "completed", "activation": "atomic-swap",
+                            "readiness": "healthy", "rollback_performed": False, **self.detail}}
+        self.run = {"agent_id": "agent", "instance_id": "instance", "game_data_job_id": "direct",
+                    "status": "completed", "completed_at": self.finished}
+        self.repo = object.__new__(BackupRepository)
+        self.repo._workspace_schedule = Mock(return_value={"enabled": True, "healthy_only": True, "retention_mode": "simple"})
+        self.repo.get_policy = Mock(return_value={"agent_id": "agent", "enabled": True, "mode": "full",
+                                                 "include_paths": [], "exclude_paths": [], "revision": 5})
+        self.repo._instance_is_healthy = Mock(return_value=True)
+        self.replacement = {"action": "create", "reason": "schedule", "status": "completed",
+            "instance_id": "instance", "agent_id": "agent", "policy_revision": 5,
+            "backup_id": "new", "size_bytes": 50, "sha256": "a"*64, "artifact_path": "/backups/new.tar.gz",
+            "created_at": self.created, "completed_at": self.now.isoformat()}
+        self.repo._checkpoint_receipts = Mock(side_effect=lambda *args: self.candidates())
+        self.repo.list_jobs = Mock(return_value=[self.replacement])
+        self.repo.request = Mock(side_effect=lambda *a, **kw: {"backup_id": kw["backup_id"]})
+        self.enterContext(patch.dict(os.environ, {"DSM_BACKUP_ALLOW_AUTOMATIC_DELETION": "1"}))
+
+    def candidates(self, jobs=None, runs=None, maintenance=None):
+        from game_update_checkpoint_retention import eligible_checkpoints
+        return eligible_checkpoints(agent_id="agent", instance_id="instance",
+            game_jobs=[self.job] if jobs is None else jobs,
+            update_runs=[self.run] if runs is None else runs, maintenance_runs=maintenance or [],
+            replacement_created_at=self.created)
+
+    def test_valid_atomic_update_is_eligible_only_after_successor(self):
+        self.assertEqual([self.token], [item["backup_id"] for item in self.candidates()])
+        self.run["completed_at"] = self.created
+        self.assertEqual([], self.candidates())
+
+    def test_unmarked_failed_rollback_invalid_version_and_foreign_receipts_preserved(self):
+        for changes in ({"checkpoint_retention_version": None}, {"rollback_performed": True},
+                        {"readiness": "failed"}, {"activation": None}, {"affected_instances": ["different"]},
+                        {"update_status_after": {"state": "update_available"}},
+                        {"backups": [{"instance_id": "instance", "backup_id": "unknown"}]}):
+            with self.subTest(changes=changes):
+                candidate = {**self.job, "result_json": {**self.job["result_json"], **changes}}
+                self.assertEqual([], self.candidates(jobs=[candidate]))
+        self.assertEqual([], self.candidates(jobs=[{**self.job, "agent_id": "other"}]))
+        self.assertEqual([], self.candidates(runs=[{**self.run, "status": "failed"}]))
+        self.assertEqual([], self.candidates(runs=[]))
+        self.assertEqual([], self.candidates(runs=[self.run, self.run]))
+
+    def test_maintenance_requires_completed_run_and_matching_commit(self):
+        tx = "game-update-" + "a"*32
+        prepare = {**self.job, "job_id": "prepare", "selection_json": {
+            "_job_action": "maintenance-update", "_server_update": {"instance_id": "instance", "operation": "maintenance"}},
+            "result_json": {"status": "completed", "job_id": "prepare", "maintenance_update":
+                {**self.detail, "changed": True, "transaction_id": tx}}}
+        commit = {**self.job, "job_id": "commit", "selection_json": {
+            "_job_action": "maintenance-commit", "_server_update": {"instance_id": "instance", "operation": "maintenance", "transaction_id": tx}},
+            "result_json": {"status": "completed", "job_id": "commit", "maintenance_update":
+                {"state": "committed", "transaction_id": tx}}}
+        run = {**self.run, "readiness_command_id": "ready", "event_json": {"pending_work":
+            [{"kind": "game-update", "status": "committed", "transaction_id": tx, "job_id": "prepare", "finalize_job_id": "commit"}]}}
+        self.assertEqual([self.token], [item["backup_id"] for item in self.candidates(jobs=[prepare, commit], runs=[], maintenance=[run])])
+        self.assertEqual([], self.candidates(jobs=[prepare], runs=[], maintenance=[run]))
+        for invalid in ({**run, "status": "failed"}, {**run, "readiness_command_id": None},
+                        {**run, "event_json": {**run["event_json"], "recovery": {"phase": "rollback"}}}):
+            self.assertEqual([], self.candidates(jobs=[prepare, commit], runs=[], maintenance=[invalid]))
+        wrong = {**commit, "result_json": {**commit["result_json"], "maintenance_update": {"state": "rolled_back", "transaction_id": tx}}}
+        self.assertEqual([], self.candidates(jobs=[prepare, wrong], runs=[], maintenance=[run]))
+
+    def test_enqueue_uses_distinct_idempotent_reason_and_successor(self):
+        self.assertEqual([{"backup_id": self.token}], self.repo._queue_checkpoint_cleanup("instance", "new"))
+        self.repo.request.assert_called_once_with("instance", action="delete", backup_id=self.token,
+            reason=self.reason, requested_by="scheduler", checkpoint_replacement_id="new")
+
+    def test_retention_scope_and_active_restore_fail_closed(self):
+        for item in ({"action": "restore", "status": "running", "backup_id": self.token},
+                     {"action": "create", "reason": "manual", "status": "completed", "backup_id": self.token},
+                     {"action": "delete", "status": "pending", "backup_id": self.token},
+                     {"action": "delete", "status": "running", "backup_id": "new"}):
+            with self.subTest(item=item):
+                self.repo.list_jobs.return_value = [self.replacement, item]
+                self.assertEqual([], self.repo._queue_checkpoint_cleanup("instance", "new"))
+        self.repo.list_jobs.return_value = [self.replacement]
+        with patch.dict(os.environ, {"DSM_BACKUP_ALLOW_AUTOMATIC_DELETION": "0"}):
+            self.assertEqual([], self.repo._queue_checkpoint_cleanup("instance", "new"))
+        self.repo.get_policy.return_value["include_paths"] = ["world"]
+        self.assertEqual([], self.repo._queue_checkpoint_cleanup("instance", "new"))
+        self.repo.get_policy.return_value["include_paths"] = []
+        self.repo._instance_is_healthy.return_value = False
+        self.assertEqual([], self.repo._queue_checkpoint_cleanup("instance", "new"))
+        self.repo._instance_is_healthy.return_value = True
+        self.repo._workspace_schedule.return_value["retention_mode"] = "protected"
+        self.assertEqual([], self.repo._queue_checkpoint_cleanup("instance", "new"))
+        self.repo.request.assert_not_called()
+
+    def test_dispatch_rechecks_checkpoint_and_successor(self):
+        job = {"action": "delete", "status": "pending", "agent_id": "agent",
+               "instance_id": "instance", "reason": self.reason, "backup_id": self.token,
+               "command_id": "delete", "requested_by": "scheduler"}
+        self.repo.schedule_due = Mock()
+        self.repo.list_jobs.side_effect = lambda **kw: [job] if kw.get("status") == "pending" else [self.replacement, job]
+        self.assertEqual([], self.repo.commands_for_agent("agent"))
+        commands = self.repo.commands_for_agent("agent", checkpoint_retention_supported=True)
+        self.assertEqual(1, len(commands))
+        self.assertEqual(self.token, commands[0]["policy"]["retention_checkpoint"]["backup_id"])
+        self.assertEqual("new", commands[0]["policy"]["retention_replacement"]["backup_id"])
+        self.replacement["sha256"] = "invalid"
+        self.assertEqual([], self.repo.commands_for_agent("agent", checkpoint_retention_supported=True))
+        self.replacement["sha256"] = "a"*64
+        self.repo._checkpoint_receipts.return_value = []
+        self.repo._checkpoint_receipts.side_effect = None
+        self.assertEqual([], self.repo.commands_for_agent("agent", checkpoint_retention_supported=True))
+
+    def test_receipt_queries_use_completed_sql_rows_and_block_active_updates(self):
+        import sqlite3
+        import json
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE agent_game_data_jobs(job_id, agent_id, action, status, completed_at, selection_json, result_json);
+            CREATE TABLE instance_update_runs(instance_id, agent_id, game_data_job_id, status, completed_at);
+            CREATE TABLE instance_update_state(agent_id, state);
+            CREATE TABLE instance_maintenance_runs(instance_id, agent_id, status, completed_at, readiness_command_id, event_json);
+        """)
+        db.execute("INSERT INTO agent_game_data_jobs VALUES (?,?,?,?,?,?,?)", (
+            "direct", "agent", "update", "completed", self.finished,
+            json.dumps(self.job["selection_json"]), json.dumps(self.job["result_json"])))
+        db.execute("INSERT INTO instance_update_runs VALUES (?,?,?,?,?)", (
+            "instance", "agent", "direct", "completed", self.finished))
+        repo = BackupRepository(SimpleNamespace(name="sqlite", connect=lambda: nullcontext(db)))
+        self.assertEqual([self.token], [row["backup_id"] for row in repo._checkpoint_receipts("agent", "instance", self.replacement)])
+        db.execute("INSERT INTO agent_game_data_jobs VALUES (?,?,?,?,?,?,?)", (
+            "rollback", "agent", "update", "queued", None, "{}", "{}"))
+        self.assertEqual([], repo._checkpoint_receipts("agent", "instance", self.replacement))
+
+    def test_checkpoint_request_is_idempotent_in_sql(self):
+        import sqlite3
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.execute("""CREATE TABLE backup_jobs(command_id PRIMARY KEY, backup_id, instance_id,
+            agent_id, action, policy_revision, status, reason, requested_by, created_at, updated_at)""")
+        repo = BackupRepository(SimpleNamespace(name="sqlite", connect=lambda: nullcontext(db), transaction=lambda: db))
+        repo._instance = Mock(return_value={"agent_id": "agent"})
+        repo._workspace_schedule = self.repo._workspace_schedule
+        repo.get_policy = self.repo.get_policy
+        args = dict(action="delete", backup_id=self.token, reason=self.reason,
+                    requested_by="scheduler", checkpoint_replacement_id="new")
+        first = repo.request("instance", **args)
+        self.assertEqual(self.token, first["backup_id"])
+        self.assertIsNone(repo.request("instance", **args))
+        self.assertEqual(1, db.execute("SELECT count(*) FROM backup_jobs").fetchone()[0])
+
+
+
 if __name__ == "__main__":
     unittest.main()
