@@ -17,13 +17,14 @@ import tarfile
 import tempfile
 import uuid
 from datetime import datetime, timezone
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from game_update_admission import operation_gate, admission_token
 from pathlib import Path
 from typing import Any
 
 from instance_runtime import get_instance, lifecycle, status
-from hybrid_private_storage import canonical_record, service_directory, targets_private_storage
+from hybrid_private_storage import (canonical_record, service_directory, targets_private_storage,
+                                    verify_private_pool_custody)
 from backup_storage_accounting import quota_snapshot, source_size, workshop_alias_path
 from permission_policy import (_open_directory, backup_create_lock, require_backup_lock_access,
                                require_directory_access, require_replacement_access)
@@ -38,6 +39,9 @@ RESULT_ROOT = STATE_ROOT / "backup-results"
 PRIVILEGED_RESTORE_ROOT = STATE_ROOT / "privileged-backup-restore"
 MANIFEST_NAME = ".capivara-backup-manifest.json"
 CHECKPOINT_RETENTION_VERSION = 1
+_PROJECTION_OWNER = 0
+_PROJECTION_DIRECTORY_FLAGS = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_PROJECTION_PIN_FLAGS = os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
 def _now():
@@ -146,7 +150,98 @@ def _manifest(record, backup_id):
     }
 
 
-def _add_private_archive_path(archive, parent, name, arcname):
+def _link_identity(info):
+    return (info.st_dev, info.st_ino, info.st_uid, info.st_gid, info.st_mode, info.st_nlink)
+
+
+@contextmanager
+def _proven_dayz_projection_link(root, agent_uid, parent, name, arcname, pin, info):
+    """Admit only a protected file's exact, current same-instance projection link.
+
+    The projection is published by the root helper; neither the game nor an
+    instance record can authorize arbitrary additional links. Keep both
+    descriptors pinned and fail closed if either name or link count changes.
+    """
+    parts = Path(arcname).parts
+    if (len(parts) < 4 or parts[:2] != ("content", "workshop")
+            or not re.fullmatch(r"steam-workshop:[1-9][0-9]{0,19}", parts[2])
+            or any(part in {".", ".."} for part in parts)
+            or info.st_uid != agent_uid or info.st_mode & 0o022 or info.st_nlink != 2):
+        raise PermissionError("nonpublic hard link in Hybrid backup source")
+    alias = f"@dsm-{root.name}-" + parts[2].split(":", 1)[1]
+    top = "addons" if parts[3].casefold() == "addons" else parts[3]
+    expected = _link_identity(info)
+
+    with ExitStack() as stack:
+        def opened(directory, component, flags, owner=None):
+            fd = os.open(component, flags, dir_fd=directory)
+            stack.callback(os.close, fd)
+            item = os.fstat(fd)
+            if owner is not None and (item.st_uid != owner or item.st_mode & 0o022):
+                raise PermissionError("unsafe DayZ backup projection custody")
+            if item.st_dev != info.st_dev:
+                raise PermissionError("unexpected DayZ backup projection filesystem")
+            return fd
+
+        def check_names(projected, target_parent, target_name):
+            if any(_link_identity(item) != expected for item in (
+                    os.fstat(pin), os.fstat(projected),
+                    os.stat(name, dir_fd=parent, follow_symlinks=False),
+                    os.stat(target_name, dir_fd=target_parent, follow_symlinks=False))):
+                raise PermissionError("DayZ backup projection link changed")
+
+        # Independently pin the canonical source parents, all Agent-owned and
+        # non-writable by the game. The caller's traversal must be the same inode.
+        source = stack.enter_context(_open_directory(root))
+        for component in parts[:-1]:
+            source = opened(source, component, _PROJECTION_DIRECTORY_FLAGS, agent_uid)
+        if not os.path.samestat(os.fstat(source), os.fstat(parent)):
+            raise PermissionError("DayZ backup source parent changed")
+
+        # Pin the root-controlled pool and parse only its bounded, non-linked
+        # current manifest. No path or generation supplied by the client is used.
+        verify_private_pool_custody(root.parent)
+        pool = stack.enter_context(_open_directory(root.parent))
+        pool_info = os.fstat(pool)
+        if pool_info.st_uid != _PROJECTION_OWNER or pool_info.st_mode & 0o022:
+            raise PermissionError("unsafe DayZ backup projection pool")
+        projection = opened(pool, ".capivara-dayz-mods", _PROJECTION_DIRECTORY_FLAGS, _PROJECTION_OWNER)
+        projection = opened(projection, root.name, _PROJECTION_DIRECTORY_FLAGS, _PROJECTION_OWNER)
+        manifest_pin = opened(projection, "current.json", _PROJECTION_PIN_FLAGS, _PROJECTION_OWNER)
+        metadata = os.fstat(manifest_pin)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or metadata.st_size > 1024 * 1024:
+            raise PermissionError("unsafe DayZ backup projection manifest")
+        with open(f"/proc/self/fd/{manifest_pin}", "rb") as stream:
+            raw = stream.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024:
+            raise PermissionError("oversized DayZ backup projection manifest")
+        try:
+            generation, layout = json.loads(raw)
+            children = layout[alias]
+        except (ValueError, TypeError, KeyError) as exc:
+            raise PermissionError("invalid DayZ backup projection manifest") from exc
+        if (not isinstance(generation, str) or not re.fullmatch(r"[a-f0-9]{64}", generation)
+                or not isinstance(children, dict) or children.get(top) is not (len(parts) > 4)):
+            raise PermissionError("DayZ backup file is outside the current projection")
+
+        target = projection
+        for component in ("payload", generation, alias, *((top, *parts[4:-1]) if len(parts) > 4 else ())):
+            target = opened(target, component, _PROJECTION_DIRECTORY_FLAGS, _PROJECTION_OWNER)
+        target_name = top if len(parts) == 4 else parts[-1]
+        projected = opened(target, target_name, _PROJECTION_PIN_FLAGS)
+        check_names(projected, target, target_name)
+        yield
+        check_names(projected, target, target_name)
+        current_manifest = os.fstat(manifest_pin)
+        if (not os.path.samestat(current_manifest,
+                                os.stat("current.json", dir_fd=projection, follow_symlinks=False))
+                or _link_identity(current_manifest) != _link_identity(metadata)
+                or (current_manifest.st_size, current_manifest.st_mtime_ns, current_manifest.st_ctime_ns)
+                != (metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns)):
+            raise PermissionError("DayZ backup projection generation changed")
+
+
+def _add_private_archive_path(archive, parent, name, arcname, *, dayz_projection=None):
     # Pin each entry before opening a readable descriptor. A live game can
     # replace entries during backup, including swapping a directory for a link.
     pin = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
@@ -157,22 +252,31 @@ def _add_private_archive_path(archive, parent, name, arcname):
             return
         if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
             raise OSError("unsupported entry in Hybrid backup source")
-        if stat.S_ISREG(mode) and info.st_nlink > 1 and not mode & stat.S_IROTH:
+        protected_link = stat.S_ISREG(mode) and info.st_nlink > 1 and not mode & stat.S_IROTH
+        if protected_link and dayz_projection is None:
             raise PermissionError("nonpublic hard link in Hybrid backup source")
-        fd = os.open(f"/proc/self/fd/{pin}", os.O_RDONLY | os.O_CLOEXEC)
-        if stat.S_ISDIR(mode):
-            try:
-                item = archive.gettarinfo(f"/proc/self/fd/{fd}/.", arcname)
-                archive.addfile(item)
-                for child in sorted(os.listdir(fd)):
-                    _add_private_archive_path(archive, fd, child, f"{arcname}/{child}")
-            finally:
-                os.close(fd)
-        else:
-            with os.fdopen(fd, "rb") as stream:
-                item = archive.gettarinfo(arcname=arcname, fileobj=stream)
-                if item.isfile():
-                    archive.addfile(item, stream)
+        proof = (_proven_dayz_projection_link(*dayz_projection, parent, name, arcname, pin, info)
+                 if protected_link else nullcontext())
+        with proof:
+            fd = os.open(f"/proc/self/fd/{pin}", os.O_RDONLY | os.O_CLOEXEC)
+            if stat.S_ISDIR(mode):
+                try:
+                    item = archive.gettarinfo(f"/proc/self/fd/{fd}/.", arcname)
+                    archive.addfile(item)
+                    for child in sorted(os.listdir(fd)):
+                        _add_private_archive_path(archive, fd, child, f"{arcname}/{child}",
+                                                  dayz_projection=dayz_projection)
+                finally:
+                    os.close(fd)
+            else:
+                with os.fdopen(fd, "rb") as stream:
+                    if _link_identity(os.fstat(fd)) != _link_identity(info):
+                        raise PermissionError("Hybrid backup source identity changed")
+                    item = archive.gettarinfo(arcname=arcname, fileobj=stream)
+                    if item.isfile():
+                        archive.addfile(item, stream)
+                    elif protected_link:
+                        raise PermissionError("DayZ projected backup file is not a regular archive entry")
     finally:
         os.close(pin)
 
@@ -185,7 +289,7 @@ def _create_archive(root, paths, destination, compression, manifest):
         _write_archive(root, paths, output, compression, manifest)
 
 
-def _write_archive(root, paths, output, compression, manifest, *, private_source=False):
+def _write_archive(root, paths, output, compression, manifest, *, private_source=False, dayz_projection=None):
     mode = "w:gz" if compression == "gzip" else "w"
     with tarfile.open(fileobj=output, mode=mode, dereference=False) as archive:
         encoded = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
@@ -197,7 +301,8 @@ def _write_archive(root, paths, output, compression, manifest, *, private_source
             arcname = "." if path == root else path.relative_to(root).as_posix()
             if private_source:
                 with _open_directory(path.parent) as parent:
-                    _add_private_archive_path(archive, parent, path.name, arcname)
+                    _add_private_archive_path(archive, parent, path.name, arcname,
+                                              dayz_projection=dayz_projection)
                 continue
             archive.add(
                 path,
@@ -422,7 +527,10 @@ def create_hybrid_live_archive(record, root, policy, identity, *, preflight=Fals
             with os.fdopen(fd, "w+b") as stream:
                 inode = os.fstat(fd)
                 try:
-                    _write_archive(source, paths, stream, compression, manifest, private_source=True)
+                    projection = ((root, identity[0]) if record.get("game_id") == "dayz"
+                                  and source == root and canonical_record(record, instance_id) else None)
+                    _write_archive(source, paths, stream, compression, manifest,
+                                   private_source=True, dayz_projection=projection)
                     stream.flush()
                     if stopped_check is not None:
                         stopped_check()

@@ -235,6 +235,78 @@ def test_root_owned_sticky_ancestor_protects_pool_without_disabling_service_writ
         pool.mkdir(mode=0o711)
         with pytest.raises(PermissionError, match="unsafe Hybrid private storage ancestor"):
             verify_private_pool_custody(pool)
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="requires disposable UID 0 fixture")
+def test_root_owned_sticky_ancestor_dayz_projection_backup(tmp_path, monkeypatch):
+    import json
+    import pwd
+
+    # The existing privileged CI job selects root_owned_sticky_ancestor tests.
+    account = pwd.getpwnam("nobody")
+    identity = (account.pw_uid, account.pw_gid)
+    # pytest's temporary hierarchy may belong to the invoking unprivileged
+    # user; use a separate root-owned path for the real custody check.
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="hybrid-dayz-backup-custody-") as name:
+        base = Path(name)
+        runtime = base / "runtime"
+        runtime.mkdir()
+        os.chown(runtime, 0, identity[1])
+        runtime.chmod(0o1775)
+        pool = runtime / "hybrid-instance-storage"
+        pool.mkdir(mode=0o711)
+        instance = "cli-000001-dayz-001"
+        root = pool / instance
+        root.mkdir(mode=0o710)
+        content = root / "content"
+        workshop = content / "workshop"
+        source_dir = workshop / "steam-workshop:2289456201"
+        for path in (content, workshop, source_dir):
+            path.mkdir(mode=0o750)
+            os.chown(path, *identity)
+        source = source_dir / "mod.cpp"
+        source.write_bytes(b"private Workshop payload")
+        os.chown(source, *identity)
+        source.chmod(0o750)
+        generation = "a" * 64
+        alias = f"@dsm-{instance}-2289456201"
+        projection = pool / ".capivara-dayz-mods" / instance
+        target_dir = projection / "payload" / generation / alias
+        target_dir.mkdir(parents=True, mode=0o755)
+        target = target_dir / "mod.cpp"
+        target.hardlink_to(source)
+        (projection / "current.json").write_text(json.dumps([generation, {alias: {"mod.cpp": False}}]))
+        (projection / "current.json").chmod(0o644)
+        dest = base / "backups"
+        directory = dest / instance
+        directory.mkdir(parents=True, mode=0o700)
+        os.chown(dest, *identity)
+        os.chown(directory, *identity)
+        monkeypatch.setenv("CAPIVARA_DSM_ROOT", str(base))
+        monkeypatch.setattr(backup_client, "BACKUP_ROOT", dest)
+        monkeypatch.setattr(backup_client, "STATE_ROOT", base)
+        monkeypatch.setattr(backup_client, "backup_create_lock", lambda *a, **k: nullcontext())
+        record = {"instance_id": instance, "game_id": "dayz", "adapter": "systemd",
+                  "instance_state_root": str(root), "files_root": str(root), "storage_limit_bytes": 1024 ** 2}
+        policy = {"consistency": "live", "mode": "full", "compression": "gzip"}
+        prior = source.stat()
+        result = backup_client.create_hybrid_live_archive(record, root, policy, identity)
+        archive = Path(result["artifact_path"])
+        assert (archive.stat().st_uid, archive.stat().st_gid) == identity
+        assert archive.stat().st_mode & 0o777 == 0o600
+        with tarfile.open(archive) as tar:
+            member = next(item for item in tar.getmembers() if item.name.endswith("mod.cpp"))
+            assert member.isfile() and not member.islnk()
+            assert tar.extractfile(member).read() == b"private Workshop payload"
+        assert backup_client._link_identity(source.stat()) == backup_client._link_identity(prior)
+        # An extra link even into a protected fixture is not part of the
+        # two-link proof. Failure removes only the incomplete new archive.
+        (base / "unexpected").hardlink_to(source)
+        with pytest.raises(PermissionError, match="nonpublic hard link"):
+            backup_client.create_hybrid_live_archive(record, root, policy, identity)
+        assert list(directory.iterdir()) == [archive]
+        assert backup_client._digest(archive) == result["sha256"]
         # Execute the exact embedded installer custody step, without running
         # systemctl or modifying the installed DSM.
         import grp
