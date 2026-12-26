@@ -510,6 +510,55 @@ def provision_operational_inputs():
                     "live_no_drain_authorized": False}
 
 
+def _advance_verified_baseline(outcome, digest, tx, checkpoint):
+    """Publish the signed reference only for an immutable verified outcome.
+
+    Keep the existing hold until publication succeeds. An interrupted exchange
+    is safe to retry: the current signed digest is the idempotency key.
+    Never derive a signed reference or enroll overrides from mutable files.
+    """
+    if outcome != "verified":
+        return
+    review = _load("game-uptime-operational-release-review.py")
+    plan = _load("game-uptime-plan.py")
+    bootstrap = _load("game-uptime-bootstrap.py")
+    baseline = STATE / "installed-baseline"
+    proof = review.verify_reviewed_artifact(TARGET)
+    if (proof.get("artifact_origin_verified") is not True
+            or proof.get("target_tree_bound_to_signed_tar") is not True
+            or proof.get("verified_archive_sha256") != digest):
+        raise InstalledTransactionBlocked("verified_baseline_target_mismatch")
+    previous = review.verify_installed_baseline()
+    overrides = plan._reviewed_local_overlays(baseline)
+    signed = plan._inventory(TARGET)
+    installed = plan._inventory(INSTALLED, signed_paths=set(signed))
+    plan._reconcile_signed_baseline(INSTALLED, installed, signed, signed, overrides)
+    if previous == proof:
+        bootstrap._sync_dir(STATE)
+        return
+    _require_forward_version(baseline / "payload", TARGET)
+    # Both directory names are siblings on the same filesystem. After the
+    # atomic exchange the history name retains the complete previous baseline.
+    # A failed stage is private and cannot replace the active reference.
+    history = Path(tempfile.mkdtemp(prefix="installed-baseline-history-" + tx + "-",
+                                    dir=STATE))
+    version = (TARGET / "version").read_text(encoding="ascii").strip()
+    prefix = "capivara-dsm-" + version
+    for name in ("reviewed-commit", prefix + ".tar.gz", prefix + ".manifest.json",
+                 prefix + ".provenance.json", prefix + ".provenance.sig", "payload"):
+        bootstrap._durable_copy(TARGET.parent / name, history / name)
+    if os.path.lexists(baseline / "local-overrides.json"):
+        bootstrap._durable_copy(baseline / "local-overrides.json",
+                                history / "local-overrides.json")
+    if (review._verify_fixed_artifact(history / "payload", history) != proof
+            or plan._reviewed_local_overlays(history) != overrides
+            or review.verify_installed_baseline() != previous
+            or plan._reviewed_local_overlays(baseline) != overrides):
+        raise InstalledTransactionBlocked("staged_baseline_reference_changed")
+    checkpoint()
+    bootstrap._exchange(baseline, history)
+
+
 def _run_installed():
     preflight = _load("game-uptime-preflight.py")
     review = preflight.collect_operational_review(INSTALLED, TARGET, include_remote_diagnostics=False)
@@ -630,6 +679,7 @@ def _run_installed():
         _verify_terminal_restart(scope, restart_required, outcome)
         if restart_required:
             _verify_live_cache_policy()
+        _advance_verified_baseline(outcome, digest, tx, scope["checkpoint"])
         result = scope["finalize_terminal"](terminal)
         if result.get("status") != "installed_terminal_holds_released":
             raise InstalledTransactionBlocked("terminal_release_incomplete")
@@ -892,6 +942,7 @@ def _recover_installed(tx):
         scope["checkpoint"]()
         if restart_required:
             _verify_live_cache_policy()
+        _advance_verified_baseline(outcome, digest, tx, scope["checkpoint"])
         result = scope["finalize_terminal"](terminal)
         if result.get("status") != "installed_terminal_holds_released":
             raise InstalledTransactionBlocked("terminal_release_incomplete")
