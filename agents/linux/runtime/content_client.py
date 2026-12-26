@@ -5,8 +5,11 @@ import errno,hashlib,json,os,shutil,stat,tarfile,tempfile,time,zipfile
 from pathlib import Path
 from typing import Any
 import instance_runtime
+from backup_storage_accounting import source_size
+from permission_policy import require_content_replace_access, require_replacement_access
 from content_provider import resolve_source
 import content_provider_steam_workshop
+from dayz_workshop_payload import is_dayz_workshop, protected_payload_current, runtime_group, stage_protected_payload
 from content_activation_projection import synchronize_activation_state
 from content_activation_apply import ContentActivationApplyError,ContentActivationRollbackError,apply_activation_snapshots
 from content_security import ContentSecurityRejected,require_clean
@@ -26,6 +29,7 @@ def _operational_retry_seconds(exc):
  return ENOSPC_RETRY_SECONDS if isinstance(exc,OSError) and getattr(exc,"errno",None)==28 else OPERATIONAL_RETRY_SECONDS
 class ContentActivationError(RuntimeError):pass
 class ContentRollbackError(ContentActivationError):pass
+class ContentPermissionPreflightError(PermissionError):pass
 def _write(path:Path,payload:dict[str,Any]):
  path.parent.mkdir(parents=True,exist_ok=True);tmp=path.with_name(f".{path.name}.{os.getpid()}.tmp");tmp.write_text(json.dumps(payload,indent=2,sort_keys=True)+"\n",encoding="utf-8");os.chmod(tmp,0o600);os.replace(tmp,path)
 def _safe_component(v):
@@ -143,7 +147,15 @@ def _remove_path(path:Path):
 def _runtime_ready(config:dict[str,Any],iid:str)->bool:return bool(instance_runtime.doctor(config,iid).get("ready"))
 def _activate_target(config:dict[str,Any],iid:str,target:Path,payload:Path|None,*,restart_runtime:bool=True)->None:
  backup=target.with_name(target.name+".c4-old")
- if backup.exists():raise ContentActivationError("unfinished content transaction detected")
+ if backup.exists() or backup.is_symlink():
+  raise ContentPermissionPreflightError("unfinished content transaction detected (.c4-old)")
+ try:
+  if payload is None:
+   require_content_replace_access(target)
+  else:
+   require_replacement_access(target,payload)
+ except OSError as exc:
+  raise ContentPermissionPreflightError(str(exc)) from exc
  was_running=restart_runtime and instance_runtime.status(config,iid).get("observed_state")=="running";previous_exists=target.exists();activated=False
  try:
   if was_running:instance_runtime.lifecycle(config,iid,"stop")
@@ -202,6 +214,7 @@ def _materialize_workshop_tree(source:Path,payload:Path)->None:
   if not source.is_dir():raise ValueError("Steam Workshop source must be a real directory")
   for item in source.rglob("*"):
    if item.is_symlink():raise ValueError("Steam Workshop source contains a symlink")
+  source_size([source],source,verify_read=True)
   try:same_device=_same_filesystem(source,payload)
   except OSError as exc:raise ValueError(f"Cannot inspect Steam Workshop storage: {exc}") from exc
   if same_device:
@@ -239,7 +252,17 @@ def _serverpack_disk_preflight(source:Path,stage:Path):
  return expanded
 
 def _install(config,cmd):
- _validate_relations(cmd);_,instance=_owned(config,cmd);iid=str(cmd.get("instance_id") or "");target=_safe_target(instance,str(cmd.get("target") or "assets"));artifact=dict(cmd.get("artifact") or {});provider=str(cmd.get("provider") or artifact.get("provider") or "");parent=target.parent;parent.mkdir(parents=True,exist_ok=True);stage=Path(tempfile.mkdtemp(prefix=f".{target.name}.c4-",dir=str(parent)));security_context=_security_context(config,cmd)
+ _validate_relations(cmd);record,instance=_owned(config,cmd);iid=str(cmd.get("instance_id") or "");target=_safe_target(instance,str(cmd.get("target") or "assets"));artifact=dict(cmd.get("artifact") or {});provider=str(cmd.get("provider") or artifact.get("provider") or "");parent=target.parent
+ protected_dayz=is_dayz_workshop(record.get("game_id") or cmd.get("game_id"),provider,cmd.get("target"))
+ if protected_dayz and target!=instance/"content"/str(cmd["target"]):
+  raise ValueError("DayZ Workshop target is not canonical")
+ parent.mkdir(parents=True,exist_ok=True)
+ if protected_dayz:
+  for directory in (instance/"content",parent):
+   info=directory.lstat()
+   if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o022:
+    raise ContentPermissionPreflightError("DayZ Workshop parent is not protected Agent content")
+ stage=Path(tempfile.mkdtemp(prefix=f".{target.name}.c4-",dir=str(parent)));security_context=_security_context(config,cmd)
  try:
   if artifact.get("serverpack_v1") is True or artifact.get("serverpack_child_v1") is True:
    if str(artifact.get("serverpack_loader") or "")!="neoforge":raise ValueError("Unsupported Server Pack loader")
@@ -249,6 +272,8 @@ def _install(config,cmd):
   payload=stage/"payload";payload.mkdir();archive=provider=="http-archive" or bool(artifact.get("archive"));expanded_scan=None
   def materialize(source):
    nonlocal expanded_scan
+   if protected_dayz and (archive or source.is_symlink() or not source.is_dir()):
+    raise ValueError("DayZ Workshop requires a real provider directory")
    _verify_artifact(source,artifact)
    if artifact.get("serverpack_v1") is True:_serverpack_disk_preflight(source,stage)
    source_scan=require_clean(source,context=security_context)
@@ -257,7 +282,10 @@ def _install(config,cmd):
     if artifact.get("serverpack_v1") is True:prepare_serverpack_payload(payload,artifact)
     expanded_scan=require_clean(payload,context=security_context)
    elif source.is_dir():
-    if provider in {"steam","steam-workshop"}:
+    if protected_dayz:
+     stage_protected_payload(source,payload,gid=runtime_group())
+     expanded_scan=require_clean(payload,context=security_context)
+    elif provider in {"steam","steam-workshop"}:
      _materialize_workshop_tree(source,payload)
     else:
      shutil.copytree(source,payload,dirs_exist_ok=True)
@@ -329,7 +357,30 @@ def _reuse_installed(config,previous,cmd,source_meta):
   except (OSError,ValueError,PermissionError,LookupError):
    return False
  path=str(previous.get("managed_path") or "")
- return bool(path and _managed_path_current(config,cmd,path))
+ if not path or not _managed_path_current(config,cmd,path):return False
+ if is_dayz_workshop(source_meta.get("game_id"),source_meta.get("provider"),source_meta.get("target")):
+  # Only a new desired revision reaches this path. An unchanged applied
+  # revision remains a no-op; repairing a legacy tree must not implicitly
+  # restart an active game merely because the Agent was updated.
+  try:return protected_payload_current(Path(path),gid=runtime_group())
+  except (OSError,KeyError,ValueError):return False
+ return True
+def _content_permission_block(previous, *, instance_id, content_id, revision, checksum, error, source):
+ same_request = (previous.get("desired_revision") == revision
+                 and previous.get("desired_checksum") == checksum)
+ attempts = previous.get("permission_attempts", 0)
+ retries = min(5, attempts + 1) if same_request and type(attempts) is int and attempts >= 0 else 1
+ retained = bool(previous.get("applied_revision") and previous.get("applied_checksum")
+                 and previous.get("installed_version") and previous.get("managed_path"))
+ state = dict(previous) if retained else {**source, "applied_revision": None, "applied_checksum": None,
+                                           "installed_version": None, "managed_path": None,
+                                           "security_state": "unscanned", "security_policy_version": 1}
+ state.update(instance_id=instance_id, content_id=content_id, desired_revision=revision,
+              desired_checksum=checksum, status="failed", last_error=str(error)[:2000],
+              readiness="permission_preflight_blocked", permission_attempts=retries,
+              operational_retry_after_epoch=time.time() + min(3600, OPERATIONAL_RETRY_SECONDS * 2 ** (retries - 1)))
+ return state
+
 def _apply(config,cmd):
  iid=str(cmd.get("instance_id") or "");cid=str(cmd.get("content_id") or "");revision=int(cmd.get("revision") or 0);checksum=str(cmd.get("checksum") or "");state=_state_path(iid,cid);source_meta=_source_metadata(cmd)
  try:previous=json.loads(state.read_text()) if state.exists() else {}
@@ -341,6 +392,8 @@ def _apply(config,cmd):
   except (TypeError,ValueError):retry_after=0
   if time.time()<retry_after:return previous
  if previous.get("status") in {"failed","rollback_failed"} and int(previous.get("desired_revision") or 0)==revision and str(previous.get("desired_checksum") or "")==checksum:
+  if previous.get("readiness") == "permission_preflight_blocked" and previous.get("permission_attempts") == 5:
+   return previous
   try:retry_after=float(previous.get("operational_retry_after_epoch") or 0)
   except (TypeError,ValueError):retry_after=0
   if retry_after<=0:
@@ -352,9 +405,13 @@ def _apply(config,cmd):
  try:
   desired=str(cmd.get("desired_state") or "installed");security={"security_state":"clean","engine":"none","policy_version":1,"reason":None,"matches":[]}
   if desired=="absent":path=_remove(config,cmd)
-  elif _reuse_installed(config,previous,cmd,source_meta):path=str(previous.get("managed_path"));security=require_clean(Path(path),context=_security_context(config,cmd))
+  elif _reuse_installed(config,previous,cmd,source_meta):
+   path=str(previous.get("managed_path"));security=require_clean(Path(path),context=_security_context(config,cmd),managed_record=previous)
   else:path,security=_install(config,cmd)
   report={"instance_id":iid,"content_id":cid,"desired_revision":revision,"applied_revision":revision,"desired_checksum":checksum,"applied_checksum":checksum,"status":"applied","installed_version":None if desired=="absent" else str(cmd.get("version") or "latest"),"managed_path":path,"last_error":None,"readiness":"healthy","security_state":str(security.get("security_state") or "clean"),"applied_security_state":str(security.get("security_state") or "clean"),"security_policy_version":1,"security":{"engine":security.get("engine"),"matches":security.get("matches") or []},**source_meta}
+ except ContentPermissionPreflightError as exc:
+  report = _content_permission_block(previous, instance_id=iid, content_id=cid, revision=revision,
+                                     checksum=checksum, error=exc, source=source_meta)
  except ContentSecurityRejected as exc:
   verdict=exc.verdict;security_state=str(verdict.get("security_state") or "scan_failed");terminal=security_state in {"suspicious","blocked"};has_previous=previous.get("status") in {"applied","rolled_back"} and int(previous.get("applied_revision") or 0)>0 and bool(previous.get("applied_checksum")) and bool(previous.get("installed_version")) and bool(previous.get("managed_path"));applied_security=str(previous.get("applied_security_state") or previous.get("security_state") or "clean") if has_previous else None;report={"instance_id":iid,"content_id":cid,"desired_revision":revision,"applied_revision":int(previous.get("applied_revision")) if has_previous else None,"desired_checksum":checksum,"applied_checksum":str(previous.get("applied_checksum")) if has_previous else None,"status":"security_blocked" if terminal else "security_scan_failed","installed_version":previous.get("installed_version") if has_previous else None,"managed_path":previous.get("managed_path") if has_previous else None,"last_error":str(verdict.get("reason") or exc)[:2000],"readiness":"security_rejected","security_state":security_state,"applied_security_state":applied_security,"security_policy_version":1,"security_retry_after_epoch":None if terminal else time.time()+SECURITY_RETRY_SECONDS,"security":{"engine":verdict.get("engine"),"matches":verdict.get("matches") or []},**source_meta}
  except ContentRollbackError as exc:report={"instance_id":iid,"content_id":cid,"desired_revision":revision,"applied_revision":None,"desired_checksum":checksum,"applied_checksum":None,"status":"rollback_failed","installed_version":None,"managed_path":None,"last_error":str(exc)[:2000],"readiness":"rollback_failed","security_state":"unscanned","security_policy_version":1,"operational_retry_after_epoch":time.time()+_operational_retry_seconds(exc),**source_meta}
@@ -366,14 +423,14 @@ def _apply(config,cmd):
  except Exception as exc:
   artifact=cmd.get("artifact") if isinstance(cmd.get("artifact"),dict) else {}
   official=artifact.get("serverpack_v1") is True or artifact.get("serverpack_child_v1") is True
-  retain_dayz_map=source_meta.get("game_id")=="dayz" and source_meta.get("content_type")=="map"
+  retain_dayz_content=(source_meta.get("game_id")=="dayz" and source_meta.get("content_type")=="map") or is_dayz_workshop(source_meta.get("game_id"),source_meta.get("provider"),source_meta.get("target"))
   has_previous=(previous.get("status") in {"applied","rolled_back"}
                 and int(previous.get("applied_revision") or 0)>0
                 and bool(previous.get("applied_checksum"))
                 and bool(previous.get("installed_version"))
                 and _managed_path_current(config,cmd,previous.get("managed_path")))
-  if (official or retain_dayz_map) and has_previous:
-   # A rejected Server Pack update must never discard the last known-good
+  if (official or retain_dayz_content) and has_previous:
+   # A rejected protected content update must never discard the last known-good
    # installed revision and its original attestation. Signal Controller to
    # rollback the desired bundle revision rather than orphaning live files.
    preserved={key:previous.get(key) for key in ("provider","content_type","package_id",

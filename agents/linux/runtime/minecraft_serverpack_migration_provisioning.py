@@ -503,18 +503,20 @@ def execute_homologated_migration(
         state["transaction_backup"]=value
         return value
 
-    def stage(evidence:dict[str,Any],backup_evidence:dict[str,Any])->None:
+    def prepare_inputs(evidence:dict[str,Any])->None:
         prepared=prepare_minecraft_serverpack_inputs(
             config, record, migration=evidence, selection=selection,
         )
         if Path(prepared["serverpack_staging"]["stage_root"])!=pack_stage:
             raise MinecraftServerPackProvisioningHomologationError("prepared Server Pack stage differs from fixed instance control path")
+        state["prepared_inputs"]=prepared
+
+    def stage(evidence:dict[str,Any],backup_evidence:dict[str,Any])->None:
         built=build_minecraft_serverpack_candidate(
             config, record,
             loader_seed=str(loader_seed),
             target_loader_version=evidence["target_loader_version"],
         )
-        state["prepared_inputs"]=prepared
         state["candidate_runtime"]=built
         minecraft_serverpack_swap_phase(
             config, record, "prepare",
@@ -530,6 +532,7 @@ def execute_homologated_migration(
         active_record=dict(record)
         active_record["working_directory"]=str(active)
         active_record["files_root"]=str(active)
+        keep_running = False
         try:
             baseline=_readiness_log_baseline(active)
             adapter.start(active_record)
@@ -556,41 +559,40 @@ def execute_homologated_migration(
                     **({"physical_manifest":state["physical_manifest_evidence"]}
                        if "physical_manifest_evidence" in state else {}),
                 }
+            keep_running = ready is True and state.get("initial_active_state") in {"active", "activating"}
             return bool(ready)
         finally:
-            # A failed stop must propagate: swap commit or rollback cannot
-            # proceed while the candidate server might still be running.
-            _ensure_stopped_after_candidate_failure(active_record,adapter)
+            if not keep_running:
+                _ensure_stopped_after_candidate_failure(active_record,adapter)
 
     def commit(evidence:dict[str,Any],backup_evidence:dict[str,Any])->dict[str,Any]:
-        # Keep the previous availability check before the irreversible commit.
-        # A failed restart here can still roll back to the original runtime.
-        restored_state=_restore_initial_running_state(
-            record,adapter,str(state.get("initial_active_state") or ""),working=active
-        )
-        # Archival is privileged and must never run with an active game process.
-        _ensure_stopped_after_candidate_failure(record,adapter)
+        originally_running = state.get("initial_active_state") in {"active", "activating"}
+        observed = str((adapter.status(record) or {}).get("active_state") or "")
+        if observed != ("active" if originally_running else "inactive"):
+            raise MinecraftServerPackProvisioningHomologationError("instance state changed before migration commit")
+        restored_state = "running" if originally_running else "stopped"
         committed=minecraft_serverpack_swap_phase(
             config, record, "commit",
             readiness_evidence=state.get("readiness_evidence"),
         )
         state["validated_post_restart_state"]=restored_state
-        return {**committed,"observed_state":"stopped",
+        return {**committed,"observed_state":restored_state,
                 "initial_active_state":str(state.get("initial_active_state") or "")}
 
     def finalize(evidence:dict[str,Any],backup_evidence:dict[str,Any])->dict[str,Any]:
-        # Archival is crash-resumable and never removes backup or rollback data.
-        # Keep the instance inactive during the privileged atomic rename.
-        _ensure_stopped_after_candidate_failure(record,adapter)
+        # Only the committed journal and the detached rollback tree move.
         archived=minecraft_serverpack_swap_phase(config,record,"archive-committed")
         if str(archived.get("status") or "") not in {"archived","already_archived"}:
             raise MinecraftServerPackProvisioningHomologationError(
                 "committed migration archival could not be verified"
             )
         try:
-            restored=_restore_initial_running_state(
-                record,adapter,str(state.get("initial_active_state") or ""),working=active
-            )
+            expected = state["validated_post_restart_state"]
+            observed = str((adapter.status(record) or {}).get("active_state") or "")
+            if observed == ("active" if expected == "running" else "inactive"):
+                restored = expected
+            else:
+                raise MinecraftServerPackProvisioningHomologationError("instance state changed after migration commit")
         except Exception as exc:
             # The archive has already been committed. Never route this failure
             # through the old rollback path.
@@ -600,7 +602,7 @@ def execute_homologated_migration(
                     "sha256":str(archived.get("sha256") or ""),
                     "restart_error":str(exc)[:500]}
         state["final_observed_state"]=restored
-        return {**archived,"observed_state":restored}
+        return {**archived,"observed_state":restored,"cleanup_attested":True}
 
     def rollback(evidence:dict[str,Any],backup_evidence:dict[str,Any],trace:tuple[str,...])->dict[str,Any]:
         # Never restore or restart while the candidate service may still be running.
@@ -628,6 +630,7 @@ def execute_homologated_migration(
             "revalidate":revalidate,
             "capacity":capacity,
             "backup":backup,
+            "prepare_inputs":prepare_inputs,
             "stop":stop,
             "stage":stage,
             "swap":swap,

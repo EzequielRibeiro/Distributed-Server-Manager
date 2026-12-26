@@ -125,6 +125,25 @@ class BackupClientInstanceRootTest(unittest.TestCase):
             },
         }
 
+    def test_shared_update_persists_legacy_quotas_only_after_full_validation(self):
+        from instance_runtime import register_instance
+
+        config = self.config
+        affected = ["instance-safe", "instance-other"]
+        records = {iid: {"instance_id": iid, "agent_id": config["agent_id"]} for iid in affected}
+        quotas = {affected[0]: 32212254720, affected[1]: 42949672960}
+        with (patch.object(backup_client, "_owned", side_effect=lambda _, iid: (records[iid], self.private)),
+              patch("instance_runtime.register_instance", wraps=register_instance) as persist,
+              patch("instance_runtime.INSTANCE_DIR", self.root / "runtime-instances")):
+            with self.assertRaisesRegex(OSError, "quota is unavailable for instance-other"):
+                backup_client.persist_update_storage_limits(
+                    config, affected, {"_storage_limits_bytes": {affected[0]: quotas[affected[0]]}},
+                )
+            persist.assert_not_called()
+            backup_client.persist_update_storage_limits(config, affected, {"_storage_limits_bytes": quotas})
+            self.assertEqual({call.args[0]["instance_id"]: call.args[0]["storage_limit_bytes"]
+                              for call in persist.call_args_list}, quotas)
+
     def test_backup_root_prefers_files_root_over_shared_runtime_path(self):
         with patch.object(
             backup_client,
@@ -192,6 +211,32 @@ class BackupClientInstanceRootTest(unittest.TestCase):
                 names,
             )
 
+    def test_restore_reconstructs_only_archived_dayz_compatibility_alias(self):
+        workshop = self.private / "content" / "workshop" / "steam-workshop:2289461232"
+        payload = workshop / "Addons" / "fixture.pbo"
+        payload.parent.mkdir(parents=True)
+        payload.write_bytes(b"fixture")
+        alias = workshop / "addons"
+        alias.symlink_to("Addons")
+
+        with (
+            patch.object(backup_client, "get_instance", return_value=self.record),
+            patch.object(backup_client, "status", return_value={"observed_state": "stopped"}),
+        ):
+            created = backup_client._create(self.config, self.command())
+            alias.unlink()
+            backup_client._restore_direct(self.config, {
+                "instance_id": self.record["instance_id"],
+                "backup_id": created["backup_id"],
+            })
+
+        self.assertEqual(str(alias.readlink()), "Addons")
+        self.assertEqual(payload.read_bytes(), b"fixture")
+        with self.assertRaises(ValueError):
+            backup_client._restore_workshop_aliases(self.private, {
+                "dayz_workshop_addons_aliases": ["outside/addons"],
+            }, self.record)
+
     def test_unsafe_workshop_link_still_blocks_backup(self):
         workshop = self.private / "content" / "workshop" / "steam-workshop:2289461232"
         workshop.mkdir(parents=True)
@@ -220,7 +265,10 @@ class BackupClientInstanceRootTest(unittest.TestCase):
         command["policy"]["keep_single_operational"] = False
         command["policy"]["retention_count"] = 1
         command["policy"]["retention_days"] = 14
-        with patch.object(backup_client, "get_instance", return_value=self.record):
+        with (
+            patch.object(backup_client, "get_instance", return_value=self.record),
+            patch.object(backup_client.shutil, "disk_usage", return_value=type("Disk", (), {"free": 64 * 1024**3})()),
+        ):
             first = backup_client._create(self.config, command)
             second = backup_client._create(self.config, command)
         self.assertTrue(Path(first["artifact_path"]).exists())
@@ -324,6 +372,81 @@ class BackupClientInstanceRootTest(unittest.TestCase):
             "shared-still-safe",
         )
 
+
+    def _checkpoint_command(self, *, partial=False):
+        paths = self.private
+        dest = backup_client.BACKUP_ROOT / "instance-safe"
+        dest.mkdir(parents=True, exist_ok=True)
+        old, new = dest / "checkpoint.tar", dest / "new.tar"
+        for name, archive, selected in (
+            ("checkpoint", old, [paths]),
+            ("new", new, [paths / "save.txt"] if partial else [paths]),
+        ):
+            backup_client._create_archive(paths, selected, archive, "none", backup_client._manifest(self.record, name))
+        return old, new, {
+            "command_id": "expire-checkpoint", "instance_id": "instance-safe",
+            "backup_id": "checkpoint", "action": "delete", "reason": "game_update_checkpoint_retention",
+            "policy": {"retention_checkpoint": {"backup_id": "checkpoint", "size_bytes": old.stat().st_size,
+                "sha256": backup_client._digest(old), "transaction_id": "tx", "source_job_id": "job"},
+                "retention_replacement": {"backup_id": "new", "size_bytes": new.stat().st_size,
+                                          "sha256": backup_client._digest(new)}}}
+
+    def test_checkpoint_retention_deletes_only_with_verified_full_successor(self):
+        old, new, command = self._checkpoint_command()
+        with (patch.object(backup_client, "get_instance", return_value=self.record),
+              patch.dict(backup_client.os.environ, {"DSM_BACKUP_ALLOW_AUTOMATIC_DELETION": "1"})):
+            result = backup_client._delete(self.config, command)
+            self.assertFalse(result["already_absent"])
+            self.assertEqual("tx", result["retention_checkpoint"]["transaction_id"])
+            self.assertEqual("new", result["retention_replacement"]["backup_id"])
+            self.assertFalse(old.exists())
+            self.assertTrue(new.exists())
+            self.assertTrue(backup_client._delete(self.config, command)["already_absent"])
+
+    def test_checkpoint_retention_preserves_partial_successor(self):
+        old, new, command = self._checkpoint_command(partial=True)
+        with (patch.object(backup_client, "get_instance", return_value=self.record),
+              patch.dict(backup_client.os.environ, {"DSM_BACKUP_ALLOW_AUTOMATIC_DELETION": "1"})):
+            with self.assertRaisesRegex(PermissionError, "full instance archive"):
+                backup_client._delete(self.config, command)
+        self.assertTrue(old.exists())
+        self.assertTrue(new.exists())
+
+    def test_checkpoint_retention_preserves_wrong_instance_manifest(self):
+        old, new, command = self._checkpoint_command()
+        foreign = {**self.record, "instance_id": "different-instance"}
+        new.unlink()
+        backup_client._create_archive(self.private, [self.private], new, "none", backup_client._manifest(foreign, "new"))
+        command["policy"]["retention_replacement"]["size_bytes"] = new.stat().st_size
+        command["policy"]["retention_replacement"]["sha256"] = backup_client._digest(new)
+        with (patch.object(backup_client, "get_instance", return_value=self.record),
+              patch.dict(backup_client.os.environ, {"DSM_BACKUP_ALLOW_AUTOMATIC_DELETION": "1"})):
+            with self.assertRaisesRegex(PermissionError, "identity mismatch"):
+                backup_client._delete(self.config, command)
+        self.assertTrue(old.exists())
+        self.assertTrue(new.exists())
+
+    def test_checkpoint_retention_preserves_on_missing_proof_or_bad_digest(self):
+        old, new, command = self._checkpoint_command()
+        with (patch.object(backup_client, "get_instance", return_value=self.record),
+              patch.dict(backup_client.os.environ, {"DSM_BACKUP_ALLOW_AUTOMATIC_DELETION": "1"})):
+            with self.assertRaisesRegex(PermissionError, "proof missing"):
+                backup_client._delete(self.config, {**command, "policy": {}})
+            for field in ("retention_checkpoint", "retention_replacement"):
+                with self.subTest(field=field):
+                    original = command["policy"][field]["sha256"]
+                    command["policy"][field]["sha256"] = "f"*64
+                    with self.assertRaisesRegex(PermissionError, "integrity mismatch"):
+                        backup_client._delete(self.config, command)
+                    command["policy"][field]["sha256"] = original
+                    self.assertTrue(old.exists())
+                    self.assertTrue(new.exists())
+        with (patch.object(backup_client, "get_instance", return_value=self.record),
+              patch.dict(backup_client.os.environ, {"DSM_BACKUP_ALLOW_AUTOMATIC_DELETION": "0"})):
+            with self.assertRaisesRegex(ValueError, "automatic backup deletion is disabled"):
+                backup_client._delete(self.config, command)
+        self.assertTrue(old.exists())
+
     def test_delete_missing_artifact_is_idempotent(self):
         with patch.object(
             backup_client,
@@ -403,6 +526,7 @@ class BackupClientInstanceRootTest(unittest.TestCase):
 
     def test_privileged_create_dispatch_checks_result_identity(self):
         import json
+        import hashlib
         command = self.command()
         command["command_id"] = "backup-command-safe"
         template = "capivara-agent-backup-create@{command_id}.service"
@@ -419,6 +543,9 @@ class BackupClientInstanceRootTest(unittest.TestCase):
             payload = json.loads(request.read_text())
             self.assertEqual(payload["instance_id"], "instance-safe")
             self.assertEqual(payload["action"], "create")
+            artifact = backup_client.BACKUP_ROOT / "instance-safe/new-backup.tar.gz"
+            content = b"archive bytes from the service"
+            artifact.write_bytes(content)
             result = request.with_name(command["command_id"] + ".result.json")
             result.write_text(json.dumps({
                 "status": "completed", "action": "create",
@@ -426,8 +553,9 @@ class BackupClientInstanceRootTest(unittest.TestCase):
                 "instance_id": "instance-safe", "agent_id": "agent-safe",
                 "operation": {
                     "backup_id": "new-backup",
-                    "artifact_path": str(self.root / "backups" / "new.tar.gz"),
-                    "sha256": "abc",
+                    "artifact_path": str(artifact),
+                    "sha256": hashlib.sha256(content).hexdigest(),
+                    "size_bytes": len(content),
                 },
             }))
             return types.SimpleNamespace(returncode=0, stderr="", stdout="")
@@ -440,6 +568,31 @@ class BackupClientInstanceRootTest(unittest.TestCase):
         self.assertEqual(result["backup_id"], "new-backup")
         self.assertTrue((self.root / "backups" / "instance-safe").is_dir())
 
+    def test_privileged_create_replays_existing_verified_result(self):
+        import json
+
+        command = self.command()
+        template = "capivara-agent-backup-create@{command_id}.service"
+        with patch.object(backup_client, "get_instance", return_value=self.record), \
+             patch.object(backup_client.subprocess, "run") as run:
+            operation = backup_client._create(self.config, command)
+            request_dir = backup_client.STATE_ROOT / "privileged-backup-create"
+            request_dir.mkdir()
+            receipt = request_dir / f"{command['command_id']}.result.json"
+            receipt.write_text(json.dumps({
+                "status": "completed", "action": "create",
+                "command_id": command["command_id"], "instance_id": command["instance_id"],
+                "agent_id": self.config["agent_id"], "operation": operation,
+            }))
+            self.assertEqual(
+                backup_client._create_via_privileged_helper(self.config, command, template),
+                operation,
+            )
+            Path(operation["artifact_path"]).unlink()
+            with self.assertRaisesRegex(FileNotFoundError, "artifact not found"):
+                backup_client._create_via_privileged_helper(self.config, command, template)
+            run.assert_not_called()
+
     def test_privileged_create_rejects_arbitrary_systemd_unit(self):
         with patch.object(backup_client, "get_instance", return_value=self.record), \
              patch.object(backup_client.subprocess, "run") as run:
@@ -449,6 +602,64 @@ class BackupClientInstanceRootTest(unittest.TestCase):
                 )
             run.assert_not_called()
 
+
+    def test_game_update_backup_rejects_live_and_partial_requests(self):
+        for policy in ({"mode": "full", "consistency": "live"},
+                       {"mode": "custom", "consistency": "stopped"},
+                       {"mode": "full", "consistency": "stopped", "exclude_paths": ["save.txt"]}):
+            command = {**self.command(), "policy": policy}
+            with patch.object(backup_client, "_update_backup_template") as select, \
+                 patch.object(backup_client, "_create") as create:
+                with self.assertRaisesRegex(ValueError, "stopped consistency and full selection"):
+                    backup_client.create_update_backup(self.config, command)
+                select.assert_not_called()
+                create.assert_not_called()
+
+    def test_game_update_direct_backup_never_stops_or_starts_a_game(self):
+        ownership=patch.object(backup_client,"get_instance",return_value=self.record)
+        ownership.start();self.addCleanup(ownership.stop)
+        command = self.command()
+        command["policy"]["consistency"] = "stopped"
+        with patch.object(backup_client, "_update_backup_template", return_value=None), \
+             patch.object(backup_client, "status", return_value={"observed_state": "running"}), \
+             patch.object(backup_client, "_create") as create, \
+             patch.object(backup_client, "lifecycle") as lifecycle:
+            with self.assertRaisesRegex(RuntimeError, "already stopped"):
+                backup_client.create_update_backup(self.config, command)
+            create.assert_not_called()
+            lifecycle.assert_not_called()
+
+    def test_game_update_direct_backup_rejects_deactivating_systemd(self):
+        ownership=patch.object(backup_client,"get_instance",return_value=self.record)
+        ownership.start();self.addCleanup(ownership.stop)
+        command = self.command()
+        command["policy"]["consistency"] = "stopped"
+        observed = {"observed_state": "stopped", "adapter": "systemd",
+                    "adapter_state": {"available": True, "load_state": "loaded",
+                                      "active_state": "deactivating", "sub_state": "stop-sigterm"}}
+        with patch.object(backup_client, "_update_backup_template", return_value=None), \
+             patch.object(backup_client, "status", return_value=observed), \
+             patch.object(backup_client, "_create") as create:
+            with self.assertRaisesRegex(RuntimeError, "inactive systemd"):
+                backup_client.create_update_backup(self.config, command)
+            create.assert_not_called()
+
+    def test_game_update_direct_backup_passes_stopped_guard(self):
+        ownership=patch.object(backup_client,"get_instance",return_value=self.record)
+        ownership.start();self.addCleanup(ownership.stop)
+        command = self.command()
+        command["policy"]["consistency"] = "stopped"
+        def create(config, request, *, stopped_check):
+            stopped_check()
+            raise RuntimeError("fixture stopped guard reached")
+        with patch.object(backup_client, "_update_backup_template", return_value=None), \
+             patch.object(backup_client, "status", return_value={"observed_state": "stopped"}), \
+             patch.object(backup_client, "_create", side_effect=create) as mocked, \
+             patch.object(backup_client, "lifecycle") as lifecycle:
+            with self.assertRaisesRegex(RuntimeError, "fixture stopped guard reached"):
+                backup_client.create_update_backup(self.config, command)
+            mocked.assert_called_once()
+            lifecycle.assert_not_called()
 
     def test_custom_pool_preserves_unprivileged_backup_behavior(self):
         import os

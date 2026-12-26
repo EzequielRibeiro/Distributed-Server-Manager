@@ -61,6 +61,33 @@ class UptimeImpactTest(unittest.TestCase):
             plan._reconcile_signed_baseline(self.installed, old, baseline, changed_config,
                                             {"config/agent.conf": old["config/agent.conf"]})
 
+    def test_rc37_missing_signed_cli_remains_blocked(self):
+        """An absent packaged CLI is not an approved local configuration."""
+        self.put("release-manifest.json", "signed manifest", "signed manifest")
+        self.put("bin/dsm", "signed cli", "signed cli")
+        baseline = plan._inventory(self.installed)
+        (self.installed / "bin/dsm").unlink()
+        with self.assertRaisesRegex(ValueError, "installed signed baseline file missing: bin/dsm"):
+            plan._reconcile_signed_baseline(
+                self.installed, plan._inventory(self.installed), baseline,
+                plan._inventory(self.target), {})
+
+    def test_rc37_local_agent_config_requires_exact_review(self):
+        """Only an explicitly reviewed digest can preserve local agent.conf."""
+        self.put("release-manifest.json", "signed manifest", "signed manifest")
+        self.put("config/agent.conf", "signed default", "signed default")
+        baseline = plan._inventory(self.installed)
+        (self.installed / "config/agent.conf").write_text("local setting")
+        actual = plan._inventory(self.installed)
+        target = plan._inventory(self.target)
+        with self.assertRaisesRegex(ValueError, "unreviewed installed baseline drift"):
+            plan._reconcile_signed_baseline(self.installed, actual, baseline, target, {})
+        adjusted, counts = plan._reconcile_signed_baseline(
+            self.installed, actual, baseline, target,
+            {"config/agent.conf": actual["config/agent.conf"]})
+        self.assertEqual(counts["reviewed_local_configuration"], 1)
+        self.assertEqual(adjusted["config/agent.conf"], actual["config/agent.conf"])
+
     def test_signed_baseline_rejects_unexpected_product_drift_even_if_matches_target(self):
         self.put("release-manifest.json", "old", "new")
         self.put("dashboard/web/style.css", "old", "new")
@@ -289,6 +316,119 @@ class UptimeImpactTest(unittest.TestCase):
         self.assertEqual(state["change_tier"], "restart_free")
         self.assertTrue(state["control_plane_candidate_for_disposable_review"])
         self.assertFalse(state["live_no_drain_authorized"])
+
+
+class VerifiedBaselinePublicationTest(unittest.TestCase):
+    def setUp(self):
+        import shutil
+        from unittest.mock import Mock, patch
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.state = Path(self.temp.name)
+        self.baseline = self.state / "installed-baseline"
+        self.reviewed = self.state / "reviewed-release"
+        self.installed = self.state / "installed"
+
+        def load(name):
+            loader = SourceFileLoader("baseline_test_" + name, str(ROOT / "update-manager" / name))
+            spec = spec_from_loader(loader.name, loader)
+            module = module_from_spec(spec)
+            loader.exec_module(module)
+            return module
+
+        self.owner = load("game-uptime-installed-transaction.py")
+        self.bootstrap = load("game-uptime-bootstrap.py")
+        for folder, version in ((self.baseline, "2.0.132"), (self.reviewed, "2.0.133")):
+            payload = folder / "payload"
+            payload.mkdir(parents=True)
+            for name, data in (("version", version + "\n"), ("release-manifest.json", version)):
+                (payload / name).write_text(data)
+            for name in ("reviewed-commit", *("capivara-dsm-" + version + suffix for suffix in
+                    (".tar.gz", ".manifest.json", ".provenance.json", ".provenance.sig"))):
+                (folder / name).write_text(version)
+        shutil.copytree(self.reviewed / "payload", self.installed)
+        self.old = {"artifact_origin_verified": True, "target_tree_bound_to_signed_tar": True,
+                    "verified_archive_sha256": "a" * 64}
+        self.new = {**self.old, "verified_archive_sha256": "b" * 64}
+        # Only the cryptographic verifier is simulated here. Inventory,
+        # copying, fsync, directory exchange and history use real files.
+        self.review = Mock()
+        self.review.verify_reviewed_artifact.return_value = self.new
+        self.review.verify_installed_baseline.side_effect = lambda: (
+            self.new if (self.baseline / "payload/version").read_text().strip() == "2.0.133"
+            else self.old)
+        self.review._verify_fixed_artifact.return_value = self.new
+        modules = {"game-uptime-operational-release-review.py": self.review,
+                   "game-uptime-plan.py": plan, "game-uptime-bootstrap.py": self.bootstrap}
+        for name, value in (("STATE", self.state), ("TARGET", self.reviewed / "payload"),
+                            ("INSTALLED", self.installed), ("_load", modules.__getitem__)):
+            patcher = patch.object(self.owner, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.checkpoint = Mock()
+
+    def advance(self, outcome="verified"):
+        self.owner._advance_verified_baseline(outcome, "b" * 64, "c" * 32, self.checkpoint)
+
+    def history(self):
+        return list(self.state.glob("installed-baseline-history-*"))
+
+    def test_verified_exchange_preserves_previous_and_is_idempotent(self):
+        self.advance()
+        self.assertEqual((self.baseline / "payload/version").read_text().strip(), "2.0.133")
+        self.assertEqual(len(self.history()), 1)
+        self.assertEqual((self.history()[0] / "payload/version").read_text().strip(), "2.0.132")
+        self.assertEqual((self.baseline / "capivara-dsm-2.0.133.tar.gz").read_text(), "2.0.133")
+        self.advance()
+        self.assertEqual(len(self.history()), 1)
+        self.checkpoint.assert_called_once_with()
+
+    def test_rollback_does_not_publish(self):
+        for outcome in ("rolled_back", "recovered_rollback", "prepared"):
+            self.advance(outcome)
+        self.assertEqual(self.history(), [])
+        self.review.verify_reviewed_artifact.assert_not_called()
+
+    def test_installed_drift_does_not_publish(self):
+        (self.installed / "release-manifest.json").write_text("unexpected")
+        with self.assertRaisesRegex(ValueError, "installed manifest does not match"):
+            self.advance()
+        self.assertEqual(self.history(), [])
+        self.checkpoint.assert_not_called()
+
+    def test_wrong_signed_candidate_does_not_publish(self):
+        self.review.verify_reviewed_artifact.return_value = self.old
+        with self.assertRaisesRegex(self.owner.InstalledTransactionBlocked, "target_mismatch"):
+            self.advance()
+        self.assertEqual(self.history(), [])
+
+    def test_bad_staged_reference_preserves_current_baseline(self):
+        self.review._verify_fixed_artifact.return_value = self.old
+        with self.assertRaisesRegex(self.owner.InstalledTransactionBlocked, "reference_changed"):
+            self.advance()
+        self.assertEqual((self.baseline / "payload/version").read_text().strip(), "2.0.132")
+        self.checkpoint.assert_not_called()
+
+    def test_reviewed_local_overrides_are_carried_without_enrollment(self):
+        import json
+        from unittest.mock import patch
+        for folder in (self.baseline / "payload", self.reviewed / "payload", self.installed):
+            (folder / "config").mkdir()
+            (folder / "config/agent.conf").write_text("default")
+        (self.installed / "config/agent.conf").write_text("approved local")
+        mode, digest = plan._inventory(self.installed)["config/agent.conf"]
+        raw = json.dumps({"config/agent.conf": {"mode": mode, "sha256": digest}})
+        marker = self.baseline / "local-overrides.json"
+        marker.write_text(raw)
+        marker.chmod(0o600)
+        # Simulate the root-owned override reader on non-root CI runners.
+        def reviewed(folder):
+            return {"config/agent.conf": (mode, digest)} if (
+                folder / "local-overrides.json").read_text() == raw else {}
+        with patch.object(plan, "_reviewed_local_overlays", side_effect=reviewed):
+            self.advance()
+        self.assertEqual((self.baseline / marker.name).read_text(), raw)
+        self.assertEqual((self.history()[0] / marker.name).read_text(), raw)
 
 
 if __name__=="__main__":

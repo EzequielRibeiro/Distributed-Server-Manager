@@ -70,12 +70,9 @@ for retired in backup mods tools packages import export; do
         fail "product/transient directory is preserved as durable data: ${retired}"
     fi
 done
-grep -Fq 'rsync -a "${INSTALL_DIR}/${ITEM}/" "${STAGING_DIR}/${ITEM}/"' "${UPDATE}" || fail "preservation can nest directories"
-grep -Fq 'if [[ -d "${INSTALL_DIR}/runtime/state" ]]' "${UPDATE}" || fail "runtime/state preservation contract is missing"
 if grep -Fq 'find "${INSTALL_DIR}" -mindepth 1 -maxdepth 1 -print0' "${UPDATE}"; then
     fail "unmanaged top-level directories are still auto-preserved"
 fi
-grep -Fq 'tar -xzf "${BACKUP_FILE}" -C "${RESTORE_DIR}"' "${UPDATE}" || fail "rollback restores outside /opt"
 grep -Fq 'REQUIRED_BYTES=$((INSTALL_BYTES * 2))' "${UPDATE}" || fail "disk check ignores installation size"
 grep -Fq 'gzip -t "${BACKUP_PART}"' "${UPDATE}" || fail "backup integrity is not validated"
 grep -Fq 'mv -- "${BACKUP_PART}" "${BACKUP_FILE}"' "${UPDATE}" || fail "backup is not activated atomically"
@@ -270,20 +267,45 @@ fi
     : >"${SYSTEMD_DIR}/dsm-activating.service"
     : >"${SYSTEMD_DIR}/dsm-failed.service"
     : >"${SYSTEMD_DIR}/dsm-disabled.service"
+    for template in materialize files-access backup-restore firewall native-command; do
+        : >"${SYSTEMD_DIR}/dsm-hybrid-agent-${template}@.service"
+    done
+    : >"${SYSTEMD_DIR}/dsm-compat.@.service"
+    HELPER=dsm-hybrid-agent-files-access@instance-001.service
+    FAIL_INVENTORY=0
+    FAIL_HELPER_QUERY=0
     : >"${SYSTEMCTL_LOG}"
-    systemctl() {
+    update_systemctl() {
         local service="${2:-}"
         case "$1" in
+            list-units)
+                [[ "${FAIL_INVENTORY}" == 0 ]] || return 124
+                printf '%s loaded active running fixture\n' dsm-active.service "${HELPER}"
+                ;;
             show)
+                if [[ "${service}" == *@.service ]]; then
+                    printf 'unexpected-template-query\n' >>"${SYSTEMCTL_LOG}"
+                    return 1
+                fi
+                if [[ "${service}" == "${HELPER}" && "${FAIL_HELPER_QUERY}" == 1 ]]; then
+                    return 1
+                fi
                 case "$service:${3:-}" in
-                    dsm-active.service:--property=ActiveState) echo active ;;
+                    dsm-active.service:--property=ActiveState|"${HELPER}:--property=ActiveState") echo active ;;
                     dsm-activating.service:--property=ActiveState) echo activating ;;
                     dsm-failed.service:--property=ActiveState) echo failed ;;
                     dsm-disabled.service:--property=ActiveState) echo active ;;
                     *:--property=SubState) echo running ;;
                     *:--property=Type) echo simple ;;
                     *:--property=Restart) echo always ;;
-                    *:--property=Result) echo success ;;
+                    *:--property=UnitFileState)
+                        case "$service" in
+                            dsm-disabled.service) echo disabled ;;
+                            "${HELPER}") echo static ;;
+                            *) echo enabled ;;
+                        esac ;;
+                    *:--property=LoadState,ActiveState,SubState,MainPID)
+                        printf 'LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\n' ;;
                 esac
                 return 0
                 ;;
@@ -297,7 +319,9 @@ fi
     }
 
     capture_service_state >/dev/null
-    [[ "${#STOP_SERVICES[@]}" -eq 3 ]] || fail "active/activating services were not captured for stop"
+    [[ "${#DISCOVERED_SERVICES[@]}" -eq 5 ]] || fail "concrete DSM inventory is incomplete or duplicated"
+    [[ "${#STOP_SERVICES[@]}" -eq 4 ]] || fail "active/activating services were not captured for stop"
+    [[ " ${STOP_SERVICES[*]} " == *" ${HELPER} "* ]] || fail "running Hybrid helper omitted from drain"
     [[ "${#RESTORE_SERVICES[@]}" -eq 3 ]] \
         || fail "enabled active/activating/failed restore count is incorrect"
     for expected in dsm-active.service dsm-activating.service dsm-failed.service; do
@@ -311,8 +335,18 @@ fi
     grep -q '^stop dsm-activating.service$' "${SYSTEMCTL_LOG}" || fail "activating service was not stopped"
     grep -q '^start dsm-failed.service$' "${SYSTEMCTL_LOG}" || fail "failed enabled service was not retried"
     grep -q '^stop dsm-disabled.service$' "${SYSTEMCTL_LOG}" || fail "running disabled service was not stopped"
-    if grep -q '^start dsm-disabled.service$' "${SYSTEMCTL_LOG}"; then
-        fail "disabled service was started automatically"
+    grep -Fxq "stop ${HELPER}" "${SYSTEMCTL_LOG}" || fail "running Hybrid helper was not stopped"
+    if grep -Fxq "start ${HELPER}" "${SYSTEMCTL_LOG}" || grep -q '^start dsm-disabled.service$' "${SYSTEMCTL_LOG}"; then
+        fail "a static helper or disabled service was started automatically"
+    fi
+    if grep -q '^unexpected-template-query$' "${SYSTEMCTL_LOG}"; then
+        fail "uninstantiated template was queried for runtime state"
+    fi
+    if FAIL_HELPER_QUERY=1 capture_service_state >/dev/null; then
+        fail "a failed concrete helper query was accepted"
+    fi
+    if FAIL_INVENTORY=1 capture_service_state >/dev/null; then
+        fail "a failed loaded-unit inventory was accepted"
     fi
 )
 
@@ -320,15 +354,15 @@ fi
     source "${UPDATE}"
     READINESS_TIMEOUT=0
     READINESS_INTERVAL=0
-    systemctl() {
-        case "${2:-}:${3:-}" in
-            dsm-ready.service:--property=ActiveState) echo active ;;
-            dsm-oneshot.service:--property=ActiveState) echo inactive ;;
-            dsm-oneshot.service:--property=Type) echo oneshot ;;
-            dsm-oneshot.service:--property=Result) echo success ;;
-            dsm-broken.service:--property=ActiveState) echo failed ;;
-            dsm-broken.service:--property=Type) echo simple ;;
-            dsm-broken.service:--property=Result) echo exit-code ;;
+    update_systemctl() {
+        printf 'LoadState=loaded\n'
+        case "${2:-}" in
+            dsm-ready.service)
+                printf 'ActiveState=active\nSubState=running\nType=simple\nResult=success\nMainPID=123\n' ;;
+            dsm-oneshot.service)
+                printf 'ActiveState=inactive\nSubState=dead\nType=oneshot\nResult=success\nMainPID=0\n' ;;
+            dsm-broken.service)
+                printf 'ActiveState=failed\nSubState=failed\nType=simple\nResult=exit-code\nMainPID=0\n' ;;
         esac
     }
     wait_for_service_readiness dsm-ready.service >/dev/null \
@@ -344,7 +378,7 @@ if (
     source "${UPDATE}"
     SYSTEMD_ENABLED=1
     RESTORE_SERVICES=(dsm-broken.service)
-    systemctl() {
+    update_systemctl() {
         [[ "$1" != "start" ]]
     }
     restart_services >/dev/null 2>&1
@@ -633,7 +667,7 @@ grep -Fq 'restart_game_instances' "${UPDATE}" || fail "update.sh does not restor
     TEST_GAME_LOG="$(mktemp)"
     trap 'rm -f -- "${TEST_GAME_LOG}"' EXIT
 
-    systemctl()
+    update_systemctl()
     {
         local action="${1:-}"
         case "${action}" in
@@ -648,11 +682,17 @@ grep -Fq 'restart_game_instances' "${UPDATE}" || fail "update.sh does not restor
                             printf '%s\n' 'CAPIVARA_GAME_ID=dayz CAPIVARA_INSTANCE_ID=dayz-a'
                             ;;
                         *)
-                            printf '%s\n' 'CAPIVARA_GAME_ID=minecraft CAPIVARA_INSTANCE_ID=minecraft-b'
+                            printf '%s\n' 'CAPIVARA_GAME_ID=minecraft CAPIVARA_INSTANCE_ID=minecraft-b CAPIVARA_ENVIRONMENT_ID=minecraft.bedrock.official'
                             ;;
                     esac
+                elif [[ " $* " == *" --property=LoadState,ActiveState,SubState,MainPID "* ]]; then
+                    if [[ "${TEST_GAME_STATE[${2}]:-inactive}" == active ]]; then
+                        printf 'LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=123\n'
+                    else
+                        printf 'LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\n'
+                    fi
                 else
-                    printf '%s\n' "${TEST_GAME_STATE[${2}]:-inactive}"
+                    printf 'LoadState=loaded\nActiveState=%s\n' "${TEST_GAME_STATE[${2}]:-inactive}"
                 fi
                 ;;
             is-active)
@@ -703,7 +743,8 @@ grep -Fq 'restart_game_instances' "${UPDATE}" || fail "update.sh does not restor
     source "${UPDATE}"
     CASE_ROOT="$(mktemp -d)"; trap 'rm -rf -- "${CASE_ROOT}"' EXIT
     INSTALL_DIR="${CASE_ROOT}/installed"; STAGING_DIR="${CASE_ROOT}/staging"; NEW_SRC="${CASE_ROOT}/release"
-    mkdir -p "${INSTALL_DIR}/config" "${NEW_SRC}/config"
+    mkdir -p "${INSTALL_DIR}/config" "${INSTALL_DIR}/runtime/state" "${NEW_SRC}/config"
+    touch "${INSTALL_DIR}/runtime/state/persisted"
     cat >"${INSTALL_DIR}/config/dsm.conf" <<'EOF_INSTALLED'
 DSM_DATABASE_DRIVER="postgresql"
 DSM_DATABASE=""
@@ -725,6 +766,8 @@ DSM_DATABASE_PASSWORD_FILE=""
 DSM_DATABASE_TLS="preferred"
 EOF_RELEASE
     create_staging >/dev/null; preserve_data >/dev/null
+    [[ -f "${STAGING_DIR}/runtime/state/persisted" ]] || fail "runtime state was not preserved"
+    [[ ! -e "${STAGING_DIR}/config/config" ]] || fail "preservation nested config directories"
     grep -q '^DSM_DATABASE_DRIVER="postgresql"$' "${STAGING_DIR}/config/dsm.conf" || fail "installed PostgreSQL configuration was replaced by release defaults"
     grep -q '^DSM_DATABASE_HOST="localhost"$' "${STAGING_DIR}/config/dsm.conf" || fail "installed database host was not preserved"
     if grep -q '^DSM_DATABASE_DRIVER="sqlite"$' "${STAGING_DIR}/config/dsm.conf"; then fail "release SQLite configuration leaked into operational configuration"; fi

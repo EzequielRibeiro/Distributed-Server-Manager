@@ -2,7 +2,7 @@
 from __future__ import annotations
 import fnmatch,hashlib,io,json,os,shutil,tarfile,tempfile,uuid
 from datetime import datetime,timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 from instance_runtime import get_instance,lifecycle,status
 PROGRAM_DATA=Path(os.environ.get("PROGRAMDATA",r"C:\ProgramData"));STATE_ROOT=Path(os.environ.get("CAPIVARA_AGENT_STATE_DIR",PROGRAM_DATA/"CapivaraAgent"/"state"));BACKUP_ROOT=Path(os.environ.get("CAPIVARA_BACKUP_ROOT",STATE_ROOT/"backups")).resolve();RESULT_ROOT=STATE_ROOT/"backup-results";MANIFEST_NAME=".capivara-backup-manifest.json"
@@ -132,6 +132,8 @@ def _restore(config,cmd):
  finally:shutil.rmtree(stage,ignore_errors=True)
  return {"backup_id":str(cmd.get("backup_id")),"artifact_path":str(artifact),"size_bytes":artifact.stat().st_size,"sha256":_digest(artifact)}
 def _delete(config,cmd):
+ if cmd.get("reason") == "game_update_checkpoint_retention":
+  raise PermissionError("game-update checkpoint retention is not supported by this Agent")
  # Scheduled/legacy deletes are disabled unless explicitly opted in.
  # Explicit customer/manual deletion keeps the existing permission workflow.
  if (str(cmd.get("reason") or "").strip().lower() not in {"manual", "customer"}
@@ -140,7 +142,37 @@ def _delete(config,cmd):
  iid=str(cmd["instance_id"]);_owned(config,iid);bid=str(cmd.get("backup_id") or "")
  try:artifact=_artifact(iid,bid)
  except FileNotFoundError:return {"backup_id":bid,"artifact_path":None,"already_absent":True}
+ replacement=(cmd.get("policy") or {}).get("retention_replacement")
+ if replacement is not None:
+  if (not isinstance(replacement,dict) or not isinstance(replacement.get("backup_id"),str)
+      or not replacement["backup_id"] or replacement["backup_id"]==bid):
+   raise PermissionError("backup retention replacement identity invalid")
+  successor=_artifact(iid,replacement.get("backup_id"))
+  size=replacement.get("size_bytes")
+  if (successor==artifact or successor.is_symlink() or not successor.is_file() or successor.resolve().parent!=artifact.parent.resolve()
+      or type(size) is not int or size<=0 or successor.stat().st_size!=size
+      or _digest(successor)!=replacement.get("sha256")):
+   raise PermissionError("backup retention replacement integrity mismatch")
+  _validate_archive_payload(successor)
  artifact.unlink();return {"backup_id":bid,"artifact_path":str(artifact),"already_absent":False}
+
+def _validate_archive_payload(path):
+ # Match the Linux retention gate: verify readable instance payload without
+ # extracting it or touching either the live instance or the old backup.
+ found=False
+ with tarfile.open(path,"r:*") as archive:
+  for member in archive:
+   posix=PurePosixPath(member.name);windows=PureWindowsPath(member.name)
+   if (member.issym() or member.islnk() or member.isdev()
+       or posix.is_absolute() or windows.anchor or ".." in posix.parts or ".." in windows.parts):
+    raise ValueError("backup contains unsafe entries")
+   if member.name==MANIFEST_NAME or not member.isfile():continue
+   stream=archive.extractfile(member)
+   if stream is None:raise ValueError("backup contains unreadable file")
+   found=True
+   with stream:
+    while stream.read(1024*1024):pass
+ if not found:raise ValueError("backup contains no instance files")
 def apply_backup_commands(config:dict[str,Any],commands:list[dict[str,Any]])->list[dict[str,Any]]:
  reports=[]
  for cmd in commands[:20]:

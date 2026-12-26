@@ -71,10 +71,11 @@ class ResumeTests(unittest.TestCase):
   self.assertEqual(value["observed_state"],"active")
   self.assertNotIn("archive",self.events)
   self.assertNotIn("restore",self.events)
- def test_archive_must_not_run_while_active(self):
+ def test_archive_does_not_restart_an_already_active_instance(self):
   self.state="active"
-  with self.assertRaisesRegex(ResumeError,"stopped"):self.invoke()
-  self.assertNotIn("archive",self.events)
+  self.assertEqual(self.invoke()["observed_state"],"active")
+  self.assertEqual(self.events.count("archive"),1)
+  self.assertNotIn("restore",self.events)
  def test_unknown_service_state_refused(self):
   self.state="failed"
   with self.assertRaisesRegex(ResumeError,"ambiguous"):self.invoke()

@@ -49,11 +49,11 @@ def main() -> int:
     # Reproduce the Horizon v22 ledger with a missing outbox on a disposable DB.
     with backend.transaction() as connection:
         connection.execute("DROP TABLE public.notification_outbox")
-        connection.execute("DELETE FROM public.baseline_upgrades WHERE version=23")
+        connection.execute("DELETE FROM public.baseline_upgrades WHERE version>=23")
         connection.execute("UPDATE public.schema_baseline SET checksum='isolated-v22-missing-outbox'")
     repaired = backend.initialize()
-    assert repaired["upgrade_version"] == 23, repaired
-    assert repaired["upgraded_now"] == [23], repaired
+    assert repaired["upgrade_version"] == 24, repaired
+    assert repaired["upgraded_now"] == [23, 24], repaired
     assert backend.health_check()["valid"] is True
 
     admin = AdminManagementRepository(backend)

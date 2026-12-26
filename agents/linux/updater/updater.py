@@ -644,18 +644,22 @@ def _heartbeat_ok_since(
 
 
 def _restart_agent(expected_agent_id: str) -> None:
-    checkpoint = _log_checkpoint()
-    completed = subprocess.run(
-        ["systemctl", "restart", "capivara-agent.service"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
-    )
-    if completed.returncode != 0:
-        raise RuntimeError(
-            (completed.stderr or completed.stdout or "Agent restart failed")[:2000]
+    # Take the checkpoint after the old process has stopped so a final
+    # heartbeat from that process cannot satisfy readiness for its successor.
+    for action in ("stop", "start"):
+        if action == "start":
+            checkpoint = _log_checkpoint()
+        completed = subprocess.run(
+            ["systemctl", action, "capivara-agent.service"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
         )
+        if completed.returncode != 0:
+            raise RuntimeError(
+                (completed.stderr or completed.stdout or f"Agent {action} failed")[:2000]
+            )
     deadline = time.monotonic() + 45.0
     observed_active = False
     while time.monotonic() < deadline:
@@ -680,7 +684,7 @@ def _restart_agent(expected_agent_id: str) -> None:
     )
 
 
-def apply_request() -> int:
+def apply_request(*, backup_lock_namespace="legacy") -> int:
     if os.geteuid() != 0:
         raise RuntimeError("Linux Agent updater must run as root")
     request = json.loads(REQUEST_PATH.read_text(encoding="utf-8"))
@@ -733,6 +737,9 @@ def apply_request() -> int:
             _safe_extract(package, extract)
         root = extract / package_name
         manifest = _verify_package(root, plain, channel, external)
+        if backup_lock_namespace == "protected-v1":
+            from permission_lock_migration import require_package_contract
+            require_package_contract(manifest, backup_lock_namespace)
         _validate_python(root)
 
         mapping = _mapping(root)
@@ -749,6 +756,7 @@ def apply_request() -> int:
             _daemon_reload()
             _set_uninstall_watch(True)
             _set_console_reader(True)
+            subprocess.run(["systemctl", "restart", CONSOLE_READER_UNIT], check=True, timeout=30)
             _reconcile_runtime_identity()
             _reconcile_cli()
             _validate_installed(plain, manifest, mapping)
@@ -776,14 +784,7 @@ def apply_request() -> int:
                 rollback_step("restore uninstall watch", lambda: _set_uninstall_watch(True))
             if console_reader_was_enabled:
                 rollback_step("restore console reader", lambda: _set_console_reader(True))
-            try:
-                subprocess.run(
-                    ["systemctl", "restart", "capivara-agent.service"],
-                    check=False,
-                    timeout=30,
-                )
-            except (OSError, subprocess.SubprocessError) as rollback_error:
-                rollback_errors.append(f"Agent restart: {rollback_error}")
+            rollback_step("Agent recovery", lambda: _restart_agent(expected_agent_id))
             if rollback_errors:
                 raise RuntimeError(
                     f"{update_error}; rollback incomplete: " + "; ".join(rollback_errors)
@@ -805,10 +806,12 @@ def apply_request() -> int:
     return 0
 
 
-def _execute_request() -> int:
+def _execute_request(*, backup_lock_namespace="legacy") -> int:
     summary = _read_request_summary()
     try:
-        return apply_request()
+        if backup_lock_namespace == "legacy":
+            return apply_request()
+        return apply_request(backup_lock_namespace=backup_lock_namespace)
     except Exception as exc:
         REQUEST_PATH.unlink(missing_ok=True)
         _write_result("failed", **summary, error=str(exc)[:2000])
@@ -829,12 +832,16 @@ def main() -> int:
     try:
         from game_uptime_privileged_flock import exclusive_update_admission
         from game_uptime_maintenance_hold import observe
+        from permission_lock_cutover import check_installation
         with exclusive_update_admission(provision=False):
+            namespace = check_installation("standalone-linux", STATE_DIR)
             if observe().get("active") is not False:
                 print("Agent update deferred: DSM maintenance or recovery hold active",
                       file=sys.stderr)
                 return 2
-            return _execute_request()
+            if namespace == "legacy":
+                return _execute_request()
+            return _execute_request(backup_lock_namespace=namespace)
     except (ImportError, OSError, RuntimeError, ValueError, TypeError):
         # A busy, missing or untrusted mutex is not an update failure.
         # Leave the original request and result untouched for operator retry.

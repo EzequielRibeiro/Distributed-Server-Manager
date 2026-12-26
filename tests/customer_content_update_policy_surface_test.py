@@ -62,7 +62,7 @@ class CustomerContentUpdatePolicySurfaceTest(unittest.TestCase):
   self.assertIn('perms.has("instance.update")',ui)
   self.assertIn('state.in_progress',ui)
   self.assertIn('confirm("Atualizar o servidor de jogo agora?',ui)
-  self.assertIn('JSON.stringify({instance_id:iid,action})',ui)
+  self.assertIn('JSON.stringify({instance_id:iid,action,confirm_risk:action===\"update\"})',ui)
  def test_customer_ui_never_accepts_provider_or_version_for_policy_writes(self):
   ui=(ROOT/'dashboard/web/customer-content-update-policy.js').read_text(encoding='utf-8')
   self.assertIn('JSON.stringify({instance_id:iid,policy})',ui)

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 import tarfile
 import tempfile
@@ -251,6 +252,12 @@ class WindowsBackupClientInstanceRootTest(unittest.TestCase):
             "shared-still-safe",
         )
 
+    def test_unsupported_checkpoint_retention_is_rejected(self):
+        with patch.dict(os.environ, {"DSM_BACKUP_ALLOW_AUTOMATIC_DELETION": "1"}):
+            with self.assertRaisesRegex(PermissionError, "not supported"):
+                backup_client._delete(self.config, {"instance_id": "instance-safe", "backup_id": "old",
+                    "reason": "game_update_checkpoint_retention"})
+
     def test_delete_missing_artifact_is_idempotent(self):
         with patch.object(
             backup_client,
@@ -268,6 +275,40 @@ class WindowsBackupClientInstanceRootTest(unittest.TestCase):
 
         self.assertTrue(deleted["already_absent"])
         self.assertIsNone(deleted["artifact_path"])
+
+    def test_retention_deletes_only_after_verified_successor(self):
+        with patch.object(backup_client, "get_instance", return_value=self.record), \
+                patch.dict(os.environ, {"DSM_BACKUP_ALLOW_AUTOMATIC_DELETION": "1"}):
+            prior = backup_client._create(self.config, self.command())
+            replacement = backup_client._create(self.config, self.command())
+            successor = Path(replacement["artifact_path"])
+            old = Path(prior["artifact_path"])
+            receipt = {key: replacement[key] for key in ("backup_id", "size_bytes", "sha256")}
+            command = {"instance_id": "instance-safe", "backup_id": prior["backup_id"],
+                       "reason": "operational_retention", "policy": {"retention_replacement": receipt}}
+            for invalid in (
+                {**receipt, "backup_id": prior["backup_id"]},
+                {**receipt, "backup_id": "missing"},
+                {**receipt, "size_bytes": receipt["size_bytes"] + 1},
+                {**receipt, "sha256": "0" * 64},
+            ):
+                with self.subTest(invalid=invalid):
+                    with self.assertRaises((PermissionError, FileNotFoundError)):
+                        backup_client._delete(self.config, {**command, "policy": {"retention_replacement": invalid}})
+                    self.assertTrue(old.exists())
+            # A matching checksum alone is insufficient: reject a broken tar.
+            data = successor.read_bytes()
+            successor.write_bytes(b"not a backup archive")
+            invalid = {"backup_id": receipt["backup_id"], "size_bytes": successor.stat().st_size,
+                       "sha256": backup_client._digest(successor)}
+            with self.assertRaises(tarfile.TarError):
+                backup_client._delete(self.config, {**command, "policy": {"retention_replacement": invalid}})
+            self.assertTrue(old.exists())
+            successor.write_bytes(data)
+            result = backup_client._delete(self.config, command)
+            self.assertFalse(result["already_absent"])
+            self.assertFalse(old.exists())
+            self.assertTrue(successor.exists())
 
     def test_legacy_path_only_record_remains_supported(self):
         legacy = {

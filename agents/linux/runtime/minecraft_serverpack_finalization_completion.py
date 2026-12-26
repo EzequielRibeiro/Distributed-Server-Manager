@@ -69,6 +69,7 @@ def finish_pending_migration(
             "status": outcome["archive_status"],
             "sha256": outcome["sha256"],
             "observed_state": observed,
+            "cleanup_attested": True,
         }
         updated = dict(provisioning)
         updated.update({

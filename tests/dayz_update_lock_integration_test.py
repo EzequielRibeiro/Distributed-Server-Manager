@@ -18,6 +18,11 @@ from game_data_update_lock import game_data_update_lock, GameDataUpdateLockError
 
 
 class DayZTransactionLockIntegrationTest(unittest.TestCase):
+    def setUp(self):
+        temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup)
+        for target in ("server_update_agent.instance_runtime.STATE_DIR", "maintenance_game_update.STATE_ROOT"):
+            patcher=patch(target,Path(temp.name));patcher.start();self.addCleanup(patcher.stop)
+
     def make_context(self, root):
         target = root / "serverfiles"
         target.mkdir()

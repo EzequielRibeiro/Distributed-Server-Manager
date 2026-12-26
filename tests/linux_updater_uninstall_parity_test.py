@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import tarfile
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
 
@@ -100,6 +103,54 @@ class LinuxUpdaterUninstallParityTest(unittest.TestCase):
         self.assertEqual(0o644, by_relative["services/capivara-agent-console-reader.service"][2])
         self.assertEqual(0o644, by_relative["services/capivara-agent-uninstall.path"][2])
         self.assertEqual(0o644, by_relative["services/capivara-agent-uninstall.service"][2])
+
+    def test_failed_agent_update_requires_confirmed_rollback_heartbeat(self):
+        request = self.root / "request.json"
+        request.write_text(
+            '{"desired_version": "2.0.21-rc.1", "channel": "local/manual"}',
+            encoding="utf-8",
+        )
+
+        def stage_package(version, archive, checksum, manifest):
+            with tarfile.open(archive, "w:gz"):
+                pass
+            checksum.write_text(hashlib.sha256(archive.read_bytes()).hexdigest())
+
+        log = self.root / "agent.log"
+
+        def systemctl(command, **kwargs):
+            if command[1] == "stop":
+                log.write_text("INFO heartbeat ok agent=agent-1 health=online status=active\n")
+            return mock.Mock(returncode=0)
+
+        with ExitStack() as stack:
+            for name, value in {
+                "REQUEST_PATH": request,
+                "AGENT_LOG": log,
+                "_stage_local_manual_package": stage_package,
+                "_load_persistent_identity": mock.Mock(return_value={"agent_id": "agent-1"}),
+                "_validate_cli_target": mock.Mock(return_value=(False, None)),
+                "_apply_files": mock.Mock(side_effect=RuntimeError("update failed")),
+            }.items():
+                stack.enter_context(mock.patch.object(updater, name, value))
+            for name in (
+                "_snapshot_persistent_config", "_load_manifest", "_verify_manifest",
+                "_safe_extract", "_verify_package", "_validate_python", "_mapping",
+                "_unit_enabled", "_snapshot_files", "_restore_files", "_restore_persistent_config",
+                "_restore_cli", "_set_uninstall_watch", "_set_console_reader", "_daemon_reload",
+            ):
+                stack.enter_context(mock.patch.object(updater, name))
+            stack.enter_context(mock.patch.object(updater.os, "geteuid", return_value=0))
+            run = stack.enter_context(
+                mock.patch.object(updater.subprocess, "run", side_effect=systemctl)
+            )
+            stack.enter_context(mock.patch.object(updater.time, "monotonic", side_effect=[0, 0, 46]))
+            stack.enter_context(mock.patch.object(updater.time, "sleep"))
+
+            with self.assertRaisesRegex(RuntimeError, "rollback incomplete: Agent recovery:.*heartbeat"):
+                updater.apply_request()
+
+        self.assertEqual([call.args[0][1] for call in run.call_args_list], ["stop", "start", "is-active"])
 
     def test_set_uninstall_watch_uses_systemd_enable_now(self):
         completed = mock.Mock(returncode=0, stdout="", stderr="")

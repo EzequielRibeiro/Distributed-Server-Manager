@@ -2120,6 +2120,14 @@ install_cli()
 # systemd
 # =============================================================
 
+# These roles use the same consolidated units through this installer. The
+# standalone Linux Agent has a separate installer and systemd contract.
+DSM_REQUIRED_SYSTEMD_UNITS=(
+    dsm-dashboard.service
+    dsm-dashboard-worker.service
+    dsm-alert-engine.service
+)
+
 install_systemd_units()
 {
     if (( SYSTEMD_ACTIVE == 0 ))
@@ -2175,11 +2183,9 @@ install_systemd_units()
     systemctl daemon-reload
 
     local -a core_units=(
+        "${DSM_REQUIRED_SYSTEMD_UNITS[@]}"
         dsm-monitor.service
         dsm-scheduler.service
-        dsm-alert-engine.service
-        dsm-dashboard.service
-        dsm-dashboard-worker.service
         dsm-notification-engine.timer
         dsm-notification-center.timer
     )
@@ -2356,10 +2362,7 @@ validate_installation()
     then
         local unit
 
-        for unit in \
-            dsm-monitor.service \
-            dsm-scheduler.service \
-            dsm-dashboard.service
+        for unit in "${DSM_REQUIRED_SYSTEMD_UNITS[@]}"
         do
             [[ -f "${SYSTEMD_DIR}/${unit}" ]] \
                 || die "Unidade ausente: ${unit}"

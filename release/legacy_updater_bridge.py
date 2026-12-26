@@ -121,6 +121,15 @@ def repack(root_parent: Path, root_name: str, archive: Path, mtime: int) -> None
         fail(f"repack failed: tar={tar_rc} gzip={gzip_rc}")
 
 
+def bridge_extract_filter(member: tarfile.TarInfo, destination: str) -> tarfile.TarInfo:
+    filtered = tarfile.data_filter(member, destination)
+    if member.isdir():
+        # data_filter drops directory modes; tarfile then leaves new directories
+        # at 0700. Keep the sanitized package mode without restoring ownership.
+        filtered = filtered.replace(mode=tarfile.tar_filter(member, destination).mode)
+    return filtered
+
+
 def patch_release(archive: Path) -> None:
     archive = archive.resolve()
     if not archive.is_file() or not archive.name.endswith(".tar.gz"):
@@ -129,7 +138,7 @@ def patch_release(archive: Path) -> None:
         temp_path = Path(temp)
         with tarfile.open(archive, "r:gz") as package:
             members, root_name, mtime = safe_members(package)
-            package.extractall(temp_path, members=members)
+            package.extractall(temp_path, members=members, filter=bridge_extract_filter)
         root = temp_path / root_name
         update = root / "update.sh"
         bridge = root / "bin" / "dsm"

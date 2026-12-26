@@ -2,9 +2,9 @@
 """Reconcile local host state after Controller -> Hybrid promotion.
 
 Database identity/topology promotion is intentionally committed before this module
-runs. Local reconciliation is idempotent and safe to retry: it updates only the
-known Agent identity fields in ``config/agent.conf`` and refreshes the local
-runtime inventory/heartbeat for the already-persisted Agent.
+runs. Explicit promotion reconciles the installation identity in
+``config/agent.conf``. The heartbeat publishes service-owned runtime state
+and refreshes inventory for the already-persisted Agent.
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ from host_telemetry import collect_host_telemetry
 from network_inventory import collect_network_inventory
 from agent_runtime_repository import AgentRuntimeRepository
 from agent_update_repository import AgentUpdateRepository
+from hybrid_runtime_config import ensure_hybrid_runtime_config
 from hybrid_runtime_port_backfill import reconcile_hybrid_runtime_ports
 from observability_repository import ObservabilityRepository
 from registry_repository import RegistryRepository
@@ -231,6 +232,7 @@ def reconcile_local_hybrid_runtime(
     agent_id: str,
     hostname: str | None = None,
     inventory: dict[str, Any] | None = None,
+    heartbeat_only: bool = False,
 ) -> dict[str, Any]:
     """Reconcile config + runtime for an Agent already bound to this local Node."""
     hostname = str(hostname or socket.gethostname()).strip() or node_id
@@ -249,14 +251,22 @@ def reconcile_local_hybrid_runtime(
                 f"Agent {agent_id} belongs to node {agent['node_id']}"
             )
 
-    config_result = reconcile_agent_conf(
-        root,
-        node_id=node_id,
-        agent_id=agent_id,
-        agent_name=str(agent["name"]),
-        agent_status=str(agent["status"]),
-        hostname=hostname,
-    )
+    if heartbeat_only:
+        path, _ = ensure_hybrid_runtime_config(root, agent_id)
+        config_result = {
+            "config_path": str(root / "config" / "agent.conf"),
+            "config_changed": False,
+            "runtime_config_path": str(path),
+        }
+    else:
+        config_result = reconcile_agent_conf(
+            root,
+            node_id=node_id,
+            agent_id=agent_id,
+            agent_name=str(agent["name"]),
+            agent_status=str(agent["status"]),
+            hostname=hostname,
+        )
 
     runtime = AgentRuntimeRepository(repository.backend)
     facts = dict(inventory or _default_inventory(root, hostname=hostname))

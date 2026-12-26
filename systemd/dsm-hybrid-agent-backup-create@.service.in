@@ -1,0 +1,31 @@
+[Unit]
+Description=Capivara DSM Hybrid Agent confined live backup creation for %i
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecCondition=/usr/bin/python3 -I -B /usr/local/libexec/capivara-dsm-hybrid-private/admission.py check @DSM_ROOT@
+ExecStartPre=+/usr/bin/python3 -I -B /usr/local/libexec/capivara-dsm-hybrid-private/agents/linux/runtime/game_uptime_privileged_flock.py --provision
+Environment=DSM928_AGENT_PRIVILEGED_FLOCK=1
+Environment=CAPIVARA_AGENT_ROOT=/usr/local/libexec/capivara-dsm-hybrid-private/agents/linux
+Environment=CAPIVARA_AGENT_STATE_DIR=@DSM_ROOT@/runtime/hybrid-agent-state
+Environment=CAPIVARA_AGENT_CONFIG=@DSM_ROOT@/runtime/hybrid-agent-state/agent.json
+Environment=CAPIVARA_AGENT_RESULT_USER=@DSM_USER@
+Environment=CAPIVARA_AGENT_MODE=hybrid
+Environment=CAPIVARA_DSM_ROOT=@DSM_ROOT@
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/capivara-dsm-hybrid-private/agents/linux/privileged/create_instance_backup.py %i
+TimeoutStartSec=3550
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=@DSM_ROOT@/runtime/hybrid-agent-state/backups @DSM_ROOT@/runtime/hybrid-agent-state/privileged-backup-create
+ReadOnlyPaths=@DSM_ROOT@/runtime/hybrid-instance-storage
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true

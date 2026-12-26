@@ -117,7 +117,10 @@ function fixture({permissions = ["content.install", "instance.restart", "setting
     document, location: {search: "?instance_id=test-dayz-001"},
     URLSearchParams, Option: FakeOption, fetch, XMLHttpRequest: FakeXMLHttpRequest,
     setInterval() {}, setTimeout(callback, delay) { if (delay === 500) queueMicrotask(callback); }, clearTimeout() {},
-    confirm() { throw Error("Map switch must require a separate explicit confirmation"); },
+    confirm(message) {
+      assert.match(message, /Adicionar ou reparar este mapa/);
+      return true;
+    },
   };
   vm.runInNewContext(script, context, {filename: "customer-dayz.js"});
   return {document, posted, uploaded, node: id => document.getElementById(id), toastText: () => toast.textContent};

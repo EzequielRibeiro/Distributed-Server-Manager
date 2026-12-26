@@ -15,7 +15,7 @@ from typing import Any, Mapping
 from agent_instance_provisioning_repository import AgentInstanceProvisioningRepository
 from catalog_provisioning_resolver import resolve_catalog_provisioning
 from customer_content_upload_service import CustomerContentUploadService
-from customer_instance_workspace_service import CustomerInstanceWorkspaceService
+from customer_instance_workspace_service import CustomerInstanceWorkspaceService, confirm_customer_risk
 from core.minecraft_serverpack_migration_feature import migration_feature_decision
 
 
@@ -75,6 +75,8 @@ class MinecraftServerPackMigrationService:
                 + str(feature["reason"])
             )
 
+        confirm_customer_risk(self.backend,user,context,instance_id,body,
+                              "serverpack_migration",migration_plan_sha256)
         prepared=self.uploads.prepare_staged_loader_migration(
             user,transfer_id,body,migration_plan_sha256
         )

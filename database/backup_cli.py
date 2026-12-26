@@ -9,8 +9,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE = ROOT / "core"
-if str(CORE) not in sys.path:
-    sys.path.insert(0, str(CORE))
+for import_root in (ROOT, CORE):
+    if str(import_root) not in sys.path:
+        sys.path.insert(0, str(import_root))
 
 from backup_intelligence import PRESETS, apply_preset, preset_names
 from backup_repository import BackupRepository

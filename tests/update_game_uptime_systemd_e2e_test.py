@@ -408,13 +408,7 @@ class DisposableSystemdNoDrainTest(unittest.TestCase):
             pinned = stage.stage_supervisor(supervisor, versions, expected_sha256=pin)["path"]
             games = (f"capivara-instance-minecraft-{self.prefix}.service",
                      f"capivara-instance-dayz-{self.prefix}.service")
-            contract = {"protocol": "dsm928-readonly-v1", "schema": "1",
-                        "controller_api": "agent-heartbeat-v1", "agent_api": "agent-heartbeat-v1"}
-            (reviewed / "operational-inputs.json").write_bytes(canonical({
-                "schema_version": 1, "release_sha256": digest, "installed_version": "2.0.998",
-                "controller_contract": contract, "agent_contract": contract,
-                "expected_active_units": sorted(games), "supervisor_expected_sha256": pin,
-            }))
+            (versions / "active-pin.json").write_bytes(canonical({"sha256": pin}))
 
             for path in (installed, *installed.rglob("*")):
                 os.chown(path, account.pw_uid, account.pw_gid)
@@ -484,6 +478,16 @@ class DisposableSystemdNoDrainTest(unittest.TestCase):
             run("systemctl", "start", topology, alert, workers, controller, *games)
             before = [self._snapshot(unit) for unit in games]
             self.assertTrue(all(item["state"] == "active" and item["pid"] > 1 for item in before))
+            provisioned = json.loads(run(
+                python, "-I", "-S", "-B", snapshot / "update-manager/game-uptime-installed-transaction.py",
+                "--provision-operational-inputs"))
+            self.assertEqual(provisioned["status"], "provisioned")
+            self.assertFalse(provisioned["live_no_drain_authorized"])
+            evidence = json.loads((reviewed / "operational-inputs.json").read_bytes())
+            self.assertEqual(evidence["release_sha256"], digest)
+            self.assertEqual(evidence["expected_active_units"], sorted(games))
+            self.assertEqual({row["pid"] for row in evidence["active_game_witness"]},
+                             {item["pid"] for item in before})
             control_before = [self._snapshot(unit) for unit in (controller, workers)]
             for root in (installed, payload):
                 for relative in ("dashboard/acceptance_probe.py", "version", "release-manifest.json"):

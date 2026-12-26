@@ -22,6 +22,7 @@ if COMPAT_COMMON_DIR.is_dir() and str(COMPAT_COMMON_DIR) not in sys.path:
     sys.path.append(str(COMPAT_COMMON_DIR))
 
 from artifact_transfer_client import clear_result as clear_artifact_result, handle_command as handle_artifact_command, read_result as read_artifact_result
+import backup_client as _backup_runtime
 from backup_client import apply_backup_commands, backup_state
 from broadcast_client import apply_broadcast_commands, broadcast_state
 # Shared modules are under agents/common in source and agent/common in packages.
@@ -44,6 +45,7 @@ from native_restart_client import clear_result as clear_native_restart_result, h
 from game_data_client import clear_game_data_result, read_game_data_result, stage_game_data_command
 from instance_files_client import clear_result as clear_file_result
 from instance_files_client import handle_command as handle_file_command, read_result as read_file_result
+from instance_runtime import _owned
 from instance_runtime import clear_result as clear_instance_result
 from instance_runtime import handle_command as handle_instance_command
 from instance_runtime import inventory as instance_inventory
@@ -56,6 +58,7 @@ from host_geolocation import observe_host_geolocation
 from provisioning_client import clear_provisioning_result, read_provisioning_result, stage_provisioning_command
 from resource_profile_client import apply as apply_resource_profile
 from resource_profile_client import clear_result as clear_resource_result, read_result as read_resource_result
+from permission_policy import execute_permission_command, periodic_permission_report
 from runtime_events import acknowledge_runtime_events, read_runtime_events
 from runtime_health import health_inventory
 from runtime_metrics import increment, snapshot as runtime_metrics_snapshot
@@ -167,7 +170,14 @@ def _inventory(config):
     public_ipv4_observation=observe_public_ipv4()
     network["public_ipv4_observation"]=public_ipv4_observation
     network["geo_location_observation"]=observe_host_geolocation(public_ipv4_observation)
-    payload={"agent_id":config["agent_id"],"hostname":socket.gethostname(),"os":platform.system().lower(),"architecture":platform.machine(),"capivara_version":installed_version,"address":config.get("advertise_address"),"fingerprint":config["fingerprint"],"host_identity":_host_identity(),"capabilities":detect_capabilities(),"cpu":{"logical_cores":os.cpu_count(),"machine":platform.machine()},"ram_total_bytes":_memory_total_bytes(),"storage":{"root_total_bytes":disk.total,"root_free_bytes":disk.free},"network":network,"instances":instance_inventory(config),"instance_reconciliation":reconciliation_inventory(config),"instance_runtime_health":health_inventory(config),"instance_telemetry":collect_instance_telemetry(config),"instance_console_state":console_state(config),"instance_runtime_metrics":runtime_metrics_snapshot(queue_depth=_queue_depth()),"runtime_events":read_runtime_events(STATE_DIR,limit=int(config.get("event_batch_size",200))),"configuration_state":configuration_state(),"content_state":content_state(),"content_cache_inventory":content_cache_inventory(),"content_update_inventory":content_update_inventory(),"backup_state":backup_state(),"broadcast_state":broadcast_state(),"heartbeat_interval_seconds":int(config.get("heartbeat_interval_seconds",DEFAULT_HEARTBEAT_SECONDS)),"degraded_after_seconds":int(config.get("degraded_after_seconds",60)),"offline_after_seconds":int(config.get("offline_after_seconds",120))}
+    checkpoint_version=getattr(_backup_runtime,"CHECKPOINT_RETENTION_VERSION",0)
+    checkpoint_version=checkpoint_version if type(checkpoint_version) is int else 0
+    payload={"agent_id":config["agent_id"],"hostname":socket.gethostname(),"os":platform.system().lower(),"architecture":platform.machine(),"capivara_version":installed_version,"address":config.get("advertise_address"),"fingerprint":config["fingerprint"],"host_identity":_host_identity(),"capabilities":detect_capabilities(),"cpu":{"logical_cores":os.cpu_count(),"machine":platform.machine()},"ram_total_bytes":_memory_total_bytes(),"storage":{"root_total_bytes":disk.total,"root_free_bytes":disk.free},"network":network,"instances":instance_inventory(config),"instance_reconciliation":reconciliation_inventory(config),"instance_runtime_health":health_inventory(config),"instance_telemetry":collect_instance_telemetry(config),"instance_console_state":console_state(config),"instance_runtime_metrics":runtime_metrics_snapshot(queue_depth=_queue_depth()),"runtime_events":read_runtime_events(STATE_DIR,limit=int(config.get("event_batch_size",200))),"configuration_state":configuration_state(),"content_state":content_state(),"content_cache_inventory":content_cache_inventory(),"content_update_inventory":content_update_inventory(),"backup_state":backup_state(),"backup_checkpoint_retention_version":checkpoint_version,"broadcast_state":broadcast_state(),"heartbeat_interval_seconds":int(config.get("heartbeat_interval_seconds",DEFAULT_HEARTBEAT_SECONDS)),"degraded_after_seconds":int(config.get("degraded_after_seconds",60)),"offline_after_seconds":int(config.get("offline_after_seconds",120))}
+    payload["permission_integrity"] = periodic_permission_report(
+        str(config["agent_id"]), owned_instances=(
+            item["instance_id"] for item in payload["instances"] if item.get("instance_id")
+        ),
+    )
     if os.environ.get("DSM928_COMPAT_DIAGNOSTIC") == "1":
         # Bounded optional, authenticated heartbeat metadata only.
         # The Controller might be older and safely ignore this field.
@@ -312,11 +322,27 @@ def observe_remote_fence_readonly(config):
     return verify_fence_receipt(evidence, response.get("no_drain_fence_receipt"))
 
 
+# An acknowledged command can be replayed until the Controller commits its
+# report. Keep the same observation for each resend.
+_permission_audit_result = None
+
+
 def heartbeat(config):
-    global _SERVERPACK_OBSERVATION_PENDING, _SERVERPACK_LAST_SCANNED
+    global _SERVERPACK_OBSERVATION_PENDING, _SERVERPACK_LAST_SCANNED, _permission_audit_result
     base=str(config["controller_url"]).rstrip("/")
     payload=_inventory(config)
+    if _permission_audit_result and _permission_audit_result[0] == config["agent_id"]:
+        payload["permission_audit_id"] = _permission_audit_result[1]
+        payload["permission_integrity"] = _permission_audit_result[2]
     result=_post(base+"/api/agent/heartbeat",payload,headers={"X-Capivara-Agent-Credential":str(config["credential_id"]),"X-Capivara-Agent-Secret":str(config["credential_secret"]),"X-Capivara-Agent-Fingerprint":str(config["fingerprint"])})
+    audit = result.get("permission_audit")
+    if (isinstance(audit, dict) and audit.get("action") in {"audit", "preview", "apply"}
+            and audit.get("agent_id") == config["agent_id"]
+            and isinstance(audit.get("id"), str) and len(audit["id"]) == 36):
+        if not _permission_audit_result or _permission_audit_result[:2] != (config["agent_id"], audit["id"]):
+            _permission_audit_result = (config["agent_id"], audit["id"], execute_permission_command(audit, lambda instance: _owned(config, instance)))
+    else:
+        _permission_audit_result = None
     if "no_drain_compatibility_probe" in payload:
         # Never start, stop, restart, drain or update games based on this result.
         result["no_drain_wire_diagnostic"] = verify_no_drain_offer(
@@ -364,8 +390,6 @@ def heartbeat(config):
     if isinstance(commands,list):apply_configuration_commands([item for item in commands if isinstance(item,dict)])
     commands=result.get("content_commands")
     if isinstance(commands,list):apply_content_commands(config,[item for item in commands if isinstance(item,dict)])
-    commands=result.get("backup_commands")
-    if isinstance(commands,list):apply_backup_commands(config,[item for item in commands if isinstance(item,dict)])
     commands=result.get("broadcast_commands")
     if isinstance(commands,list):apply_broadcast_commands(config,[item for item in commands if isinstance(item,dict)])
     synchronous_result_ready=False
@@ -452,6 +476,10 @@ def heartbeat(config):
                     and str(state.get("status") or "").lower() in {"completed", "failed"}
                 ):
                     result.pop(command_key, None)
+    # An archive can take longer than a native maintenance window. Flush
+    # lifecycle acknowledgements before starting synchronous backup work.
+    commands=result.get("backup_commands")
+    if isinstance(commands,list):apply_backup_commands(config,[item for item in commands if isinstance(item,dict)])
     return result
 
 

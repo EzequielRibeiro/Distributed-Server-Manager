@@ -81,7 +81,7 @@ class V208DatabaseAndAdminCliRegressionTest(unittest.TestCase):
 
         self.assertIn("process_guard_assert_target_database_compatible", guard)
         self.assertIn('manager="${target_root}/database/manager.py"', guard)
-        self.assertIn('python3 "${manager}" --root "${install_root}" check', guard)
+        self.assertIn('python3 -B "${manager}" --root "${install_root}" check', guard)
 
         gate_start = guard.index("process_guard_pre_update()")
         database_gate = guard.index(

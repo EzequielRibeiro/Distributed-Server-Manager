@@ -205,14 +205,9 @@ def main() -> int:
             ):
                 raise AssertionError("evidence action CHECK is not installed")
 
-            # Prove that the latest registered post-baseline upgrade can be replayed
-            # against the real server flavor. Remove only the latest ledger row and
-            # prove that the additive upgrade can be replayed idempotently.
-            latest = UPGRADES[-1]
-            if latest.version != 23:
-                raise AssertionError("expected v23 outbox repair")
+            # Reproduce the v22 ledger and replay outbox repair and retention.
             cursor.execute("DROP TABLE notification_outbox")
-            cursor.execute("DELETE FROM baseline_upgrades WHERE version=%s", (latest.version,))
+            cursor.execute("DELETE FROM baseline_upgrades WHERE version>=23")
             connection.commit()
 
             marker = rows(cursor, "SELECT checksum FROM schema_baseline LIMIT 1")[0]
@@ -222,8 +217,8 @@ def main() -> int:
                 installed_checksum=str(marker["checksum"]),
             )
             connection.commit()
-            if completed != [latest.version]:
-                raise AssertionError(f"expected replay of upgrade {latest.version}, got {completed}")
+            if completed != [23, 24]:
+                raise AssertionError(f"expected replay of upgrades 23 and 24, got {completed}")
 
             restored_ledger = rows(
                 cursor,

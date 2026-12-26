@@ -7,6 +7,7 @@ restored. It never treats a committed migration as a rollback candidate.
 from __future__ import annotations
 
 import sys
+import re
 from pathlib import Path
 from typing import Any
 
@@ -146,6 +147,9 @@ def recover_minecraft_serverpack_migration(
             "pre_swap_only":bool(filesystem.get("pre_swap_only")),
             "original_loader_version":filesystem.get("original_loader_version"),
         }
+        cleanup_digest = filesystem.get("cleanup_journal_sha256")
+        if isinstance(cleanup_digest, str) and re.fullmatch(r"[0-9a-f]{64}", cleanup_digest):
+            updated["recovery"]["cleanup_journal_sha256"] = cleanup_digest
         updated.pop("error",None)
         _atomic(_path(iid),updated)
         return {"status":"recovered","filesystem":filesystem,"operation":updated}

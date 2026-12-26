@@ -143,7 +143,7 @@ def _handoff_witness(inventory, *, list_units=None, inspect=None):
 def preflight(installed: Path, target: Path, *, list_units=None, inspect=None,
               controller_contract=None, agent_contract=None, supervisor_pinned=False,
               supervisor_versions_dir=None, supervisor_expected_sha256=None,
-              expected_active_units=None):
+              expected_active_units=None, expected_game_witness=None):
     """Report *current updater* behavior, not a hypothetical permission to update."""
     state = {"kind": "CapivaraDSMNoDrainPreflight", "schema_version": 1,
              "mode": "read_only", "live_no_drain_authorized": False,
@@ -162,6 +162,9 @@ def preflight(installed: Path, target: Path, *, list_units=None, inspect=None,
         # Both inventory and process witnesses must still agree when entering
         # a future transaction. A single initial sample is insufficient.
         witness = _handoff_witness(units, list_units=list_units, inspect=inspect)
+        if expected_game_witness is not None and witness.get("original_units") != expected_game_witness:
+            witness["blockers"].append("provisioned_game_process_identity_changed")
+            witness["verified_for_disposable_rehearsal"] = False
         state["handoff_witness"] = witness
         state["no_drain_handoff_witness_verified"] = witness["verified_for_disposable_rehearsal"]
         state["no_drain_operational_coverage_verified"] = (

@@ -326,6 +326,25 @@ def _retain_agent_operations(stack: ExitStack, runtime_dir: Path,
         raise LocalScopeLeaseBlocked("agent_operation_lock_unavailable") from exc
 
 
+def _acquire_controller_locks(ordered, acquired, *, deadline):
+    while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise LocalScopeLeaseBlocked("local_admission_wait_deadline")
+        try:
+            for path, uid in ordered:
+                fd = _open_existing_lock(path, owner_uid=uid)
+                acquired.append(fd)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            while acquired:
+                os.close(acquired.pop())
+            if deadline is None or time.monotonic() >= deadline:
+                raise LocalScopeLeaseBlocked("controller_or_worker_operation_in_flight") from exc
+            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+        else:
+            return
+
+
 @contextmanager
 def retain_local_scopes(*, transaction_id: str, release_sha256: str,
                         expected_controller_uid: int,
@@ -342,7 +361,8 @@ def retain_local_scopes(*, transaction_id: str, release_sha256: str,
                         prepare_fresh_installed: bool = False,
                         expected_installed_agent_ids: list[str] | None = None,
                         shared_lease_window: tuple[int, int] | None = None,
-                        before_prepare: Callable[[], None] | None = None) -> Iterator[dict]:
+                        before_prepare: Callable[[], None] | None = None,
+                        after_prepare: Callable[[], None] | None = None) -> Iterator[dict]:
     """Acquire and RETAIN all known local locks until exiting this context.
 
     Real paths require root and independently reviewed inventory/lease for
@@ -387,6 +407,8 @@ def retain_local_scopes(*, transaction_id: str, release_sha256: str,
     fresh = prepare_fresh_fixture or prepare_fresh_installed
     if before_prepare is not None and (not fresh or not callable(before_prepare)):
         raise LocalScopeLeaseBlocked("invalid_preparation_guard")
+    if after_prepare is not None and not callable(after_prepare):
+        raise LocalScopeLeaseBlocked("invalid_after_prepare_callback")
     if expected_fixture_agent_ids is not None:
         if (not prepare_fresh_fixture or type(expected_fixture_agent_ids) is not list
                 or not 1 <= len(expected_fixture_agent_ids) <= 64
@@ -456,9 +478,8 @@ def retain_local_scopes(*, transaction_id: str, release_sha256: str,
             finally:
                 sys.path.remove(runtime)
             agent_locks.enter_context(exclusive_update_admission(provision=False))
-        # Installed scopes reserve HTTP admission before waiting for current
-        # holders. Fixtures retain their original nonblocking contract.
-        # No hold or positive evidence is created until ALL locks are held.
+        # Retry the whole lock set so a worker can finish through HTTP
+        # while another lock is contested. No hold is written during retries.
         deadline = time.monotonic()
         if root is None:
             budget = 45.0
@@ -472,24 +493,8 @@ def retain_local_scopes(*, transaction_id: str, release_sha256: str,
         )
         if root is None:
             ordered = ((CONTROLLER_ADMISSION_LOCK, expected_controller_uid), *ordered)
-        for path, uid in ordered:
-            fd = _open_existing_lock(path, owner_uid=uid)
-            try:
-                while True:
-                    try:
-                        if root is None and time.monotonic() >= deadline:
-                            raise LocalScopeLeaseBlocked("local_admission_wait_deadline")
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        break
-                    except BlockingIOError as exc:
-                        if root is not None or time.monotonic() >= deadline:
-                            raise LocalScopeLeaseBlocked("controller_or_worker_operation_in_flight") from exc
-                        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-            except BaseException:
-                os.close(fd)
-                raise
-            acquired.append(fd)
-            lock_paths.append((path, uid))
+        _acquire_controller_locks(ordered, acquired, deadline=deadline if root is None else None)
+        lock_paths.extend(ordered)
         if fresh:
             agent_checkpoint = _retain_agent_operations(
                 agent_locks, controller_lock.parent, owner=owner, installed=root is None)
@@ -501,6 +506,8 @@ def retain_local_scopes(*, transaction_id: str, release_sha256: str,
                 agent_ids=(expected_installed_agent_ids if prepare_fresh_installed
                            else expected_fixture_agent_ids),
                 shared_lease_window=shared_lease_window)
+            if after_prepare is not None:
+                after_prepare()
         elif inspect_existing_prepared:
             # Separate inspection path: an existing journal is still a
             # hard blocker for fresh apply, including in the composite bridge.
@@ -512,6 +519,8 @@ def retain_local_scopes(*, transaction_id: str, release_sha256: str,
                 sha=release_sha256, owner=owner,
                 agent_ids=expected_recovery_agent_ids, runtime_dir=runtime_dir,
                 shared_lease_window=shared_lease_window)
+            if after_prepare is not None:
+                after_prepare()
         else:
             def evidence_checkpoint():
                 _check_hold(hold, hold_path, pending_path,
@@ -1190,21 +1199,32 @@ def _check_hybrid_mutators(installed, snapshot, units, *, systemctl, identity):
         raise LocalScopeLeaseBlocked("installed_hybrid_worker_identity_changed")
 
 
-def observe_managed_mutator_coverage():
-    """Verify the installed paths; observations alone do not retain admission."""
+def _installed_mutator_baseline():
+    snapshot = Path(__file__).resolve().parent
+    loader = SourceFileLoader("dsm928_mutator_baseline_review",
+                              str(snapshot / "game-uptime-operational-release-review.py"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    review = importlib.util.module_from_spec(spec)
+    loader.exec_module(review)
+    return review.BASELINE_DIR / "payload", review.verify_installed_baseline()
+
+
+def observe_managed_mutator_coverage(*, baseline=None):
+    """Verify installed callers against the signed installed release."""
     try:
         _check_controller_topology_settled()
-        snapshot = Path(__file__).resolve().parents[1]
-        path = snapshot / "update-manager/game-uptime-live-daemon-identity.py"
+        if baseline is None:
+            baseline, _ = _installed_mutator_baseline()
+        path = Path(__file__).with_name("game-uptime-live-daemon-identity.py")
         loader = SourceFileLoader("dsm928_mutator_worker_identity", str(path))
         spec = importlib.util.spec_from_loader(loader.name, loader)
         identity = importlib.util.module_from_spec(spec)
         loader.exec_module(identity)
-        _check_hybrid_mutators(Path("/opt/dsm"), snapshot, Path("/etc/systemd/system"),
+        _check_hybrid_mutators(Path("/opt/dsm"), baseline, Path("/etc/systemd/system"),
                                systemctl=_systemd_read, identity=identity)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError,
             subprocess.SubprocessError) as exc:
-        reason = str(exc) if isinstance(exc, LocalScopeLeaseBlocked) else type(exc).__name__
+        reason = str(exc) or type(exc).__name__
         return ("installed_systemd_mutation_callers_unverified", reason)
     return ()
 
@@ -1217,18 +1237,20 @@ def retain_installed_host_scope(
     expected_worker_uid: int, recover_existing: bool = False,
     operator_reviewed: bool = False,
 ) -> Iterator[dict]:
-    """Retain the installed host fences without opening sessions to Agents."""
+    """Retain Controller and authenticated Agent fences for one transaction."""
     if (os.geteuid() != 0 or type(recover_existing) is not bool
             or operator_reviewed is not True):
         raise LocalScopeLeaseBlocked("root_reviewed_host_scope_required")
     runtime = str(_runtime_dir(True))
+    distributed_stack = ExitStack()
+    distributed = None
     sys.path.insert(0, runtime)
     try:
         from game_uptime_ssh_transport import _root_directory, _root_file, TRUST_DIR, LOCAL_ID
         from game_uptime_hold_coordinator import (
             _installed_game_snapshot, _retain_installed_game_witness,
             _check_installed_systemd_work, _terminal_decision,
-            _persist_terminal_receipt,
+            _persist_terminal_receipt, _installed_confirmation,
         )
         if (type(expected_agent_ids) is not list or not 1 <= len(expected_agent_ids) <= 64
                 or any(type(item) is not str
@@ -1247,6 +1269,33 @@ def retain_installed_host_scope(
         initial_inventory = _read_installed_controller_agents(
             expected_agent_ids, local_hybrid_agent_id,
             expected_uid=expected_controller_uid, lease_expires_at=expires_at)
+        standalone_ids = sorted(set(expected_agent_ids) - {local_hybrid_agent_id})
+        manifest_path = PENDING_PATH.parent / ("distributed-transaction-" + transaction_id + ".json")
+        manifest = {
+            "kind": "DSM928DistributedTransaction", "schema_version": 1,
+            "transaction_id": transaction_id, "release_sha256": release_sha256,
+            "issued_at": issued_at, "expires_at": expires_at,
+            "participant_agent_ids": sorted(expected_agent_ids),
+            "local_hybrid_agent_id": local_hybrid_agent_id,
+            "standalone_agent_ids": standalone_ids,
+            "live_no_drain_authorized": False,
+        }
+        _persist_terminal_receipt(manifest_path, manifest, 0,
+                                  require_existing=recover_existing)
+        prepared_path = PENDING_PATH.parent / ("distributed-prepared-" + transaction_id + ".json")
+        apply_path = PENDING_PATH.parent / ("distributed-apply-started-" + transaction_id + ".json")
+        phase_payload = {"kind": "DSM928DistributedPhase", "schema_version": 1,
+                         "transaction_id": transaction_id, "release_sha256": release_sha256,
+                         "participant_agent_ids": sorted(expected_agent_ids),
+                         "live_no_drain_authorized": False}
+        apply_started = os.path.lexists(apply_path)
+        if recover_existing and apply_started:
+            _persist_terminal_receipt(apply_path, {**phase_payload, "phase": "apply_started"}, 0,
+                                      require_existing=True)
+        elif recover_existing and not os.path.lexists(prepared_path):
+            # A partial PREPARE can be reconciled while no product mutation
+            # has started; the original participant manifest remains fixed.
+            pass
         options = dict(
             transaction_id=transaction_id, release_sha256=release_sha256,
             expected_controller_uid=expected_controller_uid,
@@ -1255,10 +1304,10 @@ def retain_installed_host_scope(
         )
         if recover_existing:
             options.update(inspect_existing_prepared=True,
-                           expected_recovery_agent_ids=[local_hybrid_agent_id])
+                           expected_recovery_agent_ids=sorted(expected_agent_ids))
         else:
             options.update(prepare_fresh_installed=True,
-                           expected_installed_agent_ids=[local_hybrid_agent_id])
+                           expected_installed_agent_ids=sorted(expected_agent_ids))
         witness_path = PENDING_PATH.parent / ("daemon-witness-" + transaction_id + ".json")
         daemon_payload = _daemon_witness_payload({
             "transaction_id": transaction_id, "release_sha256": release_sha256,
@@ -1340,9 +1389,17 @@ def retain_installed_host_scope(
         _check_controller_topology_settled()
         _check_installed_systemd_work()
         initial_games = _installed_game_snapshot()
+        baseline_reference = None
+
+        def managed_mutator_blockers():
+            nonlocal baseline_reference
+            if baseline_reference is None:
+                baseline_reference = _installed_mutator_baseline()
+            return observe_managed_mutator_coverage(baseline=baseline_reference[0])
+
         if not recover_existing:
             def before_prepare():
-                if observe_managed_mutator_coverage():
+                if managed_mutator_blockers():
                     raise LocalScopeLeaseBlocked("managed_local_mutator_coverage_unverified")
                 _check_controller_topology_settled()
                 _check_installed_systemd_work()
@@ -1354,6 +1411,39 @@ def retain_installed_host_scope(
                     raise LocalScopeLeaseBlocked("controller_inventory_changed_before_preparation")
 
             options["before_prepare"] = before_prepare
+
+        def persist_remote_ack(agent_id, ack, recovering_agent):
+            path = PENDING_PATH.parent / (
+                "distributed-ack-" + transaction_id + "-" + agent_id + ".json")
+            receipt = {"kind": "DSM928ControllerReceivedAgentAck", "schema_version": 1,
+                       "transaction_id": transaction_id,
+                       "release_sha256": release_sha256,
+                       "issued_at": issued_at, "expires_at": expires_at,
+                       "agent_id": agent_id, "recovery_scope": recovering_agent,
+                       "ack": ack, "live_no_drain_authorized": False}
+            # A lost response may leave the root Agent ACK durable while the
+            # Controller copy is absent. Re-record only the exact authenticated
+            # ACK; conflicting or malformed evidence is rejected by this writer.
+            _persist_terminal_receipt(path, receipt, 0)
+            return True
+
+        def after_prepare():
+            nonlocal distributed
+            if standalone_ids:
+                from game_uptime_ssh_transport import retain_ssh_agent_sessions
+                distributed = distributed_stack.enter_context(retain_ssh_agent_sessions(
+                    transaction_id=transaction_id, release_sha256=release_sha256,
+                    issued_at=issued_at, expires_at=expires_at,
+                    expected_agent_ids=sorted(expected_agent_ids),
+                    local_hybrid_agent_id=local_hybrid_agent_id,
+                    recover_existing=recover_existing,
+                    operator_reviewed=True,
+                    reconcile_partial=(recover_existing and not apply_started),
+                    ack_writer=persist_remote_ack))
+            _persist_terminal_receipt(prepared_path,
+                                      {**phase_payload, "phase": "prepared"}, 0)
+
+        options["after_prepare"] = after_prepare
         with retain_local_scopes(**options) as local:
             local["checkpoint"]()
             if not recover_existing:
@@ -1371,6 +1461,9 @@ def retain_installed_host_scope(
                 pending=PENDING_PATH, transaction_id=transaction_id,
                 release_sha256=release_sha256, agent_id=local_hybrid_agent_id,
                 recover_existing=recover_existing, initial=initial_games)
+            local_ack_path = PENDING_PATH.parent / (
+                "distributed-local-ack-" + transaction_id + ".json")
+            local_ack_payload = None
             def retained_fence_checkpoint():
                 # Independent of the Controller/Worker process witness.
                 # This is not an admission or a complete checkpoint.
@@ -1383,8 +1476,14 @@ def retain_installed_host_scope(
                 _check_controller_topology_settled()
                 _check_installed_systemd_work()
                 daemon_checkpoint()
-                if observe_managed_mutator_coverage():
+                if managed_mutator_blockers():
                     raise LocalScopeLeaseBlocked("managed_local_mutator_coverage_unverified")
+                _check_installed_systemd_work()
+                if distributed is not None:
+                    distributed["checkpoint"]()
+                if local_ack_payload is not None:
+                    _persist_terminal_receipt(local_ack_path, local_ack_payload, 0,
+                                              require_existing=True)
                 retained_fence_checkpoint()
             def record_observed_restart():
                 """Record a replacement under retained fences; never initiate it.
@@ -1393,6 +1492,8 @@ def retain_installed_host_scope(
                 A failed or partial replacement leaves the scope blocked.
                 """
                 nonlocal initial_inventory, recovery_evidence, original_evidence
+                if _installed_mutator_baseline() != baseline_reference:
+                    raise LocalScopeLeaseBlocked("signed_installed_baseline_changed_after_restart")
                 retained_fence_checkpoint()
                 _check_installed_systemd_work()
                 raw = _root_file(witness_path, 32768)
@@ -1443,7 +1544,7 @@ def retain_installed_host_scope(
                 """Fixed restart operation, gated by positive retained admission."""
                 if (scope_result.get("all_mutators_fenced") is not True
                         or scope_result.get("external_jobs_acked") is not True
-                        or observe_managed_mutator_coverage()):
+                        or managed_mutator_blockers()):
                     raise LocalScopeLeaseBlocked("retained_operational_guarantees_missing")
                 checkpoint()
                 if len(recovery_evidence) >= 2:
@@ -1508,6 +1609,21 @@ def retain_installed_host_scope(
                     raise LocalScopeLeaseBlocked("installed_terminal_journal_scope_mismatch")
                 decision = _terminal_decision(report.get("status"), journal_sha256)
                 checkpoint()
+                if distributed is not None:
+                    recorded = distributed["record_terminal"](
+                        decision["outcome"], decision["journal_sha256"])
+                    if recorded.get("recorded_agent_ids") != standalone_ids:
+                        raise LocalScopeLeaseBlocked("distributed_terminal_inventory_incomplete")
+                    confirmation = _installed_confirmation(
+                        {"transaction_id": transaction_id,
+                         "release_sha256": release_sha256,
+                         "issued_at": issued_at, "expires_at": expires_at,
+                         "expected_agent_ids": sorted(expected_agent_ids)},
+                        local_hybrid_agent_id, sorted(expected_agent_ids),
+                        decision["outcome"], decision["journal_sha256"])
+                    released_remote = distributed["release_installed"](confirmation)
+                    if released_remote.get("released_agent_ids") != standalone_ids:
+                        raise LocalScopeLeaseBlocked("distributed_terminal_release_incomplete")
                 result = local["release_host"](decision, checkpoint)
                 if result.get("installed_hold_released") is not True:
                     raise LocalScopeLeaseBlocked("installed_local_release_incomplete")
@@ -1518,7 +1634,34 @@ def retain_installed_host_scope(
             checkpoint()
             # checkpoint verified managed callers while every local lock is
             # retained and independently rejected queued jobs and cron work.
-            coverage = observe_managed_mutator_coverage()
+            coverage = managed_mutator_blockers()
+            if coverage:
+                raise LocalScopeLeaseBlocked("managed_local_mutator_coverage_unverified")
+            local_ack_payload = {
+                "kind": "DSM928ControllerQuiescenceAck", "schema_version": 1,
+                "transaction_id": transaction_id, "release_sha256": release_sha256,
+                "issued_at": issued_at, "expires_at": expires_at,
+                "local_hybrid_agent_id": local_hybrid_agent_id,
+                "expected_agent_ids": sorted(expected_agent_ids),
+                "controller_registry_inventory_matched": True,
+                "controller_worker_flocks_retained": True,
+                "managed_mutator_coverage_clear": True,
+                "managed_systemd_work_quiescent": True,
+                "live_no_drain_authorized": False,
+            }
+            _persist_terminal_receipt(local_ack_path, local_ack_payload, 0,
+                                      require_existing=False)
+            checkpoint()
+
+            def mark_apply_started():
+                checkpoint()
+                _persist_terminal_receipt(apply_path,
+                                          {**phase_payload, "phase": "apply_started"}, 0)
+                checkpoint()
+                return {"status": "distributed_apply_phase_durable",
+                        "transaction_id": transaction_id,
+                        "live_no_drain_authorized": False}
+
             scope_result = {"kind": "DSM928InstalledHostScope",
                    "transaction_id": transaction_id,
                    "release_sha256": release_sha256,
@@ -1528,15 +1671,22 @@ def retain_installed_host_scope(
                    "controller_registry_inventory_matched": True,
                    "known_database_job_queues_terminal": True,
                    "checkpoint": checkpoint,
-                   "managed_mutator_blockers": observe_managed_mutator_coverage,
+                   "managed_mutator_blockers": managed_mutator_blockers,
                    "finalize_terminal": finalize_terminal,
+                   "mark_apply_started": mark_apply_started,
                    "restart_control_plane": restart_control_plane,
                    "restart_receipt_count": restart_receipt_count,
-                   "all_mutators_fenced": not coverage,
-                   "external_jobs_acked": not coverage,
+                   "all_mutators_fenced": (not coverage and
+                     (distributed is None or distributed.get("remote_agents_acked") is True)),
+                   "remote_agents_acked": (distributed is None or
+                     distributed.get("remote_agents_acked") is True),
+                   "durable_transaction_acknowledgements_verified": True,
+                   "external_jobs_acked": (not coverage and
+                     (distributed is None or distributed.get("external_jobs_acked") is True)),
                    "live_no_drain_authorized": False}
             yield dict(scope_result)
             if not released:
                 checkpoint()
     finally:
+        distributed_stack.close()
         sys.path.remove(runtime)

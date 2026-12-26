@@ -74,6 +74,8 @@ CREATE TABLE IF NOT EXISTS instance_backup_policy (
     schedule_timezone {short} NOT NULL DEFAULT 'UTC',
     healthy_only {bool_col('healthy_only', True)},
     keep_single_operational {bool_col('keep_single_operational', True)},
+    retention_mode VARCHAR(16),
+    retention_changed_at {short},
     updated_at {timestamp},
     FOREIGN KEY (instance_id) REFERENCES instances(id) ON DELETE CASCADE
 );

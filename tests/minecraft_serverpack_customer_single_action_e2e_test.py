@@ -219,6 +219,7 @@ class SingleCustomerActionToAuthenticatedAckE2E(LargeRealCredentialHTTP):
                         "content_type":"modpack",
                         "metadata":{"serverpack":{"format":"official-serverpack-v1"}},
                         "migration_plan_sha256":pending["migration_plan_sha256"],
+                        "confirm_risk":True,
                     }
                     req=urllib.request.Request(
                         f"http://127.0.0.1:{server.server_port}/api/customer/instance/workspace/content/upload/migration/enqueue",

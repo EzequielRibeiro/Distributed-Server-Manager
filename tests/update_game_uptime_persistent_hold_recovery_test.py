@@ -1013,7 +1013,8 @@ class PersistentPendingHoldTests(unittest.TestCase):
             self.assertEqual(receipt["prepared_agent_ids"], complete)
             self.assertEqual(receipt["issued_at"], 1700000000)
             self.assertEqual(receipt["expires_at"], 1700000600)
-            self.assertFalse(receipt["remote_agents_acked"])
+            self.assertTrue(receipt["remote_agents_acked"])
+            self.assertTrue(receipt["external_jobs_acked"])
             self.assertFalse(receipt["live_no_drain_authorized"])
             for option in options:
                 with self.assertRaises(PrivilegedHelperFenceUnavailable):
@@ -1072,6 +1073,100 @@ class PersistentPendingHoldTests(unittest.TestCase):
             with self.assertRaises(HoldPreparationBlocked):
                 with prepare_standalone_agent_scope(**option):
                     self.fail("durable interrupted Agent transaction replayed")
+
+        # Essential partial-PREPARE scenario: Agent A reaches durable hold,
+        # then Agent B's authenticated channel disappears. Recovery must
+        # retain A and safely prepare the previously absent B in the original
+        # transaction scope; it cannot shrink inventory or invent an ACK.
+        partial_tx = "2" * 32
+        partial_ids = ["agent-A", "agent-B"]
+        partial_options = []
+        partial_root = self.run / "partial-distributed"
+        partial_root.mkdir(mode=0o700)
+        partial_root.chmod(0o700)
+        for index, agent_id in enumerate(partial_ids):
+            root = partial_root / str(index)
+            root.mkdir(mode=0o755)
+            root.chmod(0o755)
+            runtime, state = root / "run", root / "state"
+            runtime.mkdir(mode=0o755); runtime.chmod(0o755)
+            state.mkdir(mode=0o755); state.chmod(0o755)
+            priv, final = runtime / "agent-privileged-operations.lock", runtime / "agent-finalization-operations.lock"
+            provision_privileged_helper_lock(path=priv, trusted_uid=self.uid)
+            provision_finalization_lock(path=final, trusted_uid=self.uid, group_gid=agent_gid)
+            partial_options.append(dict(
+                transaction_id=partial_tx, release_sha256="f"*64,
+                issued_at=1700000000, expires_at=1700000600,
+                expected_agent_ids=partial_ids, local_agent_id=agent_id,
+                hold_path=runtime/"hold.json", journal_path=state/"no-drain-pending.json",
+                privileged_lock_path=priv, finalization_lock_path=final,
+                trusted_uid=self.uid, fixture_root=root, fixture_group_gid=agent_gid,
+                now=1700000010))
+        partial_failures = []
+        partial_channels = {}
+        for option in partial_options:
+            @contextmanager
+            def opened(option=option):
+                client, server = socket.socketpair()
+                def serve_partial():
+                    try:
+                        def factory(**shared):
+                            return prepare_standalone_agent_scope(**{**option, **shared})
+                        serve_prepared_agent_session(server.fileno(), server.fileno(),
+                            local_agent_id=option["local_agent_id"], scope_factory=factory,
+                            now=lambda: 1700000010,
+                            state_inspector=lambda scope, agent, **kw:
+                                __import__("game_uptime_hold_coordinator")._inspect_standalone_prepare_scope(
+                                    scope, agent, hold_path=option["hold_path"],
+                                    pending_path=option["journal_path"],
+                                    trusted_uid=self.uid, **kw))
+                    except Exception as exc:
+                        partial_failures.append(exc)
+                    finally:
+                        server.close()
+                thread = threading.Thread(target=serve_partial, daemon=True)
+                thread.start()
+                try:
+                    yield client.fileno(), client.fileno()
+                finally:
+                    client.close(); thread.join(timeout=5)
+                    self.assertFalse(thread.is_alive())
+            partial_channels[option["local_agent_id"]] = opened
+        healthy_b = partial_channels["agent-B"]
+        @contextmanager
+        def disconnect_b():
+            client, server = socket.socketpair()
+            server.close()
+            try:
+                yield client.fileno(), client.fileno()
+            finally:
+                client.close()
+        partial_channels["agent-B"] = disconnect_b
+        partial_scope = dict(transaction_id=partial_tx, release_sha256="f"*64,
+            issued_at=1700000000, expires_at=1700000600,
+            expected_agent_ids=partial_ids, session_openers=partial_channels,
+            now=lambda: 1700000010, ack_writer=lambda *_: True)
+        with self.assertRaises(HoldPreparationBlocked):
+            with retain_distributed_agent_sessions(**partial_scope):
+                self.fail("partial PREPARE unexpectedly completed")
+        self.assertTrue(partial_options[0]["journal_path"].exists())
+        self.assertFalse(partial_options[1]["journal_path"].exists())
+        # Model coordinator interruption between the Agent's durable hold and
+        # durable ACK: recovery must revalidate under locks before recreating it.
+        partial_ack = partial_options[0]["journal_path"].parent / (
+            "quiescence-ack-" + partial_tx + ".json")
+        partial_ack.unlink()
+        partial_failures.clear()  # the first host's EOF is the injected interruption
+        partial_channels["agent-B"] = healthy_b
+        with retain_distributed_agent_sessions(**partial_scope, recover_existing=True,
+                operator_reviewed=True, reconcile_partial=True) as reconciled:
+            self.assertEqual(reconciled["participant_recovery_modes"],
+                             {"agent-A": True, "agent-B": False})
+            self.assertTrue(reconciled["remote_agents_acked"])
+            reconciled["checkpoint"]()
+        self.assertTrue(all(option["journal_path"].exists() for option in partial_options))
+        self.assertTrue(partial_ack.is_file())
+        self.assertEqual(partial_failures, [])
 
         # The observer must still reject a changed journal inside both EXs.
         with self.assertRaisesRegex(

@@ -42,7 +42,7 @@ unset DSM_LINK || true
 export SYSTEMD_DIR="${TEST_ROOT}/systemd"
 export DSM_SERVICE_USER="root"
 export DSM_SERVICE_GROUP="root"
-export DSM_NODE_ROLE="controller"
+export DSM_NODE_ROLE="${DSM_INSTALL_SMOKE_ROLE:-controller}"
 export DSM_INSTALL_STEAMCMD="0"
 export DSM_INSTALL_SYSTEMD="0"
 export DSM_NON_INTERACTIVE="1"
@@ -52,7 +52,36 @@ then
     export DSM_DATABASE="${DSM_DATABASE:-${DSM_ROOT}/data/capivara.db}"
 fi
 
+if [[ "${DSM_NODE_ROLE}" == hybrid ]]
+then
+    export SYSTEMD_DIR="${TEST_ROOT}/etc/systemd/system"
+    export DSM_INSTALL_SYSTEMD=1
+    systemctl show-environment >/dev/null
+    # Register real unit files and enablement links under the fresh test root.
+    systemctl()
+    {
+        case "$1" in
+            enable) command systemctl --root="${TEST_ROOT}" "$@" ;;
+            daemon-reload) return 0 ;;
+            *) command systemctl "$@" ;;
+        esac
+    }
+    export TEST_ROOT
+    export -f systemctl
+fi
+
 bash "${SOURCE_ROOT}/install.sh" "${INSTALL_ARGS[@]}"
+
+if [[ "${DSM_NODE_ROLE}" == hybrid ]]
+then
+    for unit in dsm-dashboard.service dsm-dashboard-worker.service dsm-alert-engine.service
+    do
+        [[ -f "${SYSTEMD_DIR}/${unit}" ]]
+        systemctl --root="${TEST_ROOT}" is-enabled --quiet "${unit}"
+    done
+    [[ ! -e "${SYSTEMD_DIR}/dsm-monitor.service" ]]
+    [[ ! -e "${SYSTEMD_DIR}/dsm-scheduler.service" ]]
+fi
 
 [[ -x "${DSM_ROOT}/bin/cap" ]]
 [[ ! -e "${DSM_ROOT}/bin/dsm" ]]
@@ -77,13 +106,13 @@ fi
 python3 "${DSM_ROOT}/database/registry.py" \
     --root "${DSM_ROOT}" bootstrap-status \
     | python3 -c '
-import json,sys
+import json,os,sys
 payload=json.load(sys.stdin)
 assert payload["controllers"] == 1, payload
-assert payload["agents"] == 0, payload
+assert payload["agents"] == int(os.environ["DSM_NODE_ROLE"] == "hybrid"), payload
 '
 
-grep -q '^DSM_NODE_ROLE="controller"$' "${DSM_ROOT}/config/agent.conf"
+grep -Fxq "DSM_NODE_ROLE=\"${DSM_NODE_ROLE}\"" "${DSM_ROOT}/config/agent.conf"
 grep -q '^DSM_NODE_ID="' "${DSM_ROOT}/config/agent.conf"
 
 password_file="${TEST_ROOT}/admin-password"
@@ -115,6 +144,12 @@ then
         SYSTEMD_UNIT_PATH="${SYSTEMD_DIR}:/usr/lib/systemd/system:/lib/systemd/system" \
             systemd-analyze verify "${systemd_units[@]}"
     fi
+fi
+
+if [[ "${DSM_NODE_ROLE}" == hybrid ]]
+then
+    echo "Clean Hybrid installation and systemd validation passed."
+    exit 0
 fi
 
 export DASHBOARD_HOST="127.0.0.1"

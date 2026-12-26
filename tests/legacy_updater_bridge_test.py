@@ -24,7 +24,15 @@ def main() -> None:
         run("bash", str(BUILDER), "HEAD", str(dist))
         version = (ROOT / "version").read_text(encoding="utf-8").strip()
         archive = dist / f"capivara-dsm-{version}.tar.gz"
-        run("python3", str(PATCHER), str(archive))
+        with tarfile.open(archive, "r:gz") as package:
+            directory_modes = {member.name: member.mode for member in package if member.isdir()}
+        assert directory_modes[f"capivara-dsm-{version}/dashboard"] == 0o755
+        subprocess.run(
+            ["python3", str(PATCHER), str(archive)], cwd=ROOT, check=True, umask=0o077
+        )
+        with tarfile.open(archive, "r:gz") as package:
+            assert {member.name: member.mode for member in package if member.isdir()} == directory_modes
+
 
         checksum = archive.with_name(archive.name + ".sha256")
         checksum_hash, checksum_name = checksum.read_text(encoding="utf-8").split()
