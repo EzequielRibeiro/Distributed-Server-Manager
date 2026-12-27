@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import stat
 
-from dayz_log_retention import _DIR_FLAGS, _MAX_ENTRIES, _kind, plan_dayz_logs
+from dayz_log_retention import _DIR_FLAGS, _ROOT_FLAGS, _MAX_ENTRIES, _kind, plan_dayz_logs
 
 _EXTENSIONS = {".log", ".rpt", ".adm", ".mdmp"}
 _LOG_SWITCHES = {"-dologs", "-adminlog", "-netlog", "-freezecheck", "-scriptdebug",
@@ -49,7 +49,7 @@ def summarize_log_generation(instance_root, *, now_ns, startup_args=()):
     scanned = 0
     unmatched = 0
     skipped = 0
-    root_fd = os.open(Path(instance_root), _DIR_FLAGS)
+    root_fd = os.open(Path(instance_root), _ROOT_FLAGS)
     try:
         profiles_fd = os.open("profiles", _DIR_FLAGS, dir_fd=root_fd)
         try:

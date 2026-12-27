@@ -1,5 +1,8 @@
 """Read-only remote proposal/receipt contract, no production privileges."""
 import sys
+import os
+import stat
+import time
 from pathlib import Path
 from unittest.mock import Mock
 import pytest
@@ -9,6 +12,7 @@ sys.path[:0] = [str(ROOT / "dashboard"), str(ROOT / "agents/linux/runtime")]
 try:
     from admin_dayz_log_policy import prepare_proposal, queue_remote_preview, remote_preview_status
     from dayz_log_remote_preview import remote_preview
+    from dayz_log_diagnostics import summarize_log_generation, preview_retention
 finally:
     del sys.path[:2]
 
@@ -58,6 +62,56 @@ def test_remote_roundtrip_preserves_game_files(tmp_path):
     report["execution_authorized"] = True
     with pytest.raises(ValueError):
         remote_preview_status(user=ADMIN, repo=repo, operations=operations, instance_id=ID, operation_id=OID)
+
+
+def test_remote_preview_traverses_search_only_root_without_granting_access(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("requires unprivileged Agent semantics")
+    root, record, repo, body, operations = fixture(tmp_path)
+    profiles = root / "profiles"
+    root_mode = stat.S_IMODE(root.stat().st_mode)
+    profiles_mode = stat.S_IMODE(profiles.stat().st_mode)
+    before = {p.name: (p.stat().st_ino, p.stat().st_mode, p.stat().st_ctime_ns, p.read_bytes())
+              for p in profiles.iterdir()}
+    queue_remote_preview(user=ADMIN, repo=repo, operations=operations, instance_id=ID, payload=body)
+    command = operations.enqueue.call_args.kwargs
+    # Reproduce a 0710 root as the CI user: search is allowed, listing is not.
+    root.chmod(0o110)
+    try:
+        with pytest.raises(PermissionError):
+            os.listdir(root)
+        report = remote_preview({"agent_id": AGENT}, record, ID, command)
+        assert report["execution_authorized"] is False
+        assert report["retention"]["candidate_count"] == 0
+        assert report["retention"]["candidate_bytes"] == 0
+        assert report["retention"]["protected_by_reason"]["investigation_hold"]["count"] == 1
+        assert report["retention"]["protected_by_reason"]["administrative_log_protected"]["count"] == 1
+        summary = summarize_log_generation(root, now_ns=time.time_ns())
+        assert summary["scanned_entries"] == len(before)
+        assert summary["closure_proven"] is False
+        assert stat.S_IMODE(root.stat().st_mode) == 0o110
+        assert stat.S_IMODE(profiles.stat().st_mode) == profiles_mode
+        assert before == {p.name: (p.stat().st_ino, p.stat().st_mode, p.stat().st_ctime_ns, p.read_bytes())
+                          for p in profiles.iterdir()}
+        # The descriptor must not bypass missing read permission on profiles.
+        profiles.chmod(0o110)
+        with pytest.raises(RuntimeError, match="profiles unavailable"):
+            remote_preview({"agent_id": AGENT}, record, ID, command)
+        with pytest.raises(PermissionError):
+            summarize_log_generation(root, now_ns=time.time_ns())
+    finally:
+        profiles.chmod(profiles_mode)
+        root.chmod(root_mode)
+
+
+def test_metadata_observation_rejects_symlink_instance_root(tmp_path):
+    root, *_ = fixture(tmp_path)
+    linked = tmp_path / "linked"
+    linked.symlink_to(root, target_is_directory=True)
+    with pytest.raises(OSError):
+        summarize_log_generation(linked, now_ns=time.time_ns())
+    with pytest.raises(OSError):
+        preview_retention(linked, now_ns=time.time_ns())
 
 
 @pytest.mark.parametrize("role", ["customer", "controller", "operator"])
