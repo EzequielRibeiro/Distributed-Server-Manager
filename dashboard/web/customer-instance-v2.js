@@ -71,7 +71,7 @@ window.CapivaraCustomerInstanceOverview=overview;window.CapivaraInstanceDayz?.co
       }
     }).catch(()=>{});
   }
-  const storageTelemetry=overview.telemetry||{};const breakdown=$("storage-breakdown"),customerStorage=$("customer-storage-label");if(breakdown){breakdown.textContent=storage.accounting_status==="ok"?`Instância: ${fmtBytes(storage.instance_used_bytes)} · Staging: ${fmtBytes(storageTelemetry.managed_staging_bytes)} · Recuperação temporária: ${fmtBytes(storageTelemetry.temporary_recovery_bytes)} · Total físico: ${fmtBytes(storageTelemetry.storage_used_bytes)} · Backups existentes: ${fmtBytes(storage.backup_used_bytes)} (${storage.backup_files??0} arquivos; ${storage.manifest_only_files??0} apenas com manifesto; ${storage.invalid_files??0} inválidos). Backups ficam fora da cota.`:"Inventário de backups indisponível."}if(customerStorage){const c=overview.customer_storage;customerStorage.textContent=!c?"":c.status==="ok"?`Cliente (todas as instâncias): ${fmtBytes(c.total_used_bytes)} · Instâncias ${fmtBytes(c.instance_used_bytes)} · Backups ${fmtBytes(c.backup_used_bytes)}.`:"Consumo consolidado do cliente indisponível até todos os Agents reportarem.";};const pr=overview.provision,persistedStatus=String(inst.persisted_status||"").toLowerCase(),retryablePersisted=["failed","pending_steam_auth"].includes(persistedStatus)&&!running,runtimeFailed=runtimeState==="failed",retryAllowed=can("instance.provision.retry"),showProvision=!!pr||(retryablePersisted&&retryAllowed);$("provision").classList.toggle("hidden",!showProvision);const retryActions=$("provision-failed-actions");if(retryActions)retryActions.classList.add("hidden");if(pr){const provisionStatus=String(pr.status||"").toLowerCase();const progress=Math.min(100,Number(pr.progress||0));const building=["queued","delivered","running","provisioning","installing"].includes(provisionStatus);const retryable=provisionStatus==="failed"||provisionStatus==="pending_steam_auth";const historicalFailedWhileRunning=running&&provisionStatus==="failed";$("provision").classList.toggle("building",building);$("provision").classList.toggle("error",(retryable&&!historicalFailedWhileRunning)||runtimeFailed);$("provision-builder")?.classList.toggle("hidden",!building);$("provision-bar")?.classList.toggle("hidden",building||historicalFailedWhileRunning);const currentVerified=pr.current_runtime_diagnosis==="running_verified_installation_history_unresolved"&&running;$("provision-text").textContent=historicalFailedWhileRunning?(String(inst.game_id||"").toLowerCase()==="minecraft"?"Servidor online. A última tentativa de atualização falhou e permanece no histórico; não é necessário reinstalar a instância.":"Servidor online. A última tentativa de instalação falhou e permanece no histórico; não é necessário reinstalar a instância."):currentVerified?"Servidor em execução e NeoForge verificado. O registro de instalação em 99% é histórico e aguarda validação; nenhuma reinstalação foi realizada.":building?`${pr.message||pr.stage||"Preparando instalação"} · Construindo servidor…`:`${pr.message||pr.stage||"Instalação"} · ${progress}%`;if(!building)$("provision-bar").value=progress;if(retryActions&&(retryable||retryablePersisted)&&retryAllowed&&!historicalFailedWhileRunning)retryActions.classList.remove("hidden")}else if(retryablePersisted&&retryAllowed){$("provision-text").textContent="A instância falhou ao iniciar. É possível reconstruir a instalação com a seleção atual.";$("provision-builder")?.classList.add("hidden");$("provision-bar")?.classList.remove("hidden");$("provision-bar").value=100;$("provision").classList.add("error");if(retryActions)retryActions.classList.remove("hidden")};$("console-command-wrap").classList.toggle("hidden",!(can("console.execute")&&overview?.console?.supported));const startupFields=overview?.runtime_capabilities?.startup_parameters||{},settingFields=overview?.runtime_capabilities?.server_settings?.fields||{};$("startup-tab")?.classList.toggle("hidden",!can("startup.read")||!Object.keys(startupFields).length);$("settings-tab")?.classList.toggle("hidden",!can("settings.read")||!Object.keys(settingFields).length);$("minecraft-version-tab")?.classList.toggle("hidden",String(inst.game_id||"").toLowerCase()!=="minecraft"||!can("instance.update"));const contentProviders=overview?.runtime_capabilities?.providers||{},runtimeContentSupported=Object.values(contentProviders).some(values=>Array.isArray(values)&&values.length);$("content-tab").classList.toggle("hidden",!can("content.read")||(!(overview.content_sections||[]).length&&!runtimeContentSupported));$("team-tab").classList.toggle("hidden",!can("team.read"));$("upgrade-tab").classList.toggle("hidden",!can("contract.read"));const provisionBlocksControls=!!pr&&["queued","delivered","running","provisioning","installing"].includes(String(pr.status||"").toLowerCase());$("start").disabled=!can("instance.start")||provisionBlocksControls||!startable||busy;$("stop").disabled=!can("instance.stop")||provisionBlocksControls||!running||busy;$("restart").disabled=!can("instance.restart")||provisionBlocksControls||!running||busy;await loadTelemetry()}
+  const storageTelemetry=overview.telemetry||{};const breakdown=$("storage-breakdown"),customerStorage=$("customer-storage-label");if(breakdown){breakdown.textContent=storage.accounting_status==="ok"?`Instância: ${fmtBytes(storage.instance_used_bytes)} · Staging: ${fmtBytes(storageTelemetry.managed_staging_bytes)} · Recuperação temporária: ${fmtBytes(storageTelemetry.temporary_recovery_bytes)} · Total físico: ${fmtBytes(storageTelemetry.storage_used_bytes)} · Backups existentes: ${fmtBytes(storage.backup_used_bytes)} (${storage.backup_files??0} arquivos; ${storage.manifest_only_files??0} apenas com manifesto; ${storage.invalid_files??0} inválidos). Backups ficam fora da cota.`:"Inventário de backups indisponível."}if(customerStorage){const c=overview.customer_storage;customerStorage.textContent=!c?"":c.status==="ok"?`Cliente (todas as instâncias): ${fmtBytes(c.total_used_bytes)} · Instâncias ${fmtBytes(c.instance_used_bytes)} · Backups ${fmtBytes(c.backup_used_bytes)}.`:"Consumo consolidado do cliente indisponível até todos os Agents reportarem.";};const pr=overview.provision,persistedStatus=String(inst.persisted_status||"").toLowerCase(),retryablePersisted=["failed","pending_steam_auth"].includes(persistedStatus)&&!running,runtimeFailed=runtimeState==="failed",retryAllowed=can("instance.provision.retry"),showProvision=!!pr||(retryablePersisted&&retryAllowed);$("provision").classList.toggle("hidden",!showProvision);const retryActions=$("provision-failed-actions");if(retryActions)retryActions.classList.add("hidden");if(pr){const provisionStatus=String(pr.status||"").toLowerCase();const progress=Math.min(100,Number(pr.progress||0));const building=["queued","delivered","running","provisioning","installing"].includes(provisionStatus);const retryable=provisionStatus==="failed"||provisionStatus==="pending_steam_auth";const historicalFailedWhileRunning=running&&provisionStatus==="failed";$("provision").classList.toggle("building",building);$("provision").classList.toggle("error",(retryable&&!historicalFailedWhileRunning)||runtimeFailed);$("provision-builder")?.classList.toggle("hidden",!building);$("provision-bar")?.classList.toggle("hidden",building||historicalFailedWhileRunning);const currentVerified=pr.current_runtime_diagnosis==="running_verified_installation_history_unresolved"&&running;$("provision-text").textContent=historicalFailedWhileRunning?(String(inst.game_id||"").toLowerCase()==="minecraft"?"Servidor online. A última tentativa de atualização falhou e permanece no histórico; não é necessário reinstalar a instância.":"Servidor online. A última tentativa de instalação falhou e permanece no histórico; não é necessário reinstalar a instância."):currentVerified?"Servidor em execução e NeoForge verificado. O registro de instalação em 99% é histórico e aguarda validação; nenhuma reinstalação foi realizada.":building?`${pr.message||pr.stage||"Preparando instalação"} · Construindo servidor…`:`${pr.message||pr.stage||"Instalação"} · ${progress}%`;if(!building)$("provision-bar").value=progress;if(retryActions&&(retryable||retryablePersisted)&&retryAllowed&&!historicalFailedWhileRunning)retryActions.classList.remove("hidden")}else if(retryablePersisted&&retryAllowed){$("provision-text").textContent="A instância falhou ao iniciar. É possível reconstruir a instalação com a seleção atual.";$("provision-builder")?.classList.add("hidden");$("provision-bar")?.classList.remove("hidden");$("provision-bar").value=100;$("provision").classList.add("error");if(retryActions)retryActions.classList.remove("hidden")};$("console-command-wrap").classList.toggle("hidden",!(can("console.execute")&&overview?.console?.supported));const startupFields=overview?.runtime_capabilities?.startup_parameters||{},settingFields=overview?.runtime_capabilities?.server_settings?.fields||{};$("startup-tab")?.classList.toggle("hidden",!can("startup.read")||!Object.keys(startupFields).length);$("settings-tab")?.classList.toggle("hidden",!can("settings.read")||!Object.keys(settingFields).length);$("minecraft-version-tab")?.classList.toggle("hidden",String(inst.game_id||"").toLowerCase()!=="minecraft"||!can("instance.update"));const contentProviders=overview?.runtime_capabilities?.providers||{},runtimeContentSupported=Object.values(contentProviders).some(values=>Array.isArray(values)&&values.length);$("content-tab").classList.toggle("hidden",!can("content.read")||(!(overview.content_sections||[]).length&&!runtimeContentSupported));$("team-tab").classList.toggle("hidden",!can("team.read"));$("upgrade-tab").classList.toggle("hidden",!can("contract.read"));const provisionBlocksControls=!!pr&&["queued","delivered","running","provisioning","installing"].includes(String(pr.status||"").toLowerCase());$("start").disabled=!can("instance.start")||provisionBlocksControls||!startable||busy;$("stop").disabled=!can("instance.stop")||provisionBlocksControls||!running||busy;$("restart").disabled=!can("instance.restart")||provisionBlocksControls||!running||busy;void loadLogPolicyPanel();await loadTelemetry()}
 async function loadTelemetry(){const d=await request(`${api}/telemetry?instance_id=${encodeURIComponent(iid)}&limit=120`),s=d.samples||[],cpu=s.map(x=>x.cpu_percent),memory=s.map(x=>x.memory_bytes),players=s.map(x=>x.players_online),latency=s.map(x=>x.latency_ms),rx=networkRate(s,"network_rx_bytes"),tx=networkRate(s,"network_tx_bytes"),cpuStats=metricStats(cpu),memoryStats=metricStats(memory),playersStats=metricStats(players),latencyStats=metricStats(latency),rxStats=metricStats(rx),txStats=metricStats(tx);const windowNode=$("telemetry-window");if(windowNode)windowNode.textContent=s.length?`${s.length} amostras · ${sampleTime(s[0]?.sampled_at)}–${sampleTime(s[s.length-1]?.sampled_at)}`:"Sem histórico disponível";setStats("cpu-stats",[["Atual",fmtPercent(cpuStats?.current)],["Média",fmtPercent(cpuStats?.average)],["Pico",fmtPercent(cpuStats?.peak)]]);setStats("memory-stats",[["Atual",fmtBytes(memoryStats?.current)],["Média",fmtBytes(memoryStats?.average)],["Pico",fmtBytes(memoryStats?.peak)]]);const networkPeak=rxStats||txStats?Math.max(rxStats?.peak??-Infinity,txStats?.peak??-Infinity):null;setStats("network-stats",[["Recebendo",fmtRate(rxStats?.current)],["Enviando",fmtRate(txStats?.current)],["Pico",fmtRate(networkPeak)]]);setStats("players-stats",[["Agora",fmtPlayers(playersStats?.current)],["Média",fmtPlayers(playersStats?.average)],["Pico",fmtPlayers(playersStats?.peak)]]);if(latencyStats)setStats("latency-stats",[["Atual",fmtMs(latencyStats.current)],["Média",fmtMs(latencyStats.average)],["Pico",fmtMs(latencyStats.peak)]]);else setStats("latency-stats",[["Status","Indisponível"],["Fonte","Sem medição recebida"],["Amostras",String(s.length)]]);draw($("cpu-chart"),{samples:s,series:[{values:cpu,color:"#6f9cff"}],formatter:fmtPercent,minimum:0,suggestedMax:100});draw($("memory-chart"),{samples:s,series:[{values:memory,color:"#9b8cff"}],formatter:fmtBytes,minimum:0});draw($("network-chart"),{samples:s,series:[{values:rx,color:"#4fd19b"},{values:tx,color:"#6f9cff"}],formatter:fmtRate,minimum:0});draw($("players-chart"),{samples:s,series:[{values:players,color:"#ffcb66"}],formatter:fmtPlayers,minimum:0});draw($("latency-chart"),{samples:s,series:[{values:latency,color:"#ff8f70"}],formatter:fmtMs,minimum:0,emptyMessage:"Sem amostras de latência"})}
 async function control(action){if(!can(`instance.${action}`))throw new Error("Você não possui permissão para controlar esta instância.");const registered=overview?.instance||{},server=String(registered.node_id||q.get("server")||"").trim(),game=String(registered.game_id||q.get("game")||"").trim();if(!server||!game||!iid)throw new Error("Identidade incompleta da instância. Reabra o servidor pela lista do cliente.");const result=await request(`/api/instance/${action}`,{method:"POST",body:JSON.stringify({server,game,instance:iid})});if(result?.ok===false)throw new Error(result.message||result.error||"Controller não confirmou a operação.");toast(`Comando ${action} concluído pelo Agent.`);await loadOverview();return result}
 async function loadConsole(){if(!can("console.read")){$("console-output").textContent="Você não possui permissão para visualizar o console.";return}if(window.CapivaraConsoleLive?.refresh){await window.CapivaraConsoleLive.refresh();window.CapivaraConsoleLive.ensure?.();return}const d=await request(`${api}/console?instance_id=${encodeURIComponent(iid)}&limit=400`);$("console-output").textContent=(d.lines||[]).map(x=>x.line||"").join("\n")||"Nenhuma saída disponível.";$("console-output").scrollTop=$("console-output").scrollHeight}
@@ -431,7 +431,9 @@ async function loadBackups(){
   request(`${api}/backups?instance_id=${encodeURIComponent(iid)}`),
   request(`${api}/backup-policy?instance_id=${encodeURIComponent(iid)}`)
  ]);
- fillTimeSelects("backup-hour","backup-minute",policy.schedule_time||"04:00");
+ const time=$("backup-time");
+ if(time)time.value=policy.schedule_time||"04:00";
+ else fillTimeSelects("backup-hour","backup-minute",policy.schedule_time||"04:00");
  $("backup-zone").value=policy.schedule_timezone||"UTC";
  $("backup-enabled").checked=policy.enabled!==false;
  if($("backup-retention"))$("backup-retention").value=policy.retention_mode||"";
@@ -544,7 +546,7 @@ async function loadBackups(){
   d.append(meta,actions);list.append(d);
  }
 }
-async function backupAction(action,backup_id=null){const risky=["delete","restore"].includes(action);if(risky&&!confirm("Confirme que você verificou o backup e assume a responsabilidade por esta operação."))return;await request(`${api}/backups`,{method:"POST",body:JSON.stringify({instance_id:iid,action,backup_id,confirm_risk:risky})});toast(`Backup: ${action} solicitado.`);setTimeout(loadBackups,1000)}async function saveBackupPolicy(){await request(`${api}/backup-policy`,{method:"PATCH",body:JSON.stringify({instance_id:iid,enabled:$("backup-enabled").checked,schedule_time:selectedTime("backup-hour","backup-minute"),schedule_timezone:$("backup-zone").value,retention_mode:$("backup-retention")?.value||undefined})});toast("Agenda de backup atualizada.")}
+async function backupAction(action,backup_id=null){const risky=["delete","restore"].includes(action);if(risky&&!confirm("Confirme que você verificou o backup e assume a responsabilidade por esta operação."))return;await request(`${api}/backups`,{method:"POST",body:JSON.stringify({instance_id:iid,action,backup_id,confirm_risk:risky})});toast(`Backup: ${action} solicitado.`);setTimeout(loadBackups,1000)}async function saveBackupPolicy(){await request(`${api}/backup-policy`,{method:"PATCH",body:JSON.stringify({instance_id:iid,enabled:$("backup-enabled").checked,schedule_time:$("backup-time")?$("backup-time").value:selectedTime("backup-hour","backup-minute"),schedule_timezone:$("backup-zone").value,retention_mode:$("backup-retention")?.value||undefined})});toast("Agenda de backup atualizada.")}
 const permissionLabels={"instance.view":"Visualizar servidor","instance.start":"Start","instance.stop":"Stop","instance.restart":"Restart","instance.delete":"Excluir servidor","instance.update":"Atualizar servidor","console.read":"Visualizar console","console.execute":"Enviar comandos no console","files.read":"Visualizar arquivos","files.download":"Download de arquivos","files.upload":"Enviar/criar arquivos","files.edit":"Editar arquivos","files.delete":"Excluir arquivos","files.move":"Mover/renomear arquivos","files.extract":"Descompactar arquivos","backup.read":"Visualizar backups","backup.create":"Criar backup","backup.download":"Baixar backup","backup.restore":"Restaurar backup","backup.delete":"Excluir backup","startup.read":"Visualizar inicialização","startup.write":"Alterar inicialização","settings.read":"Visualizar configuração","settings.write":"Alterar configuração","content.read":"Visualizar conteúdo","content.install":"Instalar mods/plugins","content.remove":"Remover mods/plugins","team.read":"Visualizar equipe","team.manage":"Administrar equipe","contract.read":"Visualizar plano","contract.upgrade":"Solicitar upgrade"};
 function permissionForm(container,grants={}){container.replaceChildren();Object.keys(permissionLabels).forEach(p=>{const l=document.createElement("label"),c=document.createElement("input");c.type="checkbox";c.dataset.permission=p;c.checked=!!grants[p];l.append(c,document.createTextNode(permissionLabels[p]));container.append(l)})}
 async function loadTeam(){if(!can("team.read"))return;const d=await request(`/api/customer/instance/workspace/team?instance_id=${encodeURIComponent(iid)}`),list=$("team-list");list.replaceChildren();(d.members||[]).forEach(m=>{const row=document.createElement("div");row.className="row";const t=document.createElement("span");t.textContent=`${m.email||m.username} · ${m.account_role}`;const edit=document.createElement("button");edit.className="btn";edit.textContent="Permissões";edit.onclick=()=>openGrants(m);row.append(t,edit);list.append(row)});$("team-invite-card").classList.toggle("hidden",!can("team.manage"))}
@@ -584,5 +586,160 @@ async function runMinecraftUpdatePreflight(){
 }
 async function loadUpgrade(){if(!can("contract.read")&&!can("instance.update"))return;if(can("contract.read")){const d=await request(`${api}/upgrade-options?instance_id=${encodeURIComponent(iid)}`),box=$("upgrade-list");box.replaceChildren();(d.profiles||[]).forEach(p=>{const c=document.createElement("div");c.className=`card upgrade-card ${p.current?"current":""}`;c.innerHTML=`<h3>${p.name||p.id}</h3><p>${p.cpu_cores||"—"} CPU · ${Number(p.memory_mb||0)/1024} GB RAM · ${Number(p.storage_mb||0)/1024} GB storage</p>`;if(p.upgrade&&can("contract.upgrade")){const b=document.createElement("button");b.className="btn primary";b.textContent="Selecionar upgrade";b.onclick=async()=>{await request(`${api}/upgrade`,{method:"POST",body:JSON.stringify({instance_id:iid,profile_id:p.id})});toast("Solicitação enviada ao Billing.")};c.append(b)}box.append(c)})}}
 async function logout(){try{await fetch("/api/customer/auth/logout",{method:"POST",headers:customerHeaders(false),credentials:"same-origin",cache:"no-store"})}finally{location.href="/customer-login.html"}}
-function wire(){document.querySelectorAll("[data-view]").forEach(b=>b.onclick=()=>setView(b.dataset.view));$("start").onclick=()=>control("start").catch(error=>toast(`Falha ao iniciar: ${error.message}`));$("stop").onclick=()=>control("stop").catch(error=>toast(`Falha ao parar: ${error.message}`));$("restart").onclick=()=>control("restart").catch(error=>toast(`Falha ao reiniciar: ${error.message}`));$("console-send").onclick=sendConsole;$("console-command").onkeydown=e=>{if(e.key==="Enter")sendConsole()};$("startup-save").onclick=()=>saveStartup().catch(error=>toast("Falha ao salvar inicialização: "+error.message));$("startup-apply-battleye").onclick=()=>applyBattleyeDirectory().catch(error=>toast("Falha ao aplicar BattlEye: "+error.message));$("settings-save").onclick=()=>saveServerSettings().catch(error=>{toast(`Falha ao salvar configuração: ${error.message}`);const note=$("settings-note");if(note)note.textContent=`Não foi possível salvar: ${error.message}`});$("file-up").onclick=()=>{if(filePath!=="."){const a=filePath.split("/");a.pop();filePath=a.join("/")||".";loadFiles()}};const applyFileFilters=()=>{let ranges;try{ranges=fileRangeFilters()}catch(error){toast(error.message);return}filePageRanges=ranges;filePageFilters={query:$("file-search").value.trim(),extension:$("file-extension").value.trim(),sort:$("file-sort").value,kind:$("file-kind").value};filePageOffset=0;filePageSnapshot=null;loadFiles()};$("file-filter-form")?.addEventListener("submit",event=>{event.preventDefault();applyFileFilters()});$("file-filter-reset")?.addEventListener("click",()=>{$("file-filter-form").reset();applyFileFilters()});$("file-refresh")?.addEventListener("click",()=>{invalidateFilePages();filePageSnapshot=null;filePageOffset=0;loadFiles()});$("file-mkdir").onclick=mkdir;$("file-upload").onchange=upload;$("file-editor-save").onclick=saveFile;$("file-editor-close").onclick=()=>$("file-editor-wrap").classList.add("hidden");$("backup-create").onclick=()=>backupAction("create");$("backup-save").onclick=saveBackupPolicy;$("invite-open").onclick=()=>{$("team-user").value="";$("team-email").value="";permissionForm($("permission-grid"),{});$("team-modal").classList.remove("hidden")};$("team-save").onclick=()=>$("team-user").value?saveGrants():inviteTeam();$("team-remove").onclick=removeTeam;$("team-close").onclick=()=>$("team-modal").classList.add("hidden");$("logout").onclick=logout;const retry=$("provision-retry");if(retry)retry.onclick=()=>retryProvision().catch(e=>toast(`Não foi possível reiniciar a instalação: ${e.message}`));const mcPreflight=$("minecraft-update-preflight");if(mcPreflight)mcPreflight.onclick=()=>runMinecraftUpdatePreflight().catch(e=>toast(`Não foi possível verificar a atualização: ${e.message}`))}
+// The Controller uses this shared workspace core; policy controls remain administrative only.
+function adminLogPolicyEnabled(){return location.pathname==="/controller-instance.html"&&window.CAPIVARA_INSTANCE_AUTH_AREA==="controller"&&!!$("log-policy-panel")}
+let remoteProposal=null,remoteOperation=null,remoteEpoch=0,remoteBusy=false;
+const remoteUrl=()=>"/api/admin/instance/log-retention/preview?instance_id="+encodeURIComponent(iid);
+function resetRemotePreview(){
+ remoteEpoch++;remoteProposal=null;remoteOperation=null;
+ $("log-policy-remote").disabled=true;$("log-policy-remote-status").disabled=false;
+ $("log-policy-remote-note").textContent="";$("log-policy-remote-receipt").textContent="";
+}
+async function requestRemotePreview(){
+ if(!logPolicyLoaded||!adminLogPolicyEnabled())return;
+ if(remoteBusy||!remoteProposal||remoteOperation)return;
+ const epoch=remoteEpoch;remoteBusy=true;$("log-policy-remote").disabled=true;
+ try{
+  const data=await request(remoteUrl(),{method:"POST",headers:{"X-Capivara-Auth-Area":"controller"},body:JSON.stringify(remoteProposal)});
+  if(epoch!==remoteEpoch)return;
+  if(data.execution_authorized!==false||data.proposal_sha256!==remoteProposal.proposal_sha256||!data.operation_id)throw Error("Resposta incompatível");
+  remoteOperation=data.operation_id;
+  $("log-policy-remote-note").textContent="Prévia solicitada: "+remoteOperation+". Consulte o resultado.";
+  $("log-policy-remote-status").disabled=false;
+ }catch(error){if(epoch===remoteEpoch)$("log-policy-remote-note").textContent="Falha ao solicitar: "+error.message}
+ finally{remoteBusy=false;if(remoteProposal&&!remoteOperation)$("log-policy-remote").disabled=false}
+}
+async function consultRemotePreview(){
+ if(!logPolicyLoaded||!adminLogPolicyEnabled())return;
+ if(remoteBusy)return;
+ const epoch=remoteEpoch,requested=remoteOperation;remoteBusy=true;$("log-policy-remote-status").disabled=true;
+ try{
+  const data=await request(remoteUrl()+(requested?"&operation_id="+encodeURIComponent(requested):""),{headers:{"X-Capivara-Auth-Area":"controller"}});
+  if(epoch!==remoteEpoch)return;
+  if(data.execution_authorized!==false||(requested&&(data.operation_id!==requested||data.proposal_sha256!==remoteProposal?.proposal_sha256)))throw Error("Recibo incompatível");
+  if(data.status==="not_requested"){$("log-policy-remote-note").textContent="Nenhuma prévia encontrada para esta instância.";$("log-policy-remote-receipt").textContent="";return}
+  const receiptIdentity="Prévia "+data.operation_id+" · SHA-256 "+data.proposal_sha256+" · ";
+  $("log-policy-remote-note").textContent=receiptIdentity+(data.status==="completed"?"Prévia recebida. Política instalada e fechamento não verificados; nenhuma exclusão autorizada.":data.message||("Estado: "+data.status));
+  if(requested&&["failed","canceled","completed"].includes(data.status)){remoteOperation=null;if(remoteProposal)$("log-policy-remote").disabled=false}
+  $("log-policy-remote-receipt").textContent=data.retention?JSON.stringify(data.retention,null,2):"";
+ }catch(error){if(epoch===remoteEpoch)$("log-policy-remote-note").textContent="Falha ao consultar: "+error.message}
+ finally{remoteBusy=false;$("log-policy-remote-status").disabled=false}
+}
+
+
+let storeRevision=null,storeBusy=false,storeShowVerified=false,storeObservedId=null,storeUncertainSave=null;
+const storeOps={};
+const storeUrl=()=>"/api/admin/instance/log-retention/policy?instance_id="+encodeURIComponent(iid);
+function refreshStoreSave(){
+ $("log-store-save").disabled=storeBusy||!!storeUncertainSave||!remoteProposal||!storeShowVerified||storeRevision===null||$("log-store-confirm").value!==iid;
+ $("log-store-reconcile").disabled=storeBusy||!storeUncertainSave||!storeObservedId||!storeShowVerified||storeRevision!==storeUncertainSave.proposal_sha256||$("log-store-confirm").value!==iid;
+}
+async function sendStoreAction(action){
+ if(!logPolicyLoaded||!adminLogPolicyEnabled())return;
+ if(storeBusy)return;
+ if(action==="save"&&(storeUncertainSave||!remoteProposal||!storeShowVerified||storeRevision===null||$("log-store-confirm").value!==iid))return;
+ const body=action==="save"?{...remoteProposal,action,expected:storeRevision,confirm:iid}:{action,instance_id:iid};
+ if(action==="save"&&!window.confirm("Gravar somente a política dry-run para "+iid+"? Nenhuma exclusão será autorizada."))return;
+ storeBusy=true;
+ if(action==="save"||action==="show"){storeRevision=null;storeShowVerified=false;storeObservedId=null}
+ refreshStoreSave();
+ $("log-store-action").value=action;
+ $("log-store-receipt").textContent="";
+ try{
+  const data=await request(storeUrl(),{method:"POST",headers:{"X-Capivara-Auth-Area":"controller"},body:JSON.stringify(body)});
+  if(data.execution_authorized!==false||data.action!==action||!data.operation_id)throw Error("Resposta incompatível");
+  storeOps[action]=data.operation_id;
+  $("log-store-note").textContent="Solicitação "+data.operation_id+" · consulte o resultado.";
+ }catch(error){
+  delete storeOps[action];
+  $("log-store-note").textContent="Solicitação não confirmada. Consulte o último resultado antes de repetir: "+error.message;
+ }finally{storeBusy=false;refreshStoreSave()}
+}
+async function readStoreAction(){
+ if(!logPolicyLoaded||!adminLogPolicyEnabled())return;
+ if(storeBusy)return;
+ storeBusy=true;
+ const action=$("log-store-action").value,operation=storeOps[action];
+ if(action==="show"||action==="save"){storeRevision=null;storeShowVerified=false;storeObservedId=null}
+ refreshStoreSave();
+ try{
+  const data=await request(storeUrl()+"&action="+encodeURIComponent(action)+(operation?"&operation_id="+encodeURIComponent(operation):""),{headers:{"X-Capivara-Auth-Area":"controller"}});
+  if(data.execution_authorized!==false||data.action!==action||(operation&&data.operation_id!==operation))throw Error("Recibo incompatível");
+  $("log-store-note").textContent=(data.operation_id||"")+" · "+(data.message||data.status);
+  $("log-store-receipt").textContent=JSON.stringify(data,null,2);
+  if(data.status==="completed"&&action==="show"&&operation&&typeof data.proposal_sha256==="string"){
+   storeRevision=data.proposal_sha256;storeShowVerified=true;storeObservedId=data.operation_id;
+   $("log-store-note").textContent+=" · Revisão consultada; confira os bloqueios antes de salvar.";
+  }
+  if(action==="save")storeUncertainSave=data.reconciliation_required===true?{operation_id:data.operation_id,proposal_sha256:data.proposal_sha256}:null;
+  if(["completed","failed","canceled","reconciled"].includes(data.status))delete storeOps[action];
+ }catch(error){$("log-store-note").textContent="Consulta não confirmada: "+error.message}
+ finally{storeBusy=false;refreshStoreSave()}
+}
+
+async function reconcileStoreSave(){
+ if(!logPolicyLoaded||!adminLogPolicyEnabled())return;
+ if(storeBusy||$("log-store-reconcile").disabled)return;
+ if(!window.confirm("Registrar somente a revisão observada para "+iid+"? O recibo original não será confirmado."))return;
+ const body={action:"reconcile",instance_id:iid,confirm:iid,save_operation_id:storeUncertainSave.operation_id,show_operation_id:storeObservedId};
+ storeBusy=true;refreshStoreSave();
+ try{
+  const data=await request(storeUrl(),{method:"POST",headers:{"X-Capivara-Auth-Area":"controller"},body:JSON.stringify(body)});
+  if(data.status!=="reconciled"||data.original_save_confirmed!==false||data.execution_authorized!==false||data.operation_id!==body.save_operation_id)throw Error("Reconciliação incompatível");
+  storeUncertainSave=null;storeRevision=null;storeShowVerified=false;storeObservedId=null;delete storeOps.save;
+  $("log-store-note").textContent="Revisão observada reconciliada; recibo original não confirmado. Solicite nova política antes de salvar.";
+  $("log-store-receipt").textContent=JSON.stringify(data,null,2);
+ }catch(error){$("log-store-note").textContent="Reconciliação não confirmada: "+error.message}
+ finally{storeBusy=false;refreshStoreSave()}
+}
+
+let logPolicyLoaded=false,logPolicyInFlight=false;
+const logPolicyKinds=["log","rpt","adm","mdmp"];
+const logPolicyUrl=()=>"/api/admin/instance/log-retention/proposal?instance_id="+encodeURIComponent(iid);
+function clearLogPolicyReceipt(){
+ resetRemotePreview();refreshStoreSave();
+ const output=$("log-policy-receipt");if(output)output.textContent="";
+ const status=$("log-policy-status");if(status)status.textContent="Proposta alterada. Prepare novamente.";
+}
+async function loadLogPolicyPanel(){
+ if(!adminLogPolicyEnabled())return;
+ const panel=$("log-policy-panel");
+ if(String(overview?.instance?.game_id||"").toLowerCase()!=="dayz"){panel.classList.add("hidden");return}
+ if(logPolicyLoaded||logPolicyInFlight)return;
+ logPolicyInFlight=true;
+ try{
+  const data=await request(logPolicyUrl(),{headers:{"X-Capivara-Auth-Area":"controller"}});
+  if(data.mode!=="proposal_only"||data.execution_authorized!==false||data.policy_persisted!==false)throw Error("Resposta de proposta inválida");
+  for(const kind of logPolicyKinds){
+   $("log-policy-"+kind+"-days").value=String(data.proposal.policy[kind].days);
+   if(kind!=="adm")$("log-policy-"+kind+"-count").value=String(data.proposal.policy[kind].count);
+  }
+  $("log-policy-holds").value=data.proposal.investigation_holds.join("\n");
+  $("log-policy-status").textContent="Valores padrão, não a política instalada. Nenhum inventário consultado.";
+  panel.classList.remove("hidden");logPolicyLoaded=true;$("log-policy-remote-status").disabled=false;
+ }catch(error){panel.classList.add("hidden")}
+ finally{logPolicyInFlight=false}
+}
+async function prepareLogPolicy(event){
+ event.preventDefault();
+ const button=$("log-policy-prepare"),output=$("log-policy-receipt"),status=$("log-policy-status"),form=$("log-policy-form");
+ if(!logPolicyLoaded||button.disabled||remoteBusy)return;
+ resetRemotePreview();refreshStoreSave();
+ const policy={};for(const kind of logPolicyKinds)policy[kind]={days:Number($("log-policy-"+kind+"-days").value),count:kind==="adm"?null:Number($("log-policy-"+kind+"-count").value)};
+ const holds=$("log-policy-holds").value.split(/\r?\n/).filter(Boolean);
+ const proposal={instance_id:iid,policy,investigation_holds:holds};
+ const inputs=[...form.querySelectorAll("input,textarea,button")];inputs.forEach(n=>n.disabled=true);
+ output.textContent="";status.textContent="Validando proposta…";
+ try{
+  const data=await request(logPolicyUrl(),{method:"POST",headers:{"X-Capivara-Auth-Area":"controller"},body:JSON.stringify(proposal)});
+  if(data.mode!=="proposal_only"||data.execution_authorized!==false||data.policy_persisted!==false||data.inventory_available!==false||data.remote_execution_available!==false)throw Error("Resposta de proposta inválida");
+  remoteProposal={...proposal,proposal_sha256:data.proposal_sha256};$("log-policy-remote").disabled=false;refreshStoreSave();
+  status.textContent="Proposta validada. Não salva. Prévia remota opcional.";
+  output.textContent="SHA-256: "+data.proposal_sha256+"\n\nPrévia local (somente Agent standalone Linux autorizado):\n"+data.local_preview_command+"\n\n"+JSON.stringify(data.proposal,null,2);
+ }catch(error){status.textContent="Não foi possível preparar a proposta: "+error.message}
+ finally{inputs.forEach(n=>n.disabled=false)}
+}
+
+function wireLogPolicy(){if(!adminLogPolicyEnabled())return;$("log-store-show")?.addEventListener("click",()=>sendStoreAction("show"));$("log-store-audit")?.addEventListener("click",()=>sendStoreAction("audit-show"));$("log-store-save")?.addEventListener("click",()=>sendStoreAction("save"));$("log-store-status")?.addEventListener("click",readStoreAction);$("log-store-reconcile")?.addEventListener("click",reconcileStoreSave);$("log-store-confirm")?.addEventListener("input",refreshStoreSave);$("log-policy-remote")?.addEventListener("click",requestRemotePreview);$("log-policy-remote-status")?.addEventListener("click",consultRemotePreview);$("log-policy-form")?.addEventListener("submit",prepareLogPolicy);$("log-policy-form")?.addEventListener("input",clearLogPolicyReceipt);}
+function wire(){wireLogPolicy();document.querySelectorAll("[data-view]").forEach(b=>b.onclick=()=>setView(b.dataset.view));$("start").onclick=()=>control("start").catch(error=>toast(`Falha ao iniciar: ${error.message}`));$("stop").onclick=()=>control("stop").catch(error=>toast(`Falha ao parar: ${error.message}`));$("restart").onclick=()=>control("restart").catch(error=>toast(`Falha ao reiniciar: ${error.message}`));$("console-send").onclick=sendConsole;$("console-command").onkeydown=e=>{if(e.key==="Enter")sendConsole()};$("startup-save").onclick=()=>saveStartup().catch(error=>toast("Falha ao salvar inicialização: "+error.message));const applyBattleye=$("startup-apply-battleye");if(applyBattleye)applyBattleye.onclick=()=>applyBattleyeDirectory().catch(error=>toast("Falha ao aplicar BattlEye: "+error.message));$("settings-save").onclick=()=>saveServerSettings().catch(error=>{toast(`Falha ao salvar configuração: ${error.message}`);const note=$("settings-note");if(note)note.textContent=`Não foi possível salvar: ${error.message}`});$("file-up").onclick=()=>{if(filePath!=="."){const a=filePath.split("/");a.pop();filePath=a.join("/")||".";loadFiles()}};const applyFileFilters=()=>{let ranges;try{ranges=fileRangeFilters()}catch(error){toast(error.message);return}filePageRanges=ranges;filePageFilters={query:$("file-search").value.trim(),extension:$("file-extension").value.trim(),sort:$("file-sort").value,kind:$("file-kind").value};filePageOffset=0;filePageSnapshot=null;loadFiles()};$("file-filter-form")?.addEventListener("submit",event=>{event.preventDefault();applyFileFilters()});$("file-filter-reset")?.addEventListener("click",()=>{$("file-filter-form").reset();applyFileFilters()});$("file-refresh")?.addEventListener("click",()=>{invalidateFilePages();filePageSnapshot=null;filePageOffset=0;loadFiles()});$("file-mkdir").onclick=mkdir;$("file-upload").onchange=upload;$("file-editor-save").onclick=saveFile;$("file-editor-close").onclick=()=>$("file-editor-wrap").classList.add("hidden");$("backup-create").onclick=()=>backupAction("create");$("backup-save").onclick=saveBackupPolicy;$("invite-open").onclick=()=>{$("team-user").value="";$("team-email").value="";permissionForm($("permission-grid"),{});$("team-modal").classList.remove("hidden")};$("team-save").onclick=()=>$("team-user").value?saveGrants():inviteTeam();$("team-remove").onclick=removeTeam;$("team-close").onclick=()=>$("team-modal").classList.add("hidden");$("logout").onclick=logout;const retry=$("provision-retry");if(retry)retry.onclick=()=>retryProvision().catch(e=>toast(`Não foi possível reiniciar a instalação: ${e.message}`));const mcPreflight=$("minecraft-update-preflight");if(mcPreflight)mcPreflight.onclick=()=>runMinecraftUpdatePreflight().catch(e=>toast(`Não foi possível verificar a atualização: ${e.message}`))}
 if(!iid){document.body.textContent="Instância não informada.";return}wire();loadOverview().catch(e=>toast(e.message));setInterval(()=>{if(document.visibilityState==="visible")loadOverview().catch(()=>{})},15000);document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"&&contentViewActive()){connectContentStream();if(!contentStreamHealthy)scheduleContentFallback(1000)}else closeContentStream()})})();
