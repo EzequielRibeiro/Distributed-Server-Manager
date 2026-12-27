@@ -26,6 +26,9 @@ _NAME = re.compile(
 )
 _MAX_ENTRIES = 50000
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+# The private instance root is intentionally search-only for the Agent (0710).
+# Pin it without listing it; only the fixed profiles child needs read access.
+_ROOT_FLAGS = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
 def _kind(name):
@@ -74,7 +77,7 @@ def plan_dayz_logs(instance_root, *, now_ns, closed_identities=(), investigation
     holds = set(investigation_holds)
     rows = []
     ignored = 0
-    root_fd = os.open(Path(instance_root), _DIR_FLAGS)
+    root_fd = os.open(Path(instance_root), _ROOT_FLAGS)
     try:
         profiles_fd = os.open("profiles", _DIR_FLAGS, dir_fd=root_fd)
         try:
