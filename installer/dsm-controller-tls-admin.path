@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch the fixed Controller TLS administration request queue
+
+[Path]
+PathExists=/var/lib/capivara-controller-tls-admin/requests/request.json
+Unit=dsm-controller-tls-admin.service
+
+[Install]
+WantedBy=multi-user.target

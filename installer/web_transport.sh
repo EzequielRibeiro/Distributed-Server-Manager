@@ -264,7 +264,34 @@ install_controller_tls_lifecycle(){
         return 1
     fi
     install -m 0644 -o root -g root "${installer_dir}/"dsm-controller-tls.{service,timer} /etc/systemd/system/ || return 1
-    systemctl daemon-reload
+    # Install only the administration queue, never start the renewal timer.
+    local admin_user admin_group admin_base=/var/lib/capivara-controller-tls-admin
+    admin_user="${DSM_SERVICE_USER:-$(systemctl show dsm-dashboard.service -p User --value 2>/dev/null || true)}"
+    admin_user="${admin_user:-capivara}"
+    admin_group="${DSM_SERVICE_GROUP:-$(systemctl show dsm-dashboard.service -p Group --value 2>/dev/null || true)}"
+    admin_group="${admin_group:-$(id -gn "$admin_user")}"
+    [[ "$(id -u "$admin_user")" != 0 && "$(getent group "$admin_group" | cut -d: -f3)" != 0 ]] || return 1
+    local expected admin_gid
+    admin_gid="$(getent group "$admin_group" | cut -d: -f3)"
+    [[ "$admin_gid" =~ ^[1-9][0-9]*$ ]] || return 1
+    for admin_path in "$admin_base" "$admin_base/private" "$admin_base/requests"; do
+        case "$admin_path" in
+            "$admin_base") expected="0:0:755" ;;
+            "$admin_base/private") expected="0:0:700" ;;
+            *) expected="0:${admin_gid}:1730" ;;
+        esac
+        if [[ -e "$admin_path" || -L "$admin_path" ]]; then
+            [[ -d "$admin_path" && ! -L "$admin_path" && "$(stat -c '%u:%g:%a' "$admin_path")" == "$expected" ]] || return 1
+        fi
+    done
+    [[ ! -e "$admin_base/requests/request.json" && ! -L "$admin_base/requests/request.json" && ! -e "$admin_base/private/processing.json" && ! -L "$admin_base/private/processing.json" ]] || return 1
+    install -d -o root -g root -m 0755 "$admin_base" || return 1
+    install -d -o root -g root -m 0700 "$admin_base/private" || return 1
+    install -d -o root -g "$admin_group" -m 1730 "$admin_base/requests" || return 1
+    install -m 0644 -o root -g root "${installer_dir}/controller_tls_admin.py" /etc/capivara/controller-tls-admin.py || return 1
+    install -m 0644 -o root -g root "${installer_dir}/"dsm-controller-tls-admin.{service,path} /etc/systemd/system/ || return 1
+    systemctl daemon-reload || return 1
+    systemctl enable --now dsm-controller-tls-admin.path
 }
 
 configure_controller_certbot_lifecycle(){

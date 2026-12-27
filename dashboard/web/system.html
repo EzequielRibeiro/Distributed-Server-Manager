@@ -91,6 +91,40 @@
       </div>
     </section>
 
+    <section id="controller-tls" class="cap-system-card admin-only">
+      <div class="cap-section-heading">
+        <div><h2>Certificado TLS</h2><p>Validade e renovação do certificado HTTPS do Controller.</p></div>
+        <button id="tls-refresh" type="button">Atualizar estado</button>
+      </div>
+      <div class="cap-provider-card">
+        <div class="cap-provider-head">
+          <div><strong id="tls-host">Controller</strong><span id="tls-expiry">Validade indisponível</span></div>
+          <span id="tls-status" class="cap-system-pill off">Aguardando estado</span>
+        </div>
+        <label class="cap-provider-label" for="tls-profile">Perfil de renovação aprovado no servidor</label>
+        <div class="cap-provider-form">
+          <select id="tls-profile" aria-label="Perfil de renovação"><option value="">Nenhum perfil registrado</option></select>
+        </div>
+        <label class="cap-provider-label" for="tls-email">E-mail de alertas</label>
+        <div class="cap-provider-form">
+          <input id="tls-email" type="email" autocomplete="email" maxlength="254" placeholder="admin@exemplo.com">
+          <button id="tls-configure" type="button" disabled>Salvar configuração</button>
+          <button id="tls-test" type="button" disabled>Testar alerta</button>
+        </div>
+        <p class="cap-system-note">As credenciais DNS permanecem no servidor; nenhum token ou chave é enviado ao painel.</p>
+        <div class="cap-provider-actions">
+          <label><input id="tls-delivery" type="checkbox"> Confirmei a entrega da mensagem de teste</label>
+          <button id="tls-enroll" type="button" disabled>Validar renovação</button>
+        </div>
+        <div class="cap-provider-actions">
+          <label><input id="tls-enrollment" type="checkbox"> Confirmei a entrega do alerta de enrollment</label>
+          <button id="tls-activate" type="button" disabled>Ativar renovação</button>
+          <button id="tls-disable" type="button" disabled>Desativar renovação</button>
+        </div>
+        <p id="tls-message" role="status" class="cap-system-note">Atualize o estado para consultar os perfis disponíveis.</p>
+      </div>
+    </section>
+
     <section id="api-security" class="cap-system-card">
       <div class="cap-section-heading"><div><h2>API e Segurança</h2><p>Credenciais administrativas registradas no Controller.</p></div></div>
       <div id="system-token-list" class="cap-system-list" aria-live="polite"><div class="cap-empty-state">Carregando tokens...</div></div>
@@ -104,6 +138,6 @@
   </div>
   <footer class="cap-home-footer">Capivara Distributed Server Manager · Control Plane</footer>
 </main>
-<script src="/system.js?v=3"></script>
+<script src="/system.js?v=4"></script>
 </body>
 </html>
