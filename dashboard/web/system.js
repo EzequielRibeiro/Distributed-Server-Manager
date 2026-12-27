@@ -22,3 +22,65 @@ async function refresh(){const [configs,tokens,audit,curseforge,providers]=await
 async function logout(){try{await fetch("/api/auth/logout",{method:"POST",headers:controllerHeaders(),credentials:"same-origin",cache:"no-store"});}finally{window.location.replace("/login.html");}}
 async function loadSidebar(){const target=$("sidebar-component");if(!target)return;const r=await fetch("/components/sidebar-v3.html",{headers:controllerHeaders(),credentials:"same-origin",cache:"no-store"});if(r.status===401){window.location.replace("/login.html");return;}if(r.ok)target.innerHTML=await r.text();const button=$("btn-logout");if(button)button.onclick=logout;}
 document.addEventListener("DOMContentLoaded",async()=>{await loadSidebar();const user=await get("/whoami");if(user)renderUser(user);$("system-menu-toggle")?.addEventListener("click",()=>{if(window.innerWidth<=760)document.body.classList.toggle("sidebar-open");else document.body.classList.toggle("cap-sidebar-collapsed");});$("system-refresh")?.addEventListener("click",refresh);$("curseforge-save")?.addEventListener("click",()=>curseforgeAction("save"));$("curseforge-test")?.addEventListener("click",()=>curseforgeAction("test"));$("curseforge-remove")?.addEventListener("click",()=>curseforgeAction("remove"));$("curseforge-key")?.addEventListener("input",()=>{const test=$("curseforge-test");if(test)test.disabled=!String($("curseforge-key")?.value||"").trim()&&$("curseforge-status")?.classList.contains("off");});$("github-save")?.addEventListener("click",()=>githubAction("save"));$("github-test")?.addEventListener("click",()=>githubAction("test"));$("github-remove")?.addEventListener("click",()=>githubAction("remove"));$("modrinth-test")?.addEventListener("click",modrinthAction);await refresh();});
+// TLS administration: report only verified broker receipts, never optimistic success.
+let tlsView=null,tlsBusy=false;
+function renderTls(data){
+  if(!data)return;
+  tlsView=data;
+  $("tls-host").textContent=data.hostname||"Controller";
+  $("tls-expiry").textContent=data.expires_at?"Vencimento: "+data.expires_at:"Validade indisponível";
+  $("tls-status").textContent=data.timer==="active"?"Renovação ativa":data.available?"Renovação não ativa":"Configuração indisponível";
+  $("tls-status").classList.toggle("off",data.timer!=="active");
+  const select=$("tls-profile"), previous=select.value;
+  select.replaceChildren(new Option("Selecione um perfil",""));
+  (Array.isArray(data.profiles)?data.profiles:[]).forEach(p=>select.add(new Option(p.label+" · "+p.method,p.id)));
+  if(Array.from(select.options).some(x=>x.value===(previous||data.profile)))select.value=previous||data.profile;
+  $("tls-email").placeholder=data.alert_configured?"E-mail já configurado; informe para alterar":"admin@exemplo.com";
+  if(!tlsBusy&&data.receipt?.status==="failed")$("tls-message").textContent="Operação não concluída: "+(data.receipt.code||"consulte o registro operacional");
+  tlsControls();
+}
+function tlsControls(){
+  const d=tlsView||{}, unavailable=tlsBusy||!d.available, active=d.timer==="active";
+  $("tls-refresh").disabled=tlsBusy;
+  $("tls-profile").disabled=unavailable||active;
+  $("tls-email").disabled=unavailable||active;
+  $("tls-configure").disabled=unavailable||active||!$("tls-profile").value||!$("tls-email").value||!$("tls-email").checkValidity();
+  $("tls-test").disabled=unavailable||active||!d.alert_configured;
+  $("tls-enroll").disabled=unavailable||active||!d.alert_tested||!$("tls-delivery").checked;
+  $("tls-activate").disabled=unavailable||active||!d.enrolled||!$("tls-enrollment").checked;
+  $("tls-disable").disabled=unavailable||!active;
+}
+async function tlsRefresh(){const data=await get("/admin/security/controller-tls");if(data)renderTls(data);return data;}
+async function tlsAction(action){
+  if(tlsBusy)return;
+  if(action==="configure"&&!confirm("Salvar o perfil e o destinatário? O certificado servido não será substituído."))return;
+  if(action==="activate"&&!confirm("Ativar o agendamento de renovação automática?"))return;
+  const body={action};
+  if(action==="configure"){body.profile=$("tls-profile").value;body.alert_to=$("tls-email").value;}
+  if(action==="enroll"||action==="activate")body.delivery_confirmed=action==="enroll"?$("tls-delivery").checked:$("tls-enrollment").checked;
+  tlsBusy=true;tlsControls();$("tls-message").textContent="Aguardando resultado da operação...";
+  try{
+    const queued=await post("/api/admin/security/controller-tls",body);
+    if(!queued?._ok){$("tls-message").textContent="Solicitação não aceita: "+(queued?.error||"serviço indisponível");return;}
+    const requestId=queued.request_id;
+    // Enrollment may run the existing Certbot dry-run (up to nine minutes).
+    for(let i=0;i<135;i++){
+      await new Promise(resolve=>setTimeout(resolve,4000));
+      const data=await tlsRefresh();
+      if(data?.receipt?.request_id===requestId){
+        $("tls-message").textContent=data.receipt.status==="completed"?"Operação concluída.":"Operação bloqueada: "+(data.receipt.code||"consulte o registro operacional");
+        if(action==="configure"){$("tls-email").value="";$("tls-delivery").checked=false;$("tls-enrollment").checked=false;}
+        if(action==="test-alert"){$("tls-delivery").checked=false;$("tls-enrollment").checked=false;}
+        return;
+      }
+    }
+    $("tls-message").textContent="Resultado ainda indisponível. Atualize o estado antes de solicitar novamente.";
+  }finally{tlsBusy=false;tlsControls();}
+}
+document.addEventListener("DOMContentLoaded",()=>{
+  if(!$("tls-refresh"))return;
+  const actions={"tls-refresh":"status","tls-configure":"configure","tls-test":"test-alert","tls-enroll":"enroll","tls-activate":"activate","tls-disable":"disable"};
+  Object.entries(actions).forEach(([id,action])=>$(id).addEventListener("click",()=>tlsAction(action)));
+  ["tls-profile","tls-email","tls-delivery","tls-enrollment"].forEach(id=>$(id).addEventListener("input",tlsControls));
+  tlsRefresh();
+});

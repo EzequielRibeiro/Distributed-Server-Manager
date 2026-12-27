@@ -321,3 +321,47 @@ verificado. Se o Controller não conseguir iniciar, suspenda o timer, preserve
 os artefatos e restaure um par de confiança em janela autorizada. Verifique
 HTTPS antes de reabilitar o timer. O rollback do produto continua no
 atualizador convencional.
+
+### Administração pelo painel (perfil pré-aprovado)
+
+A página Sistema → Certificado TLS envia exclusivamente solicitações
+estruturadas à unidade `dsm-controller-tls-admin.path`. A instalação da
+fila não habilita o timer de renovação. O perfil de emissão é registrado
+por um administrador do host no arquivo root:root 0600
+`/etc/capivara/controller-tls-profiles.json`. Cada perfil aponta para uma
+lineage Certbot já emitida sem interação ou para uma fonte externa
+automatizada. Não inclua tokens ou chaves privadas nesse JSON.
+
+Exemplo (substituir domínio, porta e conta pelos valores operacionais):
+
+```json
+{
+  "dns-acme": {
+    "label": "DNS-01 automatizado",
+    "method": "dns-01",
+    "config": {
+      "hostname": "controller.example.com",
+      "address": "127.0.0.1",
+      "port": 9443,
+      "service_user": "capivara",
+      "service_group": "capivara",
+      "certbot_lineage": "controller.example.com-dsm-unattended"
+    }
+  }
+}
+```
+
+Para fonte externa, o método é `external` e substitui-se
+`certbot_lineage` por `source_cert` e `source_key` root-controlados.
+Em DNS-01, os hooks/credenciais do provedor continuam fora do painel.
+Se houver hook global antigo do Certbot, coordene primeiro a pausa do timer/serviço Certbot conforme o procedimento anterior; o painel bloqueia enrollment enquanto houver risco de concorrência. A emissão externa só pode ser registrada após prova do publisher automático. Configure MTA, teste a mensagem de entrega e confirme o recebimento
+antes de validar a renovação. O enrollment reutiliza o dry-run e o
+motor transacional existente. Confirme a segunda mensagem antes de
+ativar o timer. Alterações de perfil exigem desativar o timer e repetir
+as confirmações. A ativação usa o timer oficial; não reinicia jogos.
+
+O painel mostra recibos sanitizados da operação, não logs privados nem
+credenciais. Erros devem ser consultados pelo administrador no journal
+das unidades TLS. Se a operação for interrompida com um pedido
+privado em processamento, examine o estado antes de removê-lo; não
+reexecute automaticamente.
