@@ -2,7 +2,7 @@
 from contextlib import contextmanager
 from datetime import datetime,timezone,timedelta
 from pathlib import Path
-import os,sys
+import os,sys,re
 from unittest.mock import Mock
 import pytest
 ROOT=Path(__file__).resolve().parents[1]
@@ -201,7 +201,9 @@ def test_sql_policy_queue(fixture):
 
 def test_policy_controls_and_customer_boundary():
     html=(ROOT/"dashboard/web/controller-instance.html").read_text()
-    js=(ROOT/"dashboard/web/controller-instance-core.js").read_text()
+    routes=(ROOT/"dashboard/server_part14.py").read_text()
+    asset=re.search(r'"/controller-instance-core\.js": legacy\.WEB_DIR / "([^"]+)"',routes).group(1)
+    js=(ROOT/"dashboard/web"/asset).read_text()
     customer=(ROOT/"dashboard/customer_dayz_http.py").read_text()
     assert 'id="log-store-save" type="button" class="btn primary" disabled' in html
     assert 'storeShowVerified=false' in js and 'window.confirm(' in js
