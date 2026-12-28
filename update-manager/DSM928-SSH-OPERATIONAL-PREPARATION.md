@@ -192,6 +192,10 @@ Use the independently approved archive digest. The existing update mutex,
 hold/recovery check, signed inventory reconciliation, and atomic history
 retention apply. No product file, configuration, game unit or backup is
 changed; this operation does not grant operational no-drain admission.
+The exact non-executable legacy `bin/dsm` transport marker (mode 0644 and
+pinned content digest) remains in the signed archive and retained baseline.
+Only its documented absence from the installed product is normalized; a
+different, executable, changed, or unexpectedly retained member still blocks.
 If any check fails, preserve the old baseline and review the blocker; never
 edit version files, clear recovery evidence or enroll new overrides to pass.
 

@@ -196,6 +196,14 @@ _LOCAL_CONFIG = frozenset({
 _LOCAL_DATA = frozenset({"dashboard/state/scheduler_state.json", "data/capivara.db",
                          "runtime/browser-sessions.json"})
 
+# Exact non-executable compatibility member of the signed transport package.
+# The target update.sh removes bin/dsm before final installation validation;
+# cap is the only public CLI. Do not exclude this path from signed inventories
+# or accept an arbitrary legacy executable, altered marker, or mode.
+_UPDATER_TRANSPORT_BRIDGE = (
+    0o644, "069dbc33f551ec6ea0caccc6cc5ebae61f979b741907174ff95b981dbb4ce6a1",
+)
+
 
 def _reviewed_local_overlays(folder):
     """Root-owned explicit review of local configuration bytes/modes.
@@ -303,9 +311,18 @@ def _reconcile_signed_baseline(installed, actual, baseline, target, overrides):
         raise ValueError("installed manifest does not match signed baseline")
     adjusted = dict(target)
     counts = {"preserved_data": 0, "reviewed_local_configuration": 0,
-              "installer_execute_mode": 0, "verified_unchanged_python_cache": 0}
+              "installer_execute_mode": 0, "verified_unchanged_python_cache": 0,
+              "installer_retired_transport_bridge": 0}
     for name in sorted(actual.keys() | baseline.keys() | target.keys()):
         installed_value, old, new = actual.get(name), baseline.get(name), target.get(name)
+        if name == "bin/dsm" and old == new == _UPDATER_TRANSPORT_BRIDGE:
+            # Recognize only the exact, unchanged signed marker in the
+            # installed comparison view. Both signed inventories stay intact.
+            if installed_value is not None or os.path.lexists(installed / name):
+                raise ValueError("unexpected installed transport-only bridge: " + name)
+            adjusted.pop(name)
+            counts["installer_retired_transport_bridge"] += 1
+            continue
         if installed_value == old:
             continue
         if old != new:

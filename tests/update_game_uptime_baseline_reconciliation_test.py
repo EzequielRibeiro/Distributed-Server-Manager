@@ -28,6 +28,12 @@ owner = load("game-uptime-installed-transaction.py")
 plan = load("game-uptime-plan.py")
 bootstrap = load("game-uptime-bootstrap.py")
 
+BRIDGE_BYTES = (
+    b"CAPIVARA_RELEASE_UPDATER_BRIDGE_ONLY\n"
+    b"This non-executable package member only satisfies the DSM <= 2.0.46 verifier.\n"
+    b"The target updater removes it before final installation validation.\n"
+)
+
 
 class ConventionalBaselineReconciliationTest(unittest.TestCase):
     OLD = "2.0.133-rc.12"
@@ -120,6 +126,49 @@ class ConventionalBaselineReconciliationTest(unittest.TestCase):
         self.assertEqual(self.world.read_bytes(), b"active game data")
         self.assertEqual(owner.reconcile_conventional_baseline(self.DIGEST), result)
         self.assertEqual(list(self.state.glob("installed-baseline-history-*")), [history])
+
+    def test_rc41_reconciles_installer_removed_bridge_and_retains_full_signed_payload(self):
+        bridge = self.reviewed / "payload/bin/dsm"
+        bridge.parent.mkdir()
+        bridge.write_bytes(BRIDGE_BYTES)
+        bridge.chmod(0o644)
+        original_product = plan._inventory(self.installed)
+        original_signed_payload = plan._inventory(self.reviewed / "payload")
+        result = owner.reconcile_conventional_baseline(self.DIGEST)
+        self.assertEqual(result["status"], "baseline_reconciled")
+        self.assertFalse(result["game_drain_performed"])
+        self.assertFalse(result["live_no_drain_authorized"])
+        self.assertEqual(plan._inventory(self.installed), original_product)
+        self.assertEqual(plan._inventory(self.reviewed / "payload"), original_signed_payload)
+        self.assertEqual(plan._inventory(self.baseline / "payload"), original_signed_payload)
+        self.assertEqual((self.baseline / "payload/bin/dsm").read_bytes(), BRIDGE_BYTES)
+        self.assertFalse((self.installed / "bin/dsm").exists())
+        history, = self.state.glob("installed-baseline-history-*")
+        self.assertEqual(self.verify_fixture(history / "payload", history), self.old_proof)
+        self.assertEqual(self.world.read_bytes(), b"active game data")
+        self.assertEqual(owner.reconcile_conventional_baseline(self.DIGEST), result)
+        self.assertEqual(list(self.state.glob("installed-baseline-history-*")), [history])
+
+    def test_rc41_changed_bridge_or_retained_cli_blocks_publication(self):
+        bridge = self.reviewed / "payload/bin/dsm"
+        bridge.parent.mkdir()
+        for data, mode in ((BRIDGE_BYTES + b"changed", 0o644), (BRIDGE_BYTES, 0o755)):
+            with self.subTest(data=data, mode=mode):
+                bridge.write_bytes(data)
+                bridge.chmod(mode)
+                with self.assertRaisesRegex(ValueError, "installed signed baseline file missing: bin/dsm"):
+                    owner.reconcile_conventional_baseline(self.DIGEST)
+                self.assert_old_baseline_preserved()
+                self.assertFalse(list(self.state.glob("installed-baseline-history-*")))
+        bridge.chmod(0o644)
+        retained = self.installed / "bin/dsm"
+        retained.parent.mkdir()
+        retained.write_bytes(BRIDGE_BYTES)
+        retained.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "unexpected installed transport-only bridge: bin/dsm"):
+            owner.reconcile_conventional_baseline(self.DIGEST)
+        self.assert_old_baseline_preserved()
+        self.assertFalse(list(self.state.glob("installed-baseline-history-*")))
 
     def test_reviewed_release_must_already_be_installed(self):
         (self.installed / "version").write_text(self.OLD)

@@ -15,6 +15,13 @@ spec=spec_from_loader(loader.name,loader)
 plan=module_from_spec(spec)
 loader.exec_module(plan)
 
+# Exact signed package-only member observed on RC.41, not a CLI script.
+BRIDGE_BYTES = (
+    b"CAPIVARA_RELEASE_UPDATER_BRIDGE_ONLY\n"
+    b"This non-executable package member only satisfies the DSM <= 2.0.46 verifier.\n"
+    b"The target updater removes it before final installation validation.\n"
+)
+
 
 class UptimeImpactTest(unittest.TestCase):
     def setUp(self):
@@ -71,6 +78,75 @@ class UptimeImpactTest(unittest.TestCase):
             plan._reconcile_signed_baseline(
                 self.installed, plan._inventory(self.installed), baseline,
                 plan._inventory(self.target), {})
+
+    def test_rc41_exact_transport_bridge_is_only_an_installed_projection(self):
+        self.put("release-manifest.json", "signed manifest", "signed manifest")
+        self.put("dashboard/web/status.css", "old", "new")
+        bridge = self.target / "bin/dsm"
+        bridge.parent.mkdir()
+        bridge.write_bytes(BRIDGE_BYTES)
+        bridge.chmod(0o644)
+        actual = plan._inventory(self.installed)
+        target = plan._inventory(self.target)
+        baseline = dict(actual, **{"bin/dsm": target["bin/dsm"]})
+        original_target, original_baseline = dict(target), dict(baseline)
+        adjusted, counts = plan._reconcile_signed_baseline(
+            self.installed, actual, baseline, target, {})
+        self.assertNotIn("bin/dsm", adjusted)
+        self.assertEqual(counts["installer_retired_transport_bridge"], 1)
+        self.assertEqual({name for name in actual.keys() | adjusted.keys()
+                          if actual.get(name) != adjusted.get(name)},
+                         {"dashboard/web/status.css"})
+        self.assertEqual(target, original_target)
+        self.assertEqual(baseline, original_baseline)
+        self.assertEqual(bridge.read_bytes(), BRIDGE_BYTES)
+        self.assertFalse((self.installed / "bin/dsm").exists())
+
+    def test_rc41_bridge_does_not_exempt_other_missing_or_changed_members(self):
+        self.put("release-manifest.json", "signed manifest", "signed manifest")
+        actual = plan._inventory(self.installed)
+        bridge = self.target / "bin/dsm"
+        bridge.parent.mkdir()
+        for data, mode in ((BRIDGE_BYTES + b"changed", 0o644),
+                           (BRIDGE_BYTES, 0o755)):
+            with self.subTest(data=data, mode=mode):
+                bridge.write_bytes(data)
+                bridge.chmod(mode)
+                target = plan._inventory(self.target)
+                with self.assertRaisesRegex(ValueError, "installed signed baseline file missing: bin/dsm"):
+                    plan._reconcile_signed_baseline(self.installed, actual, target, target, {})
+        bridge.write_bytes(BRIDGE_BYTES)
+        bridge.chmod(0o644)
+        target = plan._inventory(self.target)
+        unexpected_target = dict(target)
+        unexpected_target.pop("bin/dsm")
+        with self.assertRaisesRegex(ValueError, "installed drift on changed release path: bin/dsm"):
+            plan._reconcile_signed_baseline(self.installed, actual, target, unexpected_target, {})
+        target["bin/other"] = target["bin/dsm"]
+        with self.assertRaisesRegex(ValueError, "installed signed baseline file missing: bin/other"):
+            plan._reconcile_signed_baseline(self.installed, actual, target, target, {})
+
+    def test_rc41_retained_transport_bridge_is_not_normalized(self):
+        self.put("release-manifest.json", "signed manifest", "signed manifest")
+        bridge = self.target / "bin/dsm"
+        bridge.parent.mkdir()
+        bridge.write_bytes(BRIDGE_BYTES)
+        bridge.chmod(0o644)
+        target = plan._inventory(self.target)
+        installed = self.installed / "bin/dsm"
+        installed.parent.mkdir()
+        for data in (BRIDGE_BYTES, b"unexpected executable"):
+            with self.subTest(data=data):
+                installed.write_bytes(data)
+                installed.chmod(0o644)
+                with self.assertRaisesRegex(ValueError, "unexpected installed transport-only bridge: bin/dsm"):
+                    plan._reconcile_signed_baseline(self.installed, plan._inventory(self.installed),
+                                                    target, target, {})
+        installed.unlink()
+        installed.mkdir()
+        with self.assertRaisesRegex(ValueError, "unexpected installed transport-only bridge: bin/dsm"):
+            plan._reconcile_signed_baseline(self.installed, plan._inventory(self.installed),
+                                            target, target, {})
 
     def test_rc37_local_agent_config_requires_exact_review(self):
         """Only an explicitly reviewed digest can preserve local agent.conf."""
