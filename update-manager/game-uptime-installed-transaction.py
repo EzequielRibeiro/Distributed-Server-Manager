@@ -519,6 +519,11 @@ def _advance_verified_baseline(outcome, digest, tx, checkpoint):
     """
     if outcome != "verified":
         return
+    _publish_verified_baseline(digest, tx, checkpoint)
+
+
+def _publish_verified_baseline(digest, tx, checkpoint, *, conventional_reconciliation=False):
+    """Reuse exact signed-tree verification and atomic history retention."""
     review = _load("game-uptime-operational-release-review.py")
     plan = _load("game-uptime-plan.py")
     bootstrap = _load("game-uptime-bootstrap.py")
@@ -531,6 +536,11 @@ def _advance_verified_baseline(outcome, digest, tx, checkpoint):
     previous = review.verify_installed_baseline()
     overrides = plan._reviewed_local_overlays(baseline)
     signed = plan._inventory(TARGET)
+    if conventional_reconciliation and overrides:
+        previous_signed = plan._inventory(baseline / "payload")
+        for name in overrides:
+            if previous_signed.get(name) != signed.get(name):
+                raise InstalledTransactionBlocked("reviewed_override_release_default_changed:" + name)
     installed = plan._inventory(INSTALLED, signed_paths=set(signed))
     plan._reconcile_signed_baseline(INSTALLED, installed, signed, signed, overrides)
     if previous == proof:
@@ -557,6 +567,41 @@ def _advance_verified_baseline(outcome, digest, tx, checkpoint):
         raise InstalledTransactionBlocked("staged_baseline_reference_changed")
     checkpoint()
     bootstrap._exchange(baseline, history)
+
+
+def reconcile_conventional_baseline(expected_digest):
+    """Reconcile only the already installed, independently reviewed release.
+
+    This is not an update or a no-drain transaction outcome. The conventional
+    and retained update paths share the persistent admission mutex, so never
+    run this during either path or while recovery evidence is outstanding.
+    """
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
+        raise InstalledTransactionBlocked("verified_archive_digest_required")
+    _require_trusted_snapshot(TARGET)
+    with _installed_runtime_imports():
+        from game_uptime_maintenance_hold import observe
+        from game_uptime_privileged_flock import exclusive_update_admission
+
+        with exclusive_update_admission(provision=False):
+            def checkpoint():
+                if (observe().get("active") is not False
+                        or any(os.path.lexists(STATE / name) for name in (
+                            "no-drain-release-binding.json", "no-drain-agent-inventory.json"))):
+                    raise InstalledTransactionBlocked("existing_hold_or_recovery_unverified")
+                # Validate both regular version files; require exact release
+                # identity, not just equal semantic-version precedence.
+                _version_key(INSTALLED)
+                _version_key(TARGET)
+                if ((INSTALLED / "version").read_text(encoding="ascii").strip()
+                        != (TARGET / "version").read_text(encoding="ascii").strip()):
+                    raise InstalledTransactionBlocked("reviewed_release_not_currently_installed")
+
+            checkpoint()
+            _publish_verified_baseline(expected_digest, uuid.uuid4().hex, checkpoint,
+                                       conventional_reconciliation=True)
+    return {"status": "baseline_reconciled", "release_sha256": expected_digest,
+            "game_drain_performed": False, "live_no_drain_authorized": False}
 
 
 def _run_installed():
@@ -956,12 +1001,14 @@ def main():
             result = recover(sys.argv[2])
         elif sys.argv[1:] == ["--provision-operational-inputs"]:
             result = provision_operational_inputs()
+        elif len(sys.argv) == 3 and sys.argv[1] == "--reconcile-conventional-baseline":
+            result = reconcile_conventional_baseline(sys.argv[2])
         elif len(sys.argv) == 2:
             result = run(sys.argv[1])
         else:
             raise InstalledTransactionBlocked("exactly_one_reviewed_payload_or_recovery_id_required")
         print(json.dumps(result, sort_keys=True))
-        return 0 if result["status"] in ("verified", "provisioned") else 2
+        return 0 if result["status"] in ("verified", "provisioned", "baseline_reconciled") else 2
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
         print(json.dumps({"status": "blocked", "reason": str(exc)[:1000],
                           "ordinary_draining_fallback": False}, sort_keys=True))
