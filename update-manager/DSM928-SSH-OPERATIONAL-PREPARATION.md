@@ -178,6 +178,23 @@ automatic enrollment. A changed release default remains blocking. The baseline
 must be advanced to the next verified signed release after a successful
 transaction and terminal release, never after rollback. Retain prior evidence.
 
+After successful conventional maintenance, a previous signed baseline can
+remain stale. From the independently audited, already published root updater
+snapshot, explicitly reconcile only the current installed signed release:
+
+```bash
+sudo python3 -I -S -B /usr/local/libexec/capivara-dsm-928-updater/update-manager/game-uptime-installed-transaction.py --reconcile-conventional-baseline EXPECTED_ARCHIVE_SHA256
+```
+
+The fixed `reviewed-release` must contain that exact previously installed
+signed archive and independently reviewed commit, not the next candidate.
+Use the independently approved archive digest. The existing update mutex,
+hold/recovery check, signed inventory reconciliation, and atomic history
+retention apply. No product file, configuration, game unit or backup is
+changed; this operation does not grant operational no-drain admission.
+If any check fails, preserve the old baseline and review the blocker; never
+edit version files, clear recovery evidence or enroll new overrides to pass.
+
 The control-plane services must start with `PYTHONPYCACHEPREFIX=/dev/null` and
 `PYTHONDONTWRITEBYTECODE=1`; the installed owner checks the actual Controller
 and Worker processes before activation and after restart/rollback. Existing
