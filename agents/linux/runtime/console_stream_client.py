@@ -26,6 +26,9 @@ MAX_STREAM_BYTES = 4 * 1024 * 1024
 _QUEUE: deque[dict[str, Any]] = deque()
 _CONDITION = threading.Condition()
 _STARTED = False
+_READER_LOCK = threading.Lock()
+_READER_SOCKET: socket.socket | None = None
+_REFRESH_HISTORY = threading.Event()
 
 def _log(message: str) -> None:
     print(f"console-stream: {message}", file=sys.stderr, flush=True)
@@ -49,6 +52,9 @@ def _take_batch(timeout: float) -> list[dict[str, Any]]:
             _CONDITION.wait(remaining)
         result = []
         while _QUEUE and len(result) < MAX_BATCH_EVENTS:
+            candidate = _QUEUE[0]
+            if result and len(_frame_bytes({"kind": "console-batch", "events": result + [candidate]})) > 256 * 1024:
+                break
             result.append(_QUEUE.popleft())
         return result
 
@@ -64,34 +70,59 @@ def _requeue_front(events: list[dict[str, Any]]) -> None:
         _CONDITION.notify_all()
 
 
+def _refresh_history() -> None:
+    # A new Controller process has an empty ring. Reconnect the local reader
+    # to send its bounded journal snapshot again, including idle instances.
+    with _READER_LOCK:
+        _REFRESH_HISTORY.set()
+        if _READER_SOCKET is not None:
+            try:
+                _READER_SOCKET.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
 def _reader_loop() -> None:
+    global _READER_SOCKET
     last_error = ""
+    last_cursor = ""
     while True:
         client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             client.settimeout(5)
             client.connect(SOCKET_PATH)
-            client.sendall(b'{"operation":"follow"}\n')
+            with _READER_LOCK:
+                if _REFRESH_HISTORY.is_set():
+                    last_cursor = ""
+                    _REFRESH_HISTORY.clear()
+                request = {"operation": "follow"}
+                if last_cursor:
+                    request["after_cursor"] = last_cursor
+                client.sendall(json.dumps(request).encode("utf-8") + b"\n")
+                _READER_SOCKET = client
             client.settimeout(None)
-            stream = client.makefile("rb")
             last_error = ""
-            for raw in stream:
-                try:
-                    value = json.loads(raw.decode("utf-8", errors="replace"))
-                except (ValueError, json.JSONDecodeError):
-                    continue
-                if isinstance(value, dict) and value.get("instance_id") and value.get("cursor") and value.get("line"):
-                    _enqueue(value)
+            with client.makefile("rb") as stream:
+                for raw in stream:
+                    try:
+                        value = json.loads(raw.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                    if isinstance(value, dict) and value.get("instance_id") and value.get("cursor") and value.get("line"):
+                        _enqueue(value)
+                        cursor = str(value["cursor"])
+                        if not value.get("historical") and cursor.startswith("s="):
+                            last_cursor = cursor
         except OSError as exc:
             message = str(exc)
             if message != last_error:
                 _log(f"local journal reader unavailable: {message}")
                 last_error = message
         finally:
-            try:
-                client.close()
-            except OSError:
-                pass
+            with _READER_LOCK:
+                if _READER_SOCKET is client:
+                    _READER_SOCKET = None
+            client.close()
         time.sleep(CONNECT_RETRY_SECONDS)
 
 def _connection(controller_url: str):
@@ -160,6 +191,7 @@ from game_uptime_finalization_flock import tracked_agent_operation
 
 def _sender_loop(config: dict[str, Any]) -> None:
     last_error = ""
+    controller_epoch = None
     while True:
         connection = None
         inflight: list[dict[str, Any]] = []
@@ -178,15 +210,20 @@ def _sender_loop(config: dict[str, Any]) -> None:
                         break
                     batch = _take_batch(min(0.25, max(0.0, KEEPALIVE_SECONDS - (now - last_send))))
                     if batch:
-                        sent_bytes += _send_chunk(connection, {"kind": "console-batch", "events": batch})
                         inflight.extend(batch)
+                        sent_bytes += _send_chunk(connection, {"kind": "console-batch", "events": batch})
                         last_send = time.monotonic()
                         continue
                     if time.monotonic() - last_send >= KEEPALIVE_SECONDS:
                         sent_bytes += _send_chunk(connection, {"kind": "keepalive", "sent_at": time.time()})
                         last_send = time.monotonic()
-                _finish_stream(connection)
+                result = _finish_stream(connection)
                 inflight.clear()
+                epoch = result.get("console_epoch")
+                if (isinstance(epoch, str) and controller_epoch is not None and epoch != controller_epoch) or last_error:
+                    _refresh_history()
+                if isinstance(epoch, str):
+                    controller_epoch = epoch
                 if last_error:
                     _log("Controller stream recovered")
                     last_error = ""

@@ -7,6 +7,7 @@ for protected instance roots over an Agent-only Unix socket.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ from pathlib import Path
 import pwd
 import grp
 import re
+import select
 import socket
 import struct
 import stat
@@ -25,6 +27,9 @@ SOCKET_PATH = Path(os.environ.get("CAPIVARA_AGENT_CONSOLE_READER_SOCKET", "/run/
 UNIT_RE = re.compile(r"^capivara-instance-([A-Za-z0-9._-]{1,191})\.service$")
 MAX_REQUEST_BYTES = 4096
 MAX_MESSAGE_BYTES = 8192
+HISTORY_LINES = 200
+JOURNAL_CURSOR_RE = re.compile(r"s=[A-Za-z0-9=;_-]{1,1022}")
+JOURNAL_FIELDS = "MESSAGE,PRIORITY,_SYSTEMD_UNIT,UNIT,OBJECT_SYSTEMD_UNIT"
 
 
 def _peer_uid(connection: socket.socket) -> int | None:
@@ -64,11 +69,17 @@ def _instance_unit(payload: dict) -> tuple[str, re.Match[str] | None]:
     # _SYSTEMD_UNIT. Messages emitted by systemd itself during stop/start use
     # UNIT or OBJECT_SYSTEMD_UNIT while _SYSTEMD_UNIT points at the manager.
     # Accept only values that still pass the strict Capivara instance allowlist.
-    for key in ("OBJECT_SYSTEMD_UNIT", "UNIT", "_SYSTEMD_UNIT"):
-        unit = str(payload.get(key) or "").strip()
-        match = UNIT_RE.fullmatch(unit)
-        if match is not None:
-            return unit, match
+    unit = str(payload.get("_SYSTEMD_UNIT") or "").strip()
+    match = UNIT_RE.fullmatch(unit)
+    if match is not None:
+        return unit, match
+    # User-controlled fields must not override the trusted originating unit.
+    if unit == "init.scope":
+        for key in ("OBJECT_SYSTEMD_UNIT", "UNIT"):
+            unit = str(payload.get(key) or "").strip()
+            match = UNIT_RE.fullmatch(unit)
+            if match is not None:
+                return unit, match
     return "", None
 
 
@@ -88,46 +99,106 @@ def _event(payload: dict) -> dict | None:
     }
 
 
-def _follow(connection: socket.socket) -> None:
-    command = [
-        "journalctl",
-        "--follow",
-        "--lines=0",
-        "--no-pager",
-        "--output=json",
-        "--unit=capivara-instance-*.service",
-    ]
-    process = subprocess.Popen(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        stdin=subprocess.DEVNULL,
-        text=False,
-        bufsize=0,
-    )
+def _send_event(connection: socket.socket, raw: bytes, *, instance_id: str | None = None) -> None:
+    try:
+        payload = json.loads(raw.decode("utf-8", errors="replace"))
+    except ValueError:
+        return
+    if not isinstance(payload, dict):
+        return
+    event = _event(payload)
+    if event is None or (instance_id is not None and event["instance_id"] != instance_id):
+        return
+    if instance_id is not None:
+        event["historical"] = True
+    connection.sendall(json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n")
+
+
+def _journal_command(unit: str) -> list[str]:
+    return ["journalctl", "--no-pager", "--output=json", f"--output-fields={JOURNAL_FIELDS}", f"--unit={unit}"]
+
+
+def _snapshot(connection: socket.socket, boundary: str) -> None:
+    # Discover local loaded game units, not client-supplied paths or unit names.
+    # A per-unit limit prevents a noisy server from hiding an idle server's tail.
+    try:
+        units = subprocess.run(
+            ["systemctl", "list-units", "--type=service", "--all", "--plain", "--no-legend", "--no-pager", "capivara-instance-*.service"],
+            capture_output=True, timeout=5, check=True,
+        ).stdout.decode("utf-8", errors="replace").splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return
+    for row in units:
+        if select.select([connection], [], [], 0)[0]:
+            return
+        unit = row.split()[0] if row.split() else ""
+        match = UNIT_RE.fullmatch(unit)
+        if match is None:
+            continue
+        try:
+            history = subprocess.run(
+                _journal_command(unit) + [f"--lines={HISTORY_LINES}", f"--until={boundary}"],
+                capture_output=True, timeout=5, check=True,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        for raw in history.splitlines()[-HISTORY_LINES:]:
+            _send_event(connection, raw, instance_id=match.group(1))
+
+
+def _follow(connection: socket.socket, after_cursor: str = "") -> None:
+    connection.settimeout(2)
+    # Snapshot first, then follow from the same boundary: no gap between the
+    # historical tail and live events. A boundary duplicate is cursor-deduped
+    # by the Controller. No generic journal access leaves the root helper.
+    boundary = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f UTC")
+    try:
+        if not JOURNAL_CURSOR_RE.fullmatch(after_cursor):
+            after_cursor = ""
+            _snapshot(connection, boundary)
+        if select.select([connection], [], [], 0)[0]:
+            return
+        position = f"--after-cursor={after_cursor}" if after_cursor else f"--since={boundary}"
+        process = subprocess.Popen(
+            _journal_command("capivara-instance-*.service") + ["--follow", "--lines=all", position],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, bufsize=0,
+        )
+    except OSError:
+        return
+    retry_snapshot = False
     try:
         assert process.stdout is not None
-        for raw in process.stdout:
-            try:
-                payload = json.loads(raw.decode("utf-8", errors="replace"))
-            except (ValueError, json.JSONDecodeError):
-                continue
-            if not isinstance(payload, dict):
-                continue
-            event = _event(payload)
-            if event is None:
-                continue
-            try:
-                connection.sendall(json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n")
-            except (BrokenPipeError, ConnectionResetError, OSError):
+        pending = b""
+        while True:
+            ready, _, _ = select.select([connection, process.stdout], [], [])
+            # A peer closing its socket wakes select even if the journal is idle.
+            # Messages after the one request are not part of this protocol.
+            if connection in ready:
+                return
+            chunk = os.read(process.stdout.fileno(), 65536)
+            if not chunk:
+                # A rotated/invalid cursor can make journalctl exit. Fall back
+                # once to the per-unit tail, never loop on the stale cursor.
+                retry_snapshot = bool(after_cursor) and process.wait(timeout=2) != 0
                 break
+            rows = (pending + chunk).split(b"\n")
+            pending = rows.pop()
+            for raw in rows:
+                _send_event(connection, raw)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
     finally:
+        if process.stdout is not None:
+            process.stdout.close()
         if process.poll() is None:
             process.terminate()
             try:
                 process.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 process.kill()
+                process.wait()
+    if retry_snapshot:
+        _follow(connection)
 
 
 INSTANCE_ROOT = Path("/var/lib/capivara-instances")
@@ -187,15 +258,16 @@ def _instance_storage_bytes(instance_id: str) -> int | None:
 def _handle(connection: socket.socket, allowed_uid: int) -> None:
     with connection:
         peer_uid = _peer_uid(connection)
-        if peer_uid is not None and peer_uid != allowed_uid:
+        if peer_uid != allowed_uid:
             return
         try:
+            connection.settimeout(5)
             request = _read_request(connection)
-        except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+        except (OSError, ValueError, UnicodeDecodeError):
             return
         operation = str(request.get("operation") or "").strip().lower()
         if operation == "follow":
-            _follow(connection)
+            _follow(connection, str(request.get("after_cursor") or ""))
         elif operation == "storage_usage" and peer_uid == allowed_uid:
             used = _instance_storage_bytes(str(request.get("instance_id") or ""))
             try:
