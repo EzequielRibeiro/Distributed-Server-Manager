@@ -133,24 +133,45 @@ class ProbeContractTest(unittest.TestCase):
         class Handler:
             def __init__(self, path):
                 self.path = path
-                self.headers = {}
+                # HTTP sends duplicate headers separately, not as a dict.
+                self.headers = []
 
             def send_header(self, name, value):
-                self.headers[name] = value
+                self.headers.append((name.lower(), value))
 
             def end_headers(self):
                 pass
 
         legacy = type("Legacy", (), {"DashboardHandler": Handler})
         install_transport_security_headers(legacy, scheme="https")
+        for configured in (True, False):
+            with patch.dict(os.environ, {ENVIRONMENT: json.dumps({AGENT: URL} if configured else {})}):
+                for path, customer_page in (("/customer.html", True), ("/customer-instance.html?instance=i", True),
+                                            ("/controller-instance.html", False), ("/api/customer/session", False)):
+                    with self.subTest(path=path, configured=configured):
+                        enabled = configured and customer_page
+                        handler = Handler(path)
+                        # Legacy DashboardHandler.send_file/send_json emits this
+                        # before the transport wrapper adds its complete policy.
+                        handler.send_header("Content-Security-Policy", "default-src 'self'")
+                        handler.end_headers()
+                        policies = [value for header, value in handler.headers if header == "content-security-policy"]
+                        self.assertEqual(len(policies), 1 if enabled else 2)
+                        self.assertEqual(PROBE_PATH in policies[-1], enabled)
+                        self.assertNotIn(HOST, "\n".join(policies))
+                        self.assertIn("script-src 'self'", policies[-1])
+                        self.assertIn("frame-ancestors 'none'", policies[-1])
+                        if enabled:
+                            self.assertIn(f"connect-src 'self' https://*:*{PROBE_PATH};", policies[0])
+                        else:
+                            self.assertIn("default-src 'self'", policies)
+
+        # Do not swallow independent, explicit route-specific restrictions.
         with patch.dict(os.environ, {ENVIRONMENT: json.dumps({AGENT: URL})}):
-            for path, enabled in (("/customer.html", True), ("/customer-instance.html?instance=i", True),
-                                  ("/controller-instance.html", False), ("/api/customer/session", False)):
-                handler = Handler(path)
-                handler.end_headers()
-                csp = handler.headers["Content-Security-Policy"]
-                self.assertEqual(PROBE_PATH in csp, enabled)
-                self.assertNotIn(HOST, csp)
+            handler = Handler("/customer-instance.html")
+            handler.send_header("Content-Security-Policy", "connect-src 'none'")
+            handler.end_headers()
+            self.assertIn(("content-security-policy", "connect-src 'none'"), handler.headers)
 
 
 @unittest.skipUnless(shutil.which("openssl"), "openssl required for isolated TLS fixture")

@@ -164,7 +164,18 @@ def install_transport_security_headers(legacy, *, scheme: str) -> None:
     previous_send_header = handler.send_header
     previous_end_headers = handler.end_headers
 
+    def customer_probe_enabled(self):
+        path = getattr(self, "path", "").split("?", 1)[0]
+        return path in {"/customer.html", "/customer-instance.html"} and bool(configured_probes())
+
     def send_header(self, keyword, value):
+        if (str(keyword).lower() == "content-security-policy"
+                and value == "default-src 'self'" and customer_probe_enabled(self)):
+            # Legacy send_file adds this generic policy before end_headers.
+            # Browsers intersect policies, so its default-src would veto the
+            # transport policy's external connect-src. Replace only that legacy
+            # default on the two opt-in customer pages; keep other policies.
+            return
         if scheme == "https" and str(keyword).lower() == "set-cookie":
             cookie = str(value)
             lower = cookie.lower()
@@ -179,8 +190,7 @@ def install_transport_security_headers(legacy, *, scheme: str) -> None:
         # Security headers belong to the final HTTP transport boundary rather
         # than authentication, static-file delivery, or individual routes.
         connect = "'self'"
-        path = getattr(self, "path", "").split("?", 1)[0]
-        if path in {"/customer.html", "/customer-instance.html"} and configured_probes():
+        if customer_probe_enabled(self):
             # Keep tenant-specific hostnames out of shared response headers.
             connect += f" https://*:*{PROBE_PATH}"
         previous_send_header(
