@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "kind": "CapivaraPrivateCandidateSourceMap",
+  "candidate_version": "2.0.133-rc.43",
+  "approved_source_commit": "c8af3c6a8412a1a2faaaa3b29a9b8928a97957a7",
+  "approved_source_tree": "7d9d26921e3711c224322b743bbf793788c1f945",
+  "packaging_only_paths": [
+    "version",
+    "release/readiness-v2.json",
+    "release/RELEASE_NOTES_2.0.133-rc.43.md",
+    "release/private-candidate-source-map.json"
+  ],
+  "publish_release": false,
+  "release_authorized": false
+}
