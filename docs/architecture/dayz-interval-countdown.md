@@ -124,3 +124,15 @@ Linux native shutdown are still outstanding. No production change.
 Validation: 30 focused tests and 5 static Agent parity tests; 4 isolated
 worker tests with infrastructure imports stubbed. Full CI and actual systemd
 retained-field behavior remain to be verified.
+
+## CI compatibility follow-up
+
+The previous head had 25/30 workflows succeeded; two release authorization
+gates remained blocked intentionally and three runtime/DayZ/arbitration
+workflows exercised the old interval receipt and due semantics. Existing
+integration tests now supply authenticated typed receipts and verify the
+provisional request anchor, immutable redelivery with policy writes blocked,
+and distinct fixed-mode/scheduled-start dispatch. The Controller preserves
+Agent failure detail, explicit five-minute expiry and fails immediately on
+conflicting preparation owners/due times. These are contract changes, not
+relaxed validation. Await full CI at the updated head.

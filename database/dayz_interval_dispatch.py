@@ -109,13 +109,13 @@ def authorize_interval_start(repository, command, policy, now):
         if requirement.get("interval_policy") != typed or saved.get("native_interval_run_id") != run_id:
             return fail("DayZ interval policy changed after authorization")
         if command["status"] == "queued" and not timedelta(0) <= now - created <= timedelta(minutes=5):
-            return fail("DayZ interval start request expired")
+            return fail("DayZ interval start request expired: preparation not confirmed within 5 minutes")
         command["native_bootstrap"] = requirement
         return True
     if command["status"] == "delivered":
         return False
     if not timedelta(0) <= now - created <= timedelta(minutes=5):
-        return fail("DayZ interval start request expired")
+        return fail("DayZ interval start request expired: preparation not confirmed within 5 minutes")
     if policy["active_run_id"] and not worker:
         return fail("DayZ scheduled maintenance is already active")
 
@@ -130,14 +130,14 @@ def authorize_interval_start(repository, command, policy, now):
             native.enqueue(agent_id=aid, instance_id=iid, due_at=due, requested_by=owner,
                            interval_seconds=typed["interval_seconds"], policy_revision=typed["policy_revision"])
             return False
-    except DayZNativeRestartCommandConflict:
-        return False
+    except DayZNativeRestartCommandConflict as exc:
+        return fail("DayZ interval start bootstrap blocked: " + str(exc))
     except (KeyError, ValueError, PermissionError) as exc:
         return fail(str(exc))
     if prepared["status"] in {"queued", "delivered"}:
         return False
     if prepared["status"] != "completed":
-        return fail("DayZ interval preparation failed")
+        return fail("DayZ interval preparation failed: " + str(prepared.get("last_error") or "see Agent result"))
     envelope = prepared.get("result") or {}
     receipt = envelope.get("result") or {}
     try:
@@ -157,7 +157,7 @@ def authorize_interval_start(repository, command, policy, now):
     except (AttributeError, KeyError, ValueError, TypeError):
         valid = False
     if not valid:
-        return fail("DayZ interval preparation acknowledgement is invalid")
+        return fail("DayZ interval preparation acknowledgement is incomplete or mismatched")
     requirement = {"command_id": prepared["command_id"], "due_at": _stamp(due), "interval_policy": typed}
     # The stored parameters slot is internal; public enqueue continues to reject
     # user-supplied start parameters. Commit before issuing the Agent command.

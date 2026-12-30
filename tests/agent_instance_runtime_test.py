@@ -258,6 +258,7 @@ class ControllerInstanceRuntimeQueueTest(unittest.TestCase):
 
     def test_dayz_start_bootstrap_waits_for_authenticated_native_result(self):
         from maintenance_repository import MaintenanceRepository
+        from datetime import datetime, timezone
         with self.backend.transaction() as connection:
             connection.execute("UPDATE instances SET game_id='dayz' WHERE id=?", ("instance-one",))
         MaintenanceRepository(self.backend).set_policy("instance-one", {
@@ -290,9 +291,11 @@ class ControllerInstanceRuntimeQueueTest(unittest.TestCase):
             "agent_id": "agent-instance",
             "native_restart_result": {
                 "command_id": prepared["command_id"], "instance_id": "instance-one",
-                "status": "completed", "result": {
+                "status": "completed", "generated_at": datetime.now(timezone.utc).isoformat(), "result": {
                     "kind": "CapivaraDayZNativeRestartPrepared",
                     "materialized": True, "due_at": prepared["due_at"],
+                    "deadline_minutes": 480,
+                    "interval_policy": {key:prepared["payload"][key] for key in ("schedule_mode","interval_seconds","policy_revision")},
                 },
             },
         }, headers=self.headers, backend=self.backend)
