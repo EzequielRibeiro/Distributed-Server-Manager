@@ -85,7 +85,7 @@ def _observed_state(adapter_state: dict[str, Any] | None, fallback: Any) -> str:
     if active in {"inactive","deactivating"}:return "stopped"
     if active=="activating":return "starting"
     return str(fallback or "unknown")
-def list_instances(config: dict[str, Any]) -> list[dict[str, Any]]:
+def list_instances(config: dict[str, Any], *, boot_observations=None) -> list[dict[str, Any]]:
     local_agent=str(config.get("agent_id") or "").strip();values=[]
     try:paths=sorted(INSTANCE_DIR.glob("*.json"))
     except OSError:paths=[]
@@ -94,6 +94,12 @@ def list_instances(config: dict[str, Any]) -> list[dict[str, Any]]:
         if item and str(item.get("agent_id") or "")==local_agent:
             try:adapter_state=_adapter_state(item)
             except (AdapterError,OSError,RuntimeError,ValueError):adapter_state=None
+            if boot_observations is not None and item.get("game_id") == "dayz" and item.get("adapter") == "systemd":
+                from dayz_interval_boot_observation import MAX_OBSERVATIONS, boot_observation, read_ticket
+                if len(boot_observations) < MAX_OBSERVATIONS:
+                    ticket = read_ticket(item.get("instance_id"))
+                    proof = boot_observation(item, adapter_state, ticket=ticket, observed_at=datetime.now(timezone.utc))
+                    if proof is not None:boot_observations.append(proof)
             values.append({"instance_id":item.get("instance_id"),"game_id":item.get("game_id"),"environment_id":item.get("environment_id"),"adapter":item.get("adapter"),"observed_state":_observed_state(adapter_state,item.get("observed_state","unknown"))})
     return values
 def status(config: dict[str, Any], instance_id: str) -> dict[str, Any]:
@@ -227,7 +233,8 @@ def remove(config: dict[str, Any], instance_id: str) -> dict[str, Any]:
             increment("lifecycle_remove");return {"schema_version":1,"kind":"CapivaraInstanceRemoval","scope":"instance-local","instance_id":instance_id,"agent_id":str(config.get("agent_id") or ""),"shared_game_data_preserved":True,"already_absent":True,"operation":{"action":"remove","changed":False,"idempotent":True}}
         from privileged_materialization import remove as remove_materialized_runtime
         result=remove_materialized_runtime(config,instance_id);increment("lifecycle_remove");return {"schema_version":1,"kind":"CapivaraInstanceRemoval","scope":"instance-local","instance_id":instance_id,"agent_id":str(config.get("agent_id") or ""),"shared_game_data_preserved":True,"already_absent":False,"operation":result}
-def inventory(config:dict[str,Any])->list[dict[str,Any]]:return list_instances(config)
+def inventory(config:dict[str,Any], *, boot_observations=None)->list[dict[str,Any]]:
+    return list_instances(config, boot_observations=boot_observations)
 def _history(command_id:str)->Path:return HISTORY_DIR/f"{_token(command_id,'command_id')}.json"
 def _result(command_id:str)->Path:return RESULT_DIR/f"{_token(command_id,'command_id')}.json"
 def handle_command(config:dict[str,Any],command:dict[str,Any])->dict[str,Any]:

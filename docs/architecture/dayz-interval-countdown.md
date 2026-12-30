@@ -190,3 +190,23 @@ regressions (including pending-start edits, disabled policy, unchanged-due
 revision, terminal release and fixed mode) plus 42 interval/boot tests passed.
 No activation of the pending systemd pre-start hook, no Windows proof, no
 physical game test, and no merge, deployment, active XML edit or restart.
+
+## Authenticated heartbeat transport
+
+CI on 7745f92 completed 28/30 workflows, including DayZ Native Restart.
+Only the two release readiness/final validation workflows failed; publication
+remains held. Linux inventory now samples a running systemd process, reads
+a bounded pre-start ticket from a root-owned non-writable-by-customer directory
+(/var/lib/capivara-dayz-prestart/<instance_id>.json), rejects links and nonregular
+files, and compares the boot/invocation IDs, process identity and current
+configuration digest. An absent or invalid ticket produces no observation.
+The authenticated active-Agent full heartbeat applies at most 64 unique
+observations through the atomic recovery transaction; result flushes, wrong
+owners, replay and non-current bindings do not rearm the interval. Database
+errors are logged and reported as unavailable rather than successful recovery.
+No ticket directory, hook, or service change is installed by this increment.
+
+45 focused interval tests and 5 static parity tests passed in the local
+fixture; CI now explicitly discovers all interval tests. The trusted
+pre-start producer, package/unit integration and reconciliation arbitration
+remain outstanding. Validate with real systemd/DayZ before enabling production.

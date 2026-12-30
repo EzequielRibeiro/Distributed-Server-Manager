@@ -175,3 +175,38 @@ def persist_boot_recovery(repository, *, agent_id, observation, now):
             f"UPDATE instance_maintenance_state SET next_due_at={ph},last_error=NULL,updated_at={ph} WHERE instance_id={ph}",
             (binding["effective_due_at"],stamp,iid))
         return binding
+
+
+def apply_heartbeat_boot_observations(repository, *, agent_id, body, now):
+    """Bounded optional evidence from an already-authenticated full heartbeat."""
+    if not isinstance(body,dict) or body.get("result_flush"):
+        return 0
+    observations=body.get("dayz_interval_boot_observations")
+    if not isinstance(observations,list) or not 1 <= len(observations) <= 64:
+        return 0
+    seen=set()
+    for item in observations:
+        if not isinstance(item,dict):
+            return 0
+        iid=item.get("instance_id")
+        if not isinstance(iid,str) or not 1 <= len(iid) <= 191 or iid in seen:
+            return 0
+        seen.add(iid)
+    count=0
+    for item in observations:
+        if item.get("agent_id")!=agent_id:
+            continue
+        try:
+            ticket=item.get("pre_start")
+            process=item.get("process")
+            if not isinstance(ticket,dict) or not isinstance(process,dict):
+                continue
+            command=ticket.get("preparation_command_id")
+            if not isinstance(command,str) or not 1 <= len(command) <= 191:
+                continue
+            if persist_boot_recovery(repository,agent_id=agent_id,observation=item,now=now):
+                count+=1
+        except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
+            # Malformed optional evidence cannot prevent ordinary heartbeat.
+            continue
+    return count
