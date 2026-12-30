@@ -26,6 +26,7 @@ from dayz_messages import (
     interval_policy_for_command,
     materialize_shutdown_messages_xml,
     native_restart_plan,
+    startup_configuration_sha256,
 )
 from dayz_shutdown_diagnostic import suspected_linux_130_messages_issue
 from instance_runtime import get_instance, status as instance_status
@@ -128,6 +129,7 @@ def handle_command(
             path = materialize_shutdown_messages_xml(
                 Path(plan.messages_path), plan.message,
             )
+            configuration_sha256 = startup_configuration_sha256(record, deadline_minutes) if interval_policy is not None else None
 
         compatibility_warning = suspected_linux_130_messages_issue(record)
 
@@ -143,7 +145,7 @@ def handle_command(
                 "deadline_minutes": deadline_minutes,
                 "materialized": True,
                 "due_at": str(due_at),
-                **({"interval_policy": interval_policy} if interval_policy is not None else {}),
+                **({"interval_policy": interval_policy, "configuration_sha256": configuration_sha256} if interval_policy is not None else {}),
                 "compatibility_warning": compatibility_warning,
             },
             "generated_at": _now(),

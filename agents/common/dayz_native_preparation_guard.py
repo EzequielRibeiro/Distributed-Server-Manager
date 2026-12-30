@@ -107,6 +107,11 @@ def require_prepared_start(
     ]
     if root.tag != "messages" or len(found) != 1:
         raise RuntimeError("DayZ native start messages.xml was changed after preparation")
+    if payload.get("configuration_sha256") is not None:
+        from dayz_messages import startup_configuration_sha256
+        if startup_configuration_sha256(dict(record), deadline) != payload["configuration_sha256"]:
+            raise RuntimeError("DayZ native startup configuration changed after preparation")
+
 
 
 def systemd_interval_start_proof(

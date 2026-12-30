@@ -136,3 +136,36 @@ and distinct fixed-mode/scheduled-start dispatch. The Controller preserves
 Agent failure detail, explicit five-minute expiry and fails immediately on
 conflicting preparation owners/due times. These are contract changes, not
 relaxed validation. Await full CI at the updated head.
+
+## Boot recovery contract and daemon E2E follow-up
+
+CI on 969cf07 completed 27/30 workflows, with the two intentionally blocked
+release_authorized gates and one DayZ daemon E2E failure. The daemon test had
+looked for the preparation under the old schedule due, which is no longer
+its durable identity. It now looks up the exact start-request owner, gates
+the fixture start deterministically during the Agent A crash, simulates a
+systemd-shaped fresh start without invoking systemctl, and asserts both XML
+deadline=480 and effective due = startup + 480 minutes for both Agents.
+
+A Linux interval preparation now includes a pathless SHA-256 over resolved
+mission, arguments, server config and messages.xml; authorized start rechecks
+this exact configuration. The local pre-start ticket contract requires that
+same digest and policy, the new boot and invocation IDs, and the monotonic
+pre-start timestamp. The pure Controller validator rejects changed policy,
+configuration, old boot, missing pre-start ticket, expired windows, stale
+observations, and clock discontinuity. Its transaction helper preserves the
+original prep receipt, serializes on current instance ownership and policy,
+requires no active run or pending lifecycle mutation, and moves both due
+indexes together only for an authenticated, current proof. Replays are no-ops.
+
+These components are intentionally not wired into production boot yet.
+A trusted systemd unit pre-start launcher must persist the ticket before
+the game runs, correlate it with the actual process and current configuration,
+then transport it through authenticated heartbeat and invoke the transaction.
+Agent reconciliation must also avoid racing the scheduled offline window.
+No proof is inferred from a post-boot running PID or unchanged XML alone.
+The privileged unit hook/packaging, heartbeat integration, full CI and real
+systemd/DayZ validation remain outstanding. No live change.
+
+Local: 42 focused interval tests, including SQLite atomic boot recovery,
+plus 5 static parity tests; full daemon test needs repository CI.

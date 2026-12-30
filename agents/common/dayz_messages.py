@@ -271,6 +271,42 @@ def render_shutdown_messages_xml(message: DayZShutdownMessage, *, existing_xml: 
     return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' + body + "\n"
 
 
+def startup_configuration_sha256(record: dict[str, Any], deadline_minutes: int) -> str:
+    """Digest the exact local mission/config/XML/arguments without exposing paths.
+
+    Only used when stopped/pre-start or in a read-only correlation check.
+    Bound inputs keep untrusted instance files from becoming unbounded reads.
+    """
+    import hashlib
+    import json
+
+    plan = native_restart_plan(record, deadline_minutes)
+    root = _runtime_root(record)
+    digest = hashlib.sha256()
+    args = record.get("arguments") or []
+    if not isinstance(args, list):
+        raise DayZMessagesError("invalid DayZ startup arguments")
+    header = json.dumps({"mission": plan.mission, "arguments": args,
+                         "messages_path": plan.messages_path, "root": str(root)},
+                        sort_keys=True,separators=(",",":")).encode("utf-8")
+    if len(header)>65536:
+        raise DayZMessagesError("DayZ startup arguments too large")
+    digest.update(len(header).to_bytes(8,"big"));digest.update(header)
+    files = [Path(plan.messages_path)]
+    if not _argument(record, _MISSION_ARG):
+        raw = Path(_argument(record, _CONFIG_ARG) or "serverDZ.cfg")
+        files.append(_inside_trusted_roots(record, raw if raw.is_absolute() else root / raw, "DayZ server config"))
+    for path in files:
+        if not path.is_file():
+            raise DayZMessagesError("DayZ startup input is not a regular file")
+        with path.open("rb") as handle:
+            value=handle.read(1024*1024+1)
+        if len(value)>1024*1024:
+            raise DayZMessagesError("DayZ startup input exceeds fingerprint limit")
+        digest.update(len(value).to_bytes(8,"big"));digest.update(value)
+    return digest.hexdigest()
+
+
 def native_restart_plan(record: dict[str, Any], deadline_minutes: int, *, existing_xml: str | None = None) -> DayZNativeRestartPlan:
     instance_id = str(record.get("instance_id") or "").strip()
     if not instance_id:
