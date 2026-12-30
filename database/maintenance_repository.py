@@ -33,11 +33,16 @@ class MaintenanceRepository:
   if not iid or len(iid)>191:raise ValueError('valid instance_id is required')
   policy=normalize_policy(raw);current=(now or datetime.now(timezone.utc)).astimezone(timezone.utc);stamp=_stamp(current);ph=self.dialect.placeholder
   with self.session(transaction=True) as session:
-   instance=session.execute(f'SELECT agent_id FROM instances WHERE id={ph}',(iid,)).fetchone()
+   from dayz_interval_dispatch import _lock_instance
+   instance=_lock_instance(self,session,iid)
    if not instance:raise KeyError(iid)
    if not str(instance['agent_id'] or '').strip():raise ValueError('instance has no canonical Agent binding')
    old=session.execute(f'SELECT revision,created_at FROM instance_maintenance_policy WHERE instance_id={ph}',(iid,)).fetchone();state=session.execute(f'SELECT * FROM instance_maintenance_state WHERE instance_id={ph}',(iid,)).fetchone()
    if state and state['active_run_id']:raise RuntimeError('maintenance policy cannot change while a run is active')
+   if str(instance['game_id'] or '').lower()=='dayz':
+    pending=session.execute(f"SELECT command_id FROM agent_instance_commands WHERE instance_id={ph} AND action='start' AND status IN ('queued','delivered') AND parameters_json IS NOT NULL",(iid,)).fetchone()
+    if pending:raise RuntimeError('maintenance policy cannot change while an authorized DayZ start is active')
+    if policy['enabled'] and policy['schedule_mode']=='interval' and policy['interval_seconds']%60:raise ValueError('DayZ interval must be whole minutes')
    revision=int(old['revision'] or 0)+1 if old else 1;created=old['created_at'] if old else stamp;anchor=(state['last_completed_at'] if state else None) or stamp;due=next_due_at(policy,now=current,anchor=anchor)
    if old:session.execute(f'DELETE FROM instance_maintenance_policy WHERE instance_id={ph}',(iid,))
    session.execute('INSERT INTO instance_maintenance_policy(instance_id,enabled,schedule_mode,timezone,weekdays_json,start_time,interval_seconds,warning_offsets_json,warning_template,broadcast_enabled,coalesce_updates,revision,requested_by,created_at,updated_at) '+f'VALUES ({self.dialect.parameters(15)})',(iid,1 if policy['enabled'] else 0,policy['schedule_mode'],policy['timezone'],json.dumps(policy['weekdays'],separators=(',',':')),policy['start_time'],policy['interval_seconds'],json.dumps(policy['warning_offsets_seconds'],separators=(',',':')),policy['warning_template'],1 if policy['broadcast_enabled'] else 0,1 if policy['coalesce_updates'] else 0,revision,str(requested_by or '') or None,created,stamp))
@@ -81,8 +86,13 @@ class MaintenanceRepository:
  def ensure_run(self,instance_id:str,*,now:datetime|None=None)->dict[str,Any]|None:
   iid=str(instance_id);current=(now or datetime.now(timezone.utc)).astimezone(timezone.utc);ph=self.dialect.placeholder;selected=None
   with self.session(transaction=True) as session:
-   state=session.execute(f'SELECT next_due_at,active_run_id FROM instance_maintenance_state WHERE instance_id={ph}',(iid,)).fetchone();policy_row=session.execute(f'SELECT * FROM instance_maintenance_policy WHERE instance_id={ph}',(iid,)).fetchone();instance=session.execute(f'SELECT agent_id FROM instances WHERE id={ph}',(iid,)).fetchone()
+   from dayz_interval_dispatch import _lock_instance
+   instance=_lock_instance(self,session,iid)
+   state=session.execute(f'SELECT next_due_at,active_run_id FROM instance_maintenance_state WHERE instance_id={ph}',(iid,)).fetchone();policy_row=session.execute(f'SELECT * FROM instance_maintenance_policy WHERE instance_id={ph}',(iid,)).fetchone()
    if not state or not policy_row or not instance or not bool(policy_row['enabled']):return None
+   if str(instance['game_id'] or '').lower()=='dayz' and policy_row['schedule_mode']=='interval' and not state['active_run_id']:
+    pending=session.execute(f"SELECT command_id FROM agent_instance_commands WHERE instance_id={ph} AND action='start' AND status IN ('queued','delivered')",(iid,)).fetchone()
+    if pending:return None
    if state['active_run_id']:selected=str(state['active_run_id'])
    else:
     due=_parse(state['next_due_at']);policy=self._decode_policy(dict(policy_row));horizon=max(policy['warning_offsets_seconds'],default=0) if policy['broadcast_enabled'] else 0

@@ -254,7 +254,7 @@ class NativeRestartRepository:
         if status not in FINAL_STATES:
             raise ValueError("invalid native restart result status")
         now = utc_timestamp()
-        result_json = json.dumps(result, separators=(",", ":"), sort_keys=True)
+        result_json = json.dumps({k: v for k, v in result.items() if k != "controller_interval_binding"}, separators=(",", ":"), sort_keys=True)
         error = str(result.get("error") or "").strip()[:2000] or None
         ph = self.dialect.placeholder
         with self.session(transaction=True) as session:

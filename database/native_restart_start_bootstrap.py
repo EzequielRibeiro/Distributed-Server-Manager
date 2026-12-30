@@ -51,7 +51,7 @@ def authorize_dispatch(repository, command, *, now=None):
     ph = repository.dialect.placeholder
     with repository.session() as session:
         row = session.execute(
-            "SELECT i.game_id, p.enabled, s.next_due_at FROM instances i "
+            "SELECT i.game_id, p.enabled, p.schedule_mode, p.interval_seconds, p.revision, s.next_due_at, s.active_run_id FROM instances i "
             "LEFT JOIN instance_maintenance_policy p ON p.instance_id=i.id "
             "LEFT JOIN instance_maintenance_state s ON s.instance_id=i.id "
             f"WHERE i.id={ph} AND i.agent_id={ph}",
@@ -60,10 +60,20 @@ def authorize_dispatch(repository, command, *, now=None):
     if row is None:
         _fail_queued_start(repository, command, "Instance/Agent binding is no longer valid")
         return False
+    saved = command.get("parameters")
+    if isinstance(saved, dict) and "native_interval_authorization" in saved and (
+        str(row["game_id"] or "").lower() != "dayz" or not bool(row["enabled"])
+        or row["schedule_mode"] != "interval"
+    ):
+        _fail_queued_start(repository, command, "DayZ interval policy changed after authorization")
+        return False
     if str(row["game_id"] or "").lower() != "dayz" or not bool(row["enabled"]):
         return True
 
     current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    if row["schedule_mode"] == "interval":
+        from dayz_interval_dispatch import authorize_interval_start
+        return authorize_interval_start(repository, command, row, current)
     try:
         due = _utc(row["next_due_at"])
     except (ValueError, TypeError):

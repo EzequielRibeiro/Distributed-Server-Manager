@@ -50,3 +50,24 @@ call sites; persist authorization/start binding and effective due atomically;
 consume it in the maintenance worker; reconcile host reboot, policy changes and
 Windows startup evidence. Legacy flows remain unchanged. Keep Draft until
 these paths and end-to-end tests are completed; no production deployment.
+
+## Third increment: manual Controller startup transaction
+
+The manual/admin start path now issues interval seconds and revision from the
+stored DayZ policy. The provisional due is stable per start request; a unique
+preparation owner prevents borrowing another request's receipt. The authorized
+start records its exact preparation in the existing internal parameters slot.
+Policy writes and run creation serialize on the instance while an authorized
+start is pending. The first verified Linux start receipt atomically records
+the Controller binding, effective due in the preparation index and maintenance
+state, and the lifecycle result. The original Agent preparation receipt keeps
+its provisional due. Duplicate, mismatched, missing or expired evidence cannot
+move an already bound schedule. The worker rejects an unbound typed preparation
+at the current due. This is not a schema migration.
+
+SQLite transaction regressions cover binding, rollback, mismatched revision,
+missing evidence and wrong ownership/active-run arbitration. Scheduled worker
+issuance/start/finalization still uses the legacy path and must be integrated
+before merge; host reboot and Windows startup proof also remain unresolved.
+The Linux process identity must be reconciled at due time, including automatic
+restarts and reboot. No live test or deployment was performed.

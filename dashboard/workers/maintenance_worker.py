@@ -142,7 +142,23 @@ class MaintenanceWorker:
  def _native_command_for_current_due(self,run:dict,event:dict)->dict|None:
   capabilities=event.get('capabilities') if isinstance(event.get('capabilities'),dict) else {}
   if not capabilities.get('native_countdown') or self.native_restart is None:return None
-  try:return self.native_restart.for_instance_due(str(run['instance_id']),run['due_at'])
+  try:
+   command=self.native_restart.for_instance_due(str(run['instance_id']),run['due_at'])
+   if not isinstance(command,dict):return None
+   typed=command.get('payload') or {}
+   if typed.get('schedule_mode')=='interval':
+    binding=(command.get('result') or {}).get('controller_interval_binding')
+    policy=self.repository.policy(str(run['instance_id']))
+    if not isinstance(binding,dict) or (
+     binding.get('preparation_command_id')!=command.get('command_id')
+     or binding.get('instance_id')!=str(run['instance_id'])
+     or binding.get('agent_id')!=str(run['agent_id'])
+     or binding.get('policy_revision')!=policy.get('revision')
+     or binding.get('interval_seconds')!=policy.get('interval_seconds')
+     or policy.get('schedule_mode')!='interval'
+     or _dt(binding.get('effective_due_at'))!=_dt(run['due_at'])
+    ):return None
+   return command
   except Exception:return None
 
  def _historical_restart_confirmed(self,run:dict,state:dict)->bool:
