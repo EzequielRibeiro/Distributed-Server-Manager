@@ -80,6 +80,8 @@ def _observed_state(adapter_state: dict[str, Any] | None, fallback: Any) -> str:
     active=str(adapter_state.get("active_state") or "").lower()
     if active=="active":return "running"
     if active=="failed":return "failed"
+    if active in {"inactive","deactivating"} and adapter_state.get("stop_failure"):
+        return "failed" if active=="inactive" else "unknown"
     if active in {"inactive","deactivating"}:return "stopped"
     if active=="activating":return "starting"
     return str(fallback or "unknown")
@@ -177,7 +179,8 @@ def lifecycle(config: dict[str, Any], instance_id: str, action: str, *, native_b
             from privileged_materialization import repair_dayz_dlc_ownership
             if projected_dayz:
                 before=adapter.status(record)
-                if action=="restart" and before.get("running"):
+                if action=="restart":
+                    # Validate residual stop evidence even if already inactive.
                     adapter.stop(record)
                 elif action=="start" and before.get("running"):
                     # Idempotent start must not migrate a running legacy game.

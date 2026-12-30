@@ -115,7 +115,11 @@ class SystemdAdapter(InstanceRuntimeAdapter):
         }
 
     def status(self, instance: dict[str, Any]) -> dict[str, Any]:
-        return self._show(instance)
+        state = self._show(instance)
+        if (self._requires_verified_stop(instance)
+                and state.get("active_state") in {"inactive", "failed", "deactivating"}):
+            state["stop_failure"] = self._unsafe_stop_reason(instance, state)
+        return state
 
     def _clear_failed_after_stop(self, unit: str, instance: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
         """Clear a residual failed state only after an explicit successful stop.
@@ -136,7 +140,7 @@ class SystemdAdapter(InstanceRuntimeAdapter):
 
     @staticmethod
     def _forced_stop_reason(state: dict[str, Any]) -> str | None:
-        """Never reinterpret systemd timeout or SIGKILL as a graceful stop.
+        """Never reinterpret systemd timeout, SIGKILL or a crash as a graceful stop.
 
         A successful `systemctl stop` return code alone cannot prove that the
         game had time to persist its world. Preserve systemd's failure evidence
@@ -148,7 +152,36 @@ class SystemdAdapter(InstanceRuntimeAdapter):
         status = str(state.get("exec_main_status") or "")
         if code in {"2", "3", "killed", "dumped"} and status == "9":
             return "instance process received SIGKILL; world save not confirmed"
+        if (str(state.get("result") or "").lower() == "core-dump"
+                or code in {"3", "dumped"}
+                or (code in {"2", "killed"} and status == "11")):
+            return "instance process crashed during shutdown; world save not confirmed"
         return None
+
+    @staticmethod
+    def _requires_verified_stop(instance: dict[str, Any]) -> bool:
+        return str(instance.get("stop_signal") or "SIGTERM").strip().upper() == "SIGINT"
+
+    @classmethod
+    def _unsafe_stop_reason(cls, instance: dict[str, Any], state: dict[str, Any],
+                            *, require_exit: bool = False) -> str | None:
+        unsafe = cls._forced_stop_reason(state)
+        if unsafe or not cls._requires_verified_stop(instance):
+            return unsafe
+        if (state.get("active_state") != "inactive"
+                or state.get("main_pid")):
+            return "instance graceful stop not confirmed; unit is not inactive"
+        if str(state.get("result") or "").lower() != "success":
+            return "instance shutdown has an unsuccessful or unknown systemd result; world save not confirmed"
+        code = str(state.get("exec_main_code") or "").lower()
+        status = str(state.get("exec_main_status") or "")
+        if code in {"1", "exited"} and status == "0":
+            return None
+        # An already inactive, never-started unit can be idempotently stopped.
+        # A new stop must instead have an explicit successful process exit.
+        if not require_exit and code == "0" and status == "0":
+            return None
+        return "instance shutdown lacks a clean process exit; world save not confirmed"
 
     @staticmethod
     def _verify_committed_neoforge_launcher(instance: dict[str, Any]) -> None:
@@ -199,6 +232,9 @@ class SystemdAdapter(InstanceRuntimeAdapter):
         if action == "start" and before["running"]:
             return {"action": action, "changed": False, "idempotent": True, "state": before}
         if action == "stop" and not before["running"]:
+            unsafe = self._unsafe_stop_reason(instance, before)
+            if unsafe:
+                raise AdapterError(unsafe)
             if before.get("active_state") == "failed":
                 normalized = self._clear_failed_after_stop(str(before["unit"]), instance, before)
                 return {"action": action, "changed": True, "idempotent": True, "state": normalized}
@@ -228,7 +264,7 @@ class SystemdAdapter(InstanceRuntimeAdapter):
             raise AdapterError(detail)
         after = self._show(instance)
         if action == "stop":
-            unsafe = self._forced_stop_reason(after)
+            unsafe = self._unsafe_stop_reason(instance, after, require_exit=True)
             if unsafe:
                 raise AdapterError(unsafe)
             after = self._clear_failed_after_stop(unit, instance, after)
@@ -264,8 +300,7 @@ class SystemdAdapter(InstanceRuntimeAdapter):
         with tracked_agent_operation() as admitted:
             if not admitted:
                 raise AdapterError("systemd lifecycle blocked by local maintenance")
-            if (action == "restart"
-                    and str(instance.get("stop_signal") or "SIGTERM").strip().upper() == "SIGINT"):
+            if action == "restart" and self._requires_verified_stop(instance):
                 # Retain admission across both halves, including the stop
                 # checks and the startup settle window.
                 self._lifecycle("stop", instance)
