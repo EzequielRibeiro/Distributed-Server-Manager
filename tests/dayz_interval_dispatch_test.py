@@ -4,6 +4,7 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import sqlite3
@@ -25,6 +26,8 @@ class DayZIntervalDispatchTest(unittest.TestCase):
             CREATE TABLE instances(id TEXT, agent_id TEXT, game_id TEXT);
             CREATE TABLE instance_maintenance_policy(instance_id TEXT, enabled INTEGER, schedule_mode TEXT, interval_seconds INTEGER, revision INTEGER);
             CREATE TABLE instance_maintenance_state(instance_id TEXT, active_run_id TEXT, next_due_at TEXT, last_error TEXT, updated_at TEXT);
+            CREATE TABLE instance_maintenance_runs(run_id TEXT, instance_id TEXT, agent_id TEXT, status TEXT, start_command_id TEXT, event_json TEXT, created_at TEXT);
+            CREATE TABLE agent_instance_commands(command_id TEXT, action TEXT, status TEXT, parameters_json TEXT, last_error TEXT, completed_at TEXT, updated_at TEXT, instance_id TEXT);
             CREATE TABLE native_restart_commands(command_id TEXT, instance_id TEXT, agent_id TEXT, strategy TEXT, status TEXT, due_at TEXT, requested_by TEXT, payload_json TEXT, result_json TEXT, updated_at TEXT);
         """)
         fixture = binding_tests.DayZIntervalStartBindingTest()
@@ -117,6 +120,76 @@ class DayZIntervalDispatchTest(unittest.TestCase):
         self.assertEqual(calls[1]["policy_revision"], 7)
         self.assertEqual(calls[1]["requested_by"], "interval-bootstrap:s")
         self.assertEqual(calls[0], calls[2])
+
+    def scheduled(self, *, marked=True):
+        self.db.execute("UPDATE instance_maintenance_state SET active_run_id='r'")
+        self.db.execute("UPDATE native_restart_commands SET requested_by='interval-maintenance:r'")
+        event = {"native_restart": {"command_id": "p", "status": "completed", "due_at": self.old_due}}
+        self.db.execute("INSERT INTO instance_maintenance_runs VALUES ('r','i','a','running',?,?,?)",
+                        ("s" if marked else None, json.dumps(event), self.start["created_at"]))
+        self.start["parameters"]["native_interval_run_id"] = "r"
+        self.start["requested_by"] = "maintenance-worker"
+        self.db.commit()
+
+    def test_scheduled_binding_uses_exact_run_and_effective_due(self):
+        self.scheduled()
+        with self.db:
+            binding = self.bind()
+        self.assertEqual(binding["maintenance_run_id"], "r")
+        self.assertEqual(binding["effective_due_at"], "2026-12-31T00:01:00Z")
+        self.assertEqual(self.due(), binding["effective_due_at"])
+        self.assertEqual(self.db.execute("SELECT active_run_id FROM instance_maintenance_state").fetchone()[0], "r")
+        self.assertIsNone(self.bind())
+
+    def test_scheduled_binding_rejects_unmarked_or_different_run(self):
+        self.scheduled(marked=False)
+        self.assertIsNone(self.bind())
+        self.db.execute("UPDATE instance_maintenance_runs SET start_command_id='s'")
+        self.start["parameters"]["native_interval_run_id"] = "other"
+        self.assertIsNone(self.bind())
+        self.assertEqual(self.due(), self.old_due)
+
+    def test_scheduled_dispatch_waits_for_mark_and_persists_exact_preparation(self):
+        self.scheduled(marked=False)
+        self.db.execute("INSERT INTO agent_instance_commands VALUES ('s','start','queued',NULL,NULL,NULL,NULL,'i')")
+        self.db.commit()
+
+        @contextmanager
+        def session(transaction=False):
+            if transaction:
+                with self.db:
+                    yield self.db
+            else:
+                yield self.db
+
+        def snapshot(sid):
+            row=self.db.execute("SELECT * FROM agent_instance_commands WHERE command_id=?", (sid,)).fetchone()
+            return {**dict(row), "parameters": json.loads(row["parameters_json"]) if row["parameters_json"] else None}
+        self.repo.session = session
+        self.repo.snapshot = snapshot
+        db=self.db
+        class Native:
+            def __init__(self, backend): pass
+            def snapshot(self, cid):
+                row=dict(db.execute("SELECT * FROM native_restart_commands WHERE command_id=?", (cid,)).fetchone())
+                return {**row, "payload": json.loads(row["payload_json"]), "result": json.loads(row["result_json"])}
+            def enqueue(self, **kwargs):
+                raise AssertionError("scheduled authorization must not issue another preparation")
+        mod=SimpleNamespace(DayZNativeRestartRepository=Native, DayZNativeRestartCommandConflict=RuntimeError)
+        command={**self.start, "status":"queued", "parameters":None}
+        policy={**self.policy, "active_run_id":"r"}
+        now=datetime.fromisoformat(self.now)
+        with patch.dict(sys.modules, {"dayz_native_restart_repository":mod}):
+            self.assertFalse(authorize_interval_start(self.repo,command,policy,now))
+            self.db.execute("UPDATE instance_maintenance_runs SET start_command_id='s'")
+            self.db.commit()
+            self.assertTrue(authorize_interval_start(self.repo,command,policy,now))
+            params=snapshot("s")["parameters"]
+            self.assertEqual(params["native_interval_run_id"], "r")
+            self.assertEqual(params["native_interval_authorization"], command["native_bootstrap"])
+            redelivered={**command,"status":"delivered","parameters":params}
+            self.assertTrue(authorize_interval_start(self.repo,redelivered,policy,now+timedelta(seconds=1)))
+            self.assertEqual(redelivered["native_bootstrap"],command["native_bootstrap"])
 
     def test_invalid_interval_not_rounded(self):
         with self.assertRaises(ValueError):

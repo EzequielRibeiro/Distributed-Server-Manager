@@ -37,8 +37,42 @@ def _lock_instance(repository, session, instance_id):
     return session.execute(sql, (instance_id,)).fetchone()
 
 
+def scheduled_interval_owner(run_id):
+    return "interval-maintenance:" + str(run_id)
+
+
+def _scheduled_context(repository, session, command, run_id):
+    """Only the active run may authorize its exact start and preparation."""
+    if not run_id:
+        return None
+    ph = repository.dialect.placeholder
+    row = session.execute(
+        f"SELECT run_id,instance_id,agent_id,status,start_command_id,event_json,created_at "
+        f"FROM instance_maintenance_runs WHERE run_id={ph}", (run_id,)).fetchone()
+    if not row or row["status"] not in {"pending", "running"} or (
+        row["instance_id"] != command["instance_id"] or row["agent_id"] != command["agent_id"]
+    ):
+        return None
+    try:
+        event = json.loads(row["event_json"] or "{}")
+        recovery = event.get("recovery")
+        if isinstance(recovery, dict):
+            if recovery.get("phase") == "start" and recovery.get("start_command_id") == command["command_id"]:
+                return {"recovery": True}
+            return None
+        if row["start_command_id"] != command["command_id"]:
+            return None
+        state = event.get("native_restart") or {}
+        if state.get("status") != "completed" or not state.get("command_id") or not state.get("due_at"):
+            return None
+        return {"run_id": str(run_id), "prepared_id": state["command_id"],
+                "due_at": state["due_at"], "created_at": row["created_at"]}
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
 def authorize_interval_start(repository, command, policy, now):
-    """Authorize a manual start using a stable provisional due and a unique owner."""
+    """Authorize a manual or scheduled start using its exact preparation."""
     from dayz_native_restart_repository import DayZNativeRestartRepository, DayZNativeRestartCommandConflict
     from native_restart_start_bootstrap import _fail_queued_start
 
@@ -53,11 +87,26 @@ def authorize_interval_start(repository, command, policy, now):
     except (KeyError, ValueError, TypeError) as exc:
         return fail(str(exc))
     native = DayZNativeRestartRepository(repository.backend)
+    worker = command.get("requested_by") == "maintenance-worker"
+    context = None
+    if worker:
+        with repository.session() as session:
+            context = _scheduled_context(repository, session, command, policy["active_run_id"])
+        if not context:
+            # The worker must persist mark_start before dispatch.
+            if command["status"] == "queued" and now - created > timedelta(minutes=5):
+                return fail("DayZ scheduled start was not correlated to its active run")
+            return False
+        if context.get("recovery"):
+            # A rollback recovery restores the previous runtime; it never
+            # authorizes a new native countdown or binds a next due.
+            return command.get("parameters") is None
+    run_id = context["run_id"] if context else None
     # Redelivery is immutable and must not be recomputed after a policy change.
     saved = command.get("parameters")
     if isinstance(saved, dict) and "native_interval_authorization" in saved:
         requirement = saved["native_interval_authorization"]
-        if requirement.get("interval_policy") != typed:
+        if requirement.get("interval_policy") != typed or saved.get("native_interval_run_id") != run_id:
             return fail("DayZ interval policy changed after authorization")
         if command["status"] == "queued" and not timedelta(0) <= now - created <= timedelta(minutes=5):
             return fail("DayZ interval start request expired")
@@ -67,20 +116,23 @@ def authorize_interval_start(repository, command, policy, now):
         return False
     if not timedelta(0) <= now - created <= timedelta(minutes=5):
         return fail("DayZ interval start request expired")
-    if policy["active_run_id"]:
+    if policy["active_run_id"] and not worker:
         return fail("DayZ scheduled maintenance is already active")
 
-    due = created + timedelta(seconds=typed["interval_seconds"])
-    owner = "interval-bootstrap:" + sid
     try:
-        prepared = native.for_instance_due(iid, due)
+        due = _utc(context["due_at"]) if context else created + timedelta(seconds=typed["interval_seconds"])
+        owner = scheduled_interval_owner(run_id) if context else "interval-bootstrap:" + sid
+        earliest = _utc(context["created_at"]) if context else created
+        prepared = native.snapshot(context["prepared_id"]) if context else native.for_instance_due(iid, due)
         if prepared is None or prepared.get("requested_by") != owner:
+            if context:
+                return fail("DayZ scheduled preparation ownership mismatch")
             native.enqueue(agent_id=aid, instance_id=iid, due_at=due, requested_by=owner,
                            interval_seconds=typed["interval_seconds"], policy_revision=typed["policy_revision"])
             return False
     except DayZNativeRestartCommandConflict:
         return False
-    except (ValueError, PermissionError) as exc:
+    except (KeyError, ValueError, PermissionError) as exc:
         return fail(str(exc))
     if prepared["status"] in {"queued", "delivered"}:
         return False
@@ -99,7 +151,7 @@ def authorize_interval_start(repository, command, policy, now):
             and type(receipt["deadline_minutes"]) is int
             and receipt["deadline_minutes"] == typed["interval_seconds"] // 60
             and _utc(receipt["due_at"]) == due
-            and created <= _utc(envelope["generated_at"]) <= now + timedelta(seconds=30)
+            and earliest <= _utc(envelope["generated_at"]) <= now + timedelta(seconds=30)
             and now - _utc(envelope["generated_at"]) <= timedelta(minutes=5)
         )
     except (AttributeError, KeyError, ValueError, TypeError):
@@ -116,7 +168,9 @@ def authorize_interval_start(repository, command, policy, now):
             "SELECT p.enabled,p.schedule_mode,p.interval_seconds,p.revision,s.active_run_id "
             "FROM instance_maintenance_policy p JOIN instance_maintenance_state s ON s.instance_id=p.instance_id "
             f"WHERE p.instance_id={ph}", (iid,)).fetchone()
-        if not instance or instance["agent_id"] != aid or not current or current["active_run_id"]:
+        if not instance or instance["agent_id"] != aid or not current or current["active_run_id"] != run_id:
+            return False
+        if run_id and _scheduled_context(repository, session, command, run_id) != context:
             return False
         try:
             if interval_policy(current) != typed:
@@ -126,7 +180,7 @@ def authorize_interval_start(repository, command, policy, now):
         session.execute(
             f"UPDATE agent_instance_commands SET parameters_json={ph} WHERE command_id={ph} "
             "AND action='start' AND status='queued' AND parameters_json IS NULL",
-            (_json({"native_interval_authorization": requirement}), sid))
+            (_json({"native_interval_authorization": requirement, **({"native_interval_run_id": run_id} if run_id else {})}), sid))
     committed = repository.snapshot(sid)
     if committed["status"] not in {"queued", "delivered"} or (committed.get("parameters") or {}).get("native_interval_authorization") != requirement:
         return False
@@ -153,9 +207,14 @@ def bind_interval_start_result(repository, session, current, result, now):
         "SELECT p.enabled,p.schedule_mode,p.interval_seconds,p.revision,s.active_run_id "
         "FROM instance_maintenance_policy p JOIN instance_maintenance_state s ON s.instance_id=p.instance_id "
         f"WHERE p.instance_id={ph}", (iid,)).fetchone()
-    if not row or row["active_run_id"]:
+    run_id = (current.get("parameters") or {}).get("native_interval_run_id")
+    if not row or row["active_run_id"] != run_id:
         return None
     try:
+        if run_id:
+            context = _scheduled_context(repository, session, current, run_id)
+            if not context or context.get("recovery") or context["prepared_id"] != auth.get("command_id") or _utc(context["due_at"]) != _utc(auth["due_at"]):
+                return None
         typed = interval_policy(row)
         if auth["interval_policy"] != typed:
             return None
@@ -167,7 +226,8 @@ def bind_interval_start_result(repository, session, current, result, now):
         prep["result"] = json.loads(prep.pop("result_json") or "null")
         if prep["result"].get("controller_interval_binding") is not None:
             return None
-        if prep["requested_by"] != "interval-bootstrap:" + current["command_id"] or _utc(prep["due_at"]) != _utc(auth["due_at"]):
+        expected_owner = scheduled_interval_owner(run_id) if run_id else "interval-bootstrap:" + current["command_id"]
+        if prep["requested_by"] != expected_owner or _utc(prep["due_at"]) != _utc(auth["due_at"]):
             return None
         policy = {"enabled": True, "schedule_mode": "interval", "interval_seconds": typed["interval_seconds"], "revision": typed["policy_revision"]}
         binding = interval_start_binding(policy, prep, {**current, "status": result["status"], "result": result})
@@ -180,6 +240,8 @@ def bind_interval_start_result(repository, session, current, result, now):
             return None
     except (AttributeError, KeyError, TypeError, ValueError):
         return None
+    if run_id:
+        binding["maintenance_run_id"] = run_id
     envelope = {**prep["result"], "controller_interval_binding": binding}
     session.execute(f"UPDATE native_restart_commands SET due_at={ph},result_json={ph},updated_at={ph} WHERE command_id={ph}",
                     (binding["effective_due_at"], _json(envelope), now, prep["command_id"]))

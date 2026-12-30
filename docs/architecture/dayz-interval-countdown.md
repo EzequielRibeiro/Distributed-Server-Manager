@@ -71,3 +71,31 @@ issuance/start/finalization still uses the legacy path and must be integrated
 before merge; host reboot and Windows startup proof also remain unresolved.
 The Linux process identity must be reconciled at due time, including automatic
 restarts and reboot. No live test or deployment was performed.
+
+## Fourth increment: scheduled Controller startup
+
+The worker now emits the authoritative interval and policy revision using a
+preparation owner unique to its maintenance run. The Controller requires the
+active run's registered start command and exact completed preparation before
+dispatch; a poll racing mark_start waits instead of creating another command.
+The same transaction records the correlated startup, run ID and effective
+due while retaining active-run ownership until readiness/finalization. A
+successful readiness check must match the verified startup identity; the
+worker uses effective_due_at, not the provisional preparation due. Legacy
+fixed-clock scheduling retains its existing countdown. A separately registered
+rollback recovery start remains unarmed and cannot bind a next interval.
+
+The worker rejects legacy or unbound preparation for interval mode and blocks
+a replacement/unverifiable process at preflight, shutdown status and fresh
+offline verification. This is deliberately fail-closed: if systemd no longer
+exposes the old InvocationID after exit, the current implementation does not
+assert that the bound unit stopped natively. A journal-backed stopped identity
+and boot/reboot reconciliation remain necessary for completion. Also outstanding:
+Windows process-start evidence, full database/worker CI, and physical isolated
+DayZ shutdown test (the upstream Linux messages.xml defect is not resolved here).
+
+Local validation: 22 focused interval tests, 5 Agent parity tests and two
+worker regressions with unavailable infrastructure imports stubbed; Python
+compilation passed. Full worker suite could not import in the partial local
+fixture (alert_repository missing); run the suite against the full repository
+before merge. No release, deployment, live XML edit or game restart.

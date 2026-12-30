@@ -38,14 +38,12 @@ def _fail_queued_start(repository, command, reason):
 def authorize_dispatch(repository, command, *, now=None):
     """Return True only if start can safely be sent to the owning Agent.
 
-    Only governs new, queued user/admin start requests. MaintenanceWorker's
-    existing checked preparation/start sequence remains authoritative.
+    Governs interval manual and scheduled starts. Fixed-time maintenance
+    retains its existing checked preparation/start sequence.
     """
     if str(command.get("action") or "") != "start":
         return True
     if str(command.get("status") or "") not in {"queued", "delivered"}:
-        return True
-    if str(command.get("requested_by") or "") == "maintenance-worker":
         return True
 
     ph = repository.dialect.placeholder
@@ -74,6 +72,8 @@ def authorize_dispatch(repository, command, *, now=None):
     if row["schedule_mode"] == "interval":
         from dayz_interval_dispatch import authorize_interval_start
         return authorize_interval_start(repository, command, row, current)
+    if str(command.get("requested_by") or "") == "maintenance-worker":
+        return True
     try:
         due = _utc(row["next_due_at"])
     except (ValueError, TypeError):
