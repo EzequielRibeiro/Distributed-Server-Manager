@@ -34,6 +34,15 @@ class AgentConsolePushTest(unittest.TestCase):
         self.assertEqual("agent-push", snapshot["source"])
         self.assertEqual("\x1b[31mERROR\x1b[0m", snapshot["lines"][0]["line"])
 
+    def test_replayed_history_is_ordered_before_new_live_event(self) -> None:
+        live = {"instance_id": "instance-1", "cursor": "new", "line": "live", "timestamp": "200"}
+        previous = {"instance_id": "instance-1", "cursor": "old", "line": "history", "timestamp": "100"}
+        with patch.object(PUSH, "_owned_instances", return_value={"instance-1"}):
+            PUSH.ingest_console_events("agent-1", [live], backend=object())
+            result = PUSH.ingest_console_events("agent-1", [previous, live], backend=object())
+        self.assertEqual(1, result["duplicates"])
+        self.assertEqual(["old", "new"], [row["cursor"] for row in PUSH.console_push_snapshot("instance-1")["lines"]])
+
     def test_waiter_observes_new_generation_without_polling(self) -> None:
         event = {"instance_id": "instance-1", "cursor": "c1", "line": "ready"}
         with patch.object(PUSH, "_owned_instances", return_value={"instance-1"}):
@@ -91,6 +100,7 @@ class AgentConsolePushTest(unittest.TestCase):
             )
         self.assertEqual(200, handler.responses[-1][0])
         self.assertEqual(1, handler.responses[-1][1]["accepted"])
+        self.assertEqual(PUSH._CONSOLE_EPOCH, handler.responses[-1][1]["console_epoch"])
         self.assertEqual("ready", PUSH.console_push_snapshot("instance-1")["lines"][0]["line"])
 
     def test_stream_yields_to_reservation_before_ingesting_next_frame(self) -> None:

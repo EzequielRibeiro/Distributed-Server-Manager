@@ -2,10 +2,15 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import socket
+import subprocess
+import sys
+import threading
 import os
 import tempfile
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import unittest
 from pathlib import Path
 
@@ -95,6 +100,57 @@ class AgentConsoleJournalReaderTest(unittest.TestCase):
             }
         )
         self.assertIsNone(event)
+
+    def test_history_is_bounded_per_unit_and_does_not_cross_units(self):
+        units = b"capivara-instance-idle.service loaded active running Idle\ncapivara-instance-busy.service loaded active running Busy\nssh.service loaded active running SSH\n"
+        def row(instance, cursor):
+            return json.dumps({"_SYSTEMD_UNIT": f"capivara-instance-{instance}.service", "__CURSOR": cursor, "MESSAGE": cursor}).encode()
+        replies = [SimpleNamespace(stdout=units), SimpleNamespace(stdout=row("idle", "old") + b"\n" + row("busy", "wrong-unit")), SimpleNamespace(stdout=b"\n".join(row("busy", str(i)) for i in range(210)))]
+        connection = Mock()
+        with patch.object(READER.subprocess, "run", side_effect=replies) as run, patch.object(READER.select, "select", return_value=([], [], [])):
+            READER._snapshot(connection, "2026-12-29 20:00:00.000000 UTC")
+        events = [json.loads(call.args[0]) for call in connection.sendall.call_args_list]
+        self.assertEqual(201, len(events))
+        self.assertEqual("old", events[0]["cursor"])
+        self.assertTrue(all(event["historical"] for event in events))
+        self.assertEqual("10", events[1]["cursor"])
+        self.assertNotIn("wrong-unit", [event["cursor"] for event in events])
+        self.assertEqual(3, run.call_count)
+        self.assertIn("--lines=200", run.call_args_list[1].args[0])
+        self.assertIn("--unit=capivara-instance-idle.service", run.call_args_list[1].args[0])
+
+    def test_idle_follower_reaps_child_on_disconnect_and_resumes_by_cursor(self):
+        parent, peer = socket.socketpair()
+        created = threading.Event()
+        children = []
+        real_popen = subprocess.Popen
+        def fake_popen(command, **kwargs):
+            child = real_popen([sys.executable, "-c", "import time; time.sleep(60)"], **kwargs)
+            children.append((child, command))
+            created.set()
+            return child
+        with parent, peer, patch.object(READER.subprocess, "Popen", side_effect=fake_popen), patch.object(READER, "_snapshot") as snapshot:
+            thread = threading.Thread(target=READER._follow, args=(parent, "s=deadbeef;i=1"), daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(created.wait(3))
+                peer.close()
+                thread.join(3)
+                self.assertFalse(thread.is_alive())
+                self.assertIsNotNone(children[0][0].poll())
+                self.assertIn("--after-cursor=s=deadbeef;i=1", children[0][1])
+                self.assertIn("--lines=all", children[0][1])
+                snapshot.assert_not_called()
+            finally:
+                for child, _ in children:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait()
+
+    def test_untrusted_unit_field_cannot_relabel_application_output(self):
+        event = READER._event({"_SYSTEMD_UNIT": "capivara-instance-owner.service", "UNIT": "capivara-instance-other.service", "MESSAGE": "line"})
+        self.assertEqual("owner", event["instance_id"])
+        self.assertIsNone(READER._event({"_SYSTEMD_UNIT": "ssh.service", "UNIT": "capivara-instance-other.service", "MESSAGE": "private"}))
 
 
 if __name__ == "__main__":

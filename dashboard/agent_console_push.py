@@ -16,6 +16,7 @@ import socket
 import sys
 import threading
 import time
+import uuid
 from typing import Any
 
 _AGENT_RUNTIME = Path(__file__).resolve().parents[1] / "agents/linux/runtime"
@@ -31,6 +32,7 @@ from game_uptime_controller_agent_http_flock import (
 )
 
 CONSOLE_PUSH_PATH = "/api/agent/console/stream"
+_CONSOLE_EPOCH = uuid.uuid4().hex
 INSTANCE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,191}$")
 MAX_FRAME_BYTES = 256 * 1024
 MAX_CONNECTION_BYTES = 8 * 1024 * 1024
@@ -207,7 +209,13 @@ def console_push_snapshot(instance_id: str, *, limit: int = 400) -> dict[str, An
         seen = _AGENT_SEEN.get(agent_id, 0.0)
         if time.monotonic() - seen > FRESH_SECONDS:
             return None
-        lines = list(state["lines"])[-cap:]
+        lines = list(state["lines"])
+        # Linux journal cursors carry a microsecond timestamp. A history replay
+        # after Controller recovery may arrive after newer live events. Keep
+        # their display order chronological without reordering legacy sources.
+        if all(str(item.get("timestamp") or "").isascii() and str(item.get("timestamp") or "").isdecimal() for item in lines):
+            lines.sort(key=lambda item: int(item["timestamp"]))
+        lines = lines[-cap:]
         if not lines:
             return None
         return {
@@ -346,6 +354,7 @@ def _serve_agent_console_stream_under_fence(handler, *, headers, backend) -> Non
         {
             "agent_id": agent_id,
             "status": "completed",
+            "console_epoch": _CONSOLE_EPOCH,
             "frames": frames,
             "accepted": accepted,
             "duplicates": duplicates,
