@@ -160,9 +160,8 @@ steam_auth_resolve_runtime_steamcmd()
     printf '%s\n' "${RESULT}"
 }
 
-# Check noninteractive login without exposing SteamCMD output (which may contain
-# sensitive authentication details). SteamCMD can return 0 on a command error,
-# so both exit code and explicit login success are required.
+# Use the same one-shot, account-bound verifier as the standalone probe.
+# SteamCMD output is captured in memory; only fixed diagnostics are emitted.
 steam_auth_probe_reusable_session()
 {
     local RUNTIME_USER="$1"
@@ -170,47 +169,13 @@ steam_auth_probe_reusable_session()
     local STATE_DIR="$3"
     local STEAMCMD="$4"
     local STEAM_USER="$5"
-    local PROBE_OUTPUT=""
-    local NORMALIZED=""
+    local ROOT="${6:-/opt/dsm}"
 
-    if ! PROBE_OUTPUT="$(
-        steam_auth_exec_as_runtime \
-            "${RUNTIME_USER}" "${RUNTIME_HOME}" "${STATE_DIR}" \
-            "${STEAMCMD}" +login "${STEAM_USER}" +quit </dev/null 2>&1
-    )"; then
-        return 1
-    fi
-
-    # Strip terminal colors and carriage returns before interpreting status.
-    NORMALIZED="$(printf '%s' "${PROBE_OUTPUT}" | sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g; s/\r/\n/g')"
-    # Error text takes precedence even when SteamCMD exits with status 0.
-    if printf '%s\n' "${NORMALIZED}" | grep -Eiq \
-        'ERROR!|Login Failure|authentication failed|Invalid Password|Steam Guard.*(required|failed)|two-factor.*(required|failed)|No connection|Access Denied'; then
-        return 1
-    fi
-    # Reject a successful login message for an account other than the one
-    # requested. SteamCMD can be pointed at the wrong cached account.
-    if printf '%s\n' "${NORMALIZED}" | grep -Eiq \
-        'Logging in user .* to Steam Public'; then
-        # Newer SteamCMD versions insert a numeric Steam account ID before
-        # "to Steam Public"; accept both formats without matching another user.
-        if printf '%s\n' "${NORMALIZED}" | grep -Fiq \
-            "Logging in user '${STEAM_USER}' to Steam Public...OK"; then
-            return 0
-        fi
-        if printf '%s\n' "${NORMALIZED}" | grep -Fi \
-            "Logging in user '${STEAM_USER}' [U:" | \
-            grep -Eq ' \[U:[0-9]+:[0-9]+\] to Steam Public\.\.\.OK'; then
-            return 0
-        fi
-        return 1
-    fi
-    # The anonymous SteamCMD flow ALSO prints "Waiting for user info...OK".
-    # Only an explicit account login marker is sufficient evidence.
-    if printf '%s\n' "${NORMALIZED}" | grep -Eiq 'Logged in OK'; then
-        return 0
-    fi
-    return 1
+    steam_auth_exec_as_runtime \
+        "${RUNTIME_USER}" "${RUNTIME_HOME}" "${STATE_DIR}" \
+        env DSM_STEAM_USER="${STEAM_USER}" \
+        python3 -B "${ROOT}/core/steam_session_probe_once.py" \
+        --home "${RUNTIME_HOME}" --steamcmd "${STEAMCMD}" --execute </dev/null
 }
 
 
@@ -274,7 +239,7 @@ steam_auth_run()
     # context used by unattended game/Workshop installs. No password or Guard
     # code is supplied on this second invocation.
     if ! steam_auth_probe_reusable_session \
-        "${RUNTIME_USER}" "${RUNTIME_HOME}" "${STATE_DIR}" "${STEAMCMD}" "${STEAM_USER}"
+        "${RUNTIME_USER}" "${RUNTIME_HOME}" "${STATE_DIR}" "${STEAMCMD}" "${STEAM_USER}" "${ROOT}"
     then
         steam_auth_error "Não foi comprovado login reutilizável no contexto persistente do Agent."
         steam_auth_error "Verifique o diagnóstico da sessão SteamCMD; o código de saída não comprova autenticação."
