@@ -37,11 +37,17 @@ class MaintenanceRepository:
    instance=_lock_instance(self,session,iid)
    if not instance:raise KeyError(iid)
    if not str(instance['agent_id'] or '').strip():raise ValueError('instance has no canonical Agent binding')
-   old=session.execute(f'SELECT revision,created_at FROM instance_maintenance_policy WHERE instance_id={ph}',(iid,)).fetchone();state=session.execute(f'SELECT * FROM instance_maintenance_state WHERE instance_id={ph}',(iid,)).fetchone()
+   old=session.execute(f'SELECT revision,created_at,enabled,schedule_mode FROM instance_maintenance_policy WHERE instance_id={ph}',(iid,)).fetchone();state=session.execute(f'SELECT * FROM instance_maintenance_state WHERE instance_id={ph}',(iid,)).fetchone()
    if state and state['active_run_id']:raise RuntimeError('maintenance policy cannot change while a run is active')
    if str(instance['game_id'] or '').lower()=='dayz':
-    pending=session.execute(f"SELECT command_id FROM agent_instance_commands WHERE instance_id={ph} AND action='start' AND status IN ('queued','delivered') AND parameters_json IS NOT NULL",(iid,)).fetchone()
-    if pending:raise RuntimeError('maintenance policy cannot change while an authorized DayZ start is active')
+    interval_transition=bool(old and old['enabled'] and old['schedule_mode']=='interval') or (policy['enabled'] and policy['schedule_mode']=='interval')
+    # Serialize changes before preparation as well as after authorization.
+    # Otherwise a policy can change while the old XML preparation is in flight.
+    guard="" if interval_transition else " AND parameters_json IS NOT NULL"
+    pending=session.execute(f"SELECT command_id,parameters_json FROM agent_instance_commands WHERE instance_id={ph} AND action='start' AND status IN ('queued','delivered')"+guard,(iid,)).fetchone()
+    if pending:
+     if pending['parameters_json'] is not None:raise RuntimeError('maintenance policy cannot change while an authorized DayZ start is active')
+     raise RuntimeError('maintenance policy cannot change while a DayZ interval start is active')
     if policy['enabled'] and policy['schedule_mode']=='interval' and policy['interval_seconds']%60:raise ValueError('DayZ interval must be whole minutes')
    revision=int(old['revision'] or 0)+1 if old else 1;created=old['created_at'] if old else stamp;anchor=(state['last_completed_at'] if state else None) or stamp;due=next_due_at(policy,now=current,anchor=anchor)
    if old:session.execute(f'DELETE FROM instance_maintenance_policy WHERE instance_id={ph}',(iid,))

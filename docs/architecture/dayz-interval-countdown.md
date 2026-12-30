@@ -169,3 +169,24 @@ systemd/DayZ validation remain outstanding. No live change.
 
 Local: 42 focused interval tests, including SQLite atomic boot recovery,
 plus 5 static parity tests; full daemon test needs repository CI.
+
+## Policy arbitration before preparation acknowledgement
+
+The interval gate also covers the pending start before preparation is issued or
+acknowledged. Under the existing instance lock, the policy API refuses writes
+that enter, leave or modify enabled DayZ interval mode while a start is queued
+or delivered. A final start releases this guard; fixed-time policy behavior and
+active-maintenance fencing remain unchanged.
+
+For defense in depth, manual dispatch resolves the existing native preparation
+by the exact instance, Agent and immutable start-command owner, not by an old
+or edited due. An out-of-band policy disable, revision change, mode switch,
+duplicate owner or mismatched preparation fails closed, including before an
+internal start authorization exists. The original preparation record is kept
+for inspection; this does not claim its XML was automatically reverted.
+
+Local validation on the corresponding base HEAD: 24 real SQLite lifecycle
+regressions (including pending-start edits, disabled policy, unchanged-due
+revision, terminal release and fixed mode) plus 42 interval/boot tests passed.
+No activation of the pending systemd pre-start hook, no Windows proof, no
+physical game test, and no merge, deployment, active XML edit or restart.

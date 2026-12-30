@@ -71,7 +71,7 @@ def _scheduled_context(repository, session, command, run_id):
         return None
 
 
-def authorize_interval_start(repository, command, policy, now):
+def authorize_interval_start(repository, command, policy, now, *, owned_preparation_id=None):
     """Authorize a manual or scheduled start using its exact preparation."""
     from dayz_native_restart_repository import DayZNativeRestartRepository, DayZNativeRestartCommandConflict
     from native_restart_start_bootstrap import _fail_queued_start
@@ -123,7 +123,17 @@ def authorize_interval_start(repository, command, policy, now):
         due = _utc(context["due_at"]) if context else created + timedelta(seconds=typed["interval_seconds"])
         owner = scheduled_interval_owner(run_id) if context else "interval-bootstrap:" + sid
         earliest = _utc(context["created_at"]) if context else created
-        prepared = native.snapshot(context["prepared_id"]) if context else native.for_instance_due(iid, due)
+        prepared = (native.snapshot(context["prepared_id"]) if context
+                    else native.snapshot(owned_preparation_id) if owned_preparation_id
+                    else native.for_instance_due(iid, due))
+        stored_payload = (prepared or {}).get("payload")
+        if owned_preparation_id and (
+            prepared is None or prepared.get("requested_by") != owner
+            or _utc(prepared["due_at"]) != due
+            or not isinstance(stored_payload, dict)
+            or any(stored_payload.get(k) != v for k, v in typed.items())
+        ):
+            return fail("DayZ interval bootstrap blocked: existing preparation no longer matches policy")
         if prepared is None or prepared.get("requested_by") != owner:
             if context:
                 return fail("DayZ scheduled preparation ownership mismatch")

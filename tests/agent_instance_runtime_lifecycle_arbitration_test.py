@@ -399,19 +399,16 @@ class AgentInstanceRuntimeLifecycleArbitrationTest(unittest.TestCase):
         start = self._enqueue("start")
         self.assertIsNone(self.runtime.command_for_agent(self.agent_id))
         old = native.command_for_agent(self.agent_id)
-        old_due = old["due_at"]
-
-        maintenance.set_policy(self.instance_ids[0], {
-            "enabled": True, "schedule_mode": "interval",
-            "interval_seconds": 14400, "warning_offsets_seconds": [],
-            "broadcast_enabled": False,
-        })
-        from datetime import datetime, timezone
-        new_due = maintenance.snapshot(self.instance_ids[0])["state"]["next_due_at"]
-        old_utc = datetime.fromisoformat(str(old_due).replace("Z","+00:00")).astimezone(timezone.utc)
-        new_utc = datetime.fromisoformat(str(new_due).replace("Z","+00:00")).astimezone(timezone.utc)
-        self.assertNotEqual(new_utc, old_utc)
-        self.assertLess(new_utc, old_utc)
+        with self.assertRaisesRegex(RuntimeError, "DayZ interval start is active"):
+            maintenance.set_policy(self.instance_ids[0], {
+                "enabled": True, "schedule_mode": "interval",
+                "interval_seconds": 14400, "warning_offsets_seconds": [],
+                "broadcast_enabled": False,
+            })
+        # Simulate an out-of-band revision change; old preparation must not
+        # authorize a new due even if a writer bypasses the public policy API.
+        with self.backend.transaction() as connection:
+            connection.execute("UPDATE instance_maintenance_policy SET interval_seconds=14400,revision=revision+1 WHERE instance_id=?", (self.instance_ids[0],))
         # The old command must never authorize the reconfigured schedule.
         self.assertIsNone(self.runtime.command_for_agent(self.agent_id))
         state = self.runtime.snapshot(start["command_id"])
@@ -419,6 +416,79 @@ class AgentInstanceRuntimeLifecycleArbitrationTest(unittest.TestCase):
         self.assertIn("bootstrap blocked", state["last_error"])
         self.assertEqual(self._active_lifecycle_count(), 0)
         self.assertEqual(native.snapshot(old["command_id"])["status"], "queued")
+
+    def test_pending_interval_start_blocks_all_policy_edits_before_ack(self):
+        maintenance, native = self._enable_dayz_maintenance()
+        start = self._enqueue("start")
+        # Block edits even before the first poll creates the preparation.
+        with self.assertRaisesRegex(RuntimeError, "DayZ interval start is active"):
+            maintenance.set_policy(self.instance_ids[0], {"enabled": False})
+        self.assertIsNone(self.runtime.command_for_agent(self.agent_id))
+        prepared = native.command_for_agent(self.agent_id)
+        previous = maintenance.snapshot(self.instance_ids[0])
+        for raw in (
+            {"enabled": False},
+            {"enabled": True, "schedule_mode": "fixed", "warning_offsets_seconds": []},
+            {"enabled": True, "schedule_mode": "interval", "interval_seconds": 14400, "warning_offsets_seconds": []},
+            {"enabled": True, "schedule_mode": "interval", "interval_seconds": 28800, "warning_offsets_seconds": []},
+        ):
+            with self.subTest(policy=raw), self.assertRaisesRegex(RuntimeError, "DayZ interval start is active"):
+                maintenance.set_policy(self.instance_ids[0], raw)
+            self.assertEqual(maintenance.snapshot(self.instance_ids[0]), previous)
+        self.assertIsNone(self.runtime.command_for_agent(self.agent_id))
+        self.assertEqual(native.snapshot(prepared["command_id"])["status"], "queued")
+        native.apply_result(self.agent_id, self._interval_ack(prepared))
+        dispatched = self.runtime.command_for_agent(self.agent_id)
+        self.assertEqual(dispatched["command_id"], start["command_id"])
+        self.assertEqual(dispatched["native_bootstrap"]["command_id"], prepared["command_id"])
+
+    def test_pending_interval_start_cannot_bypass_preparation_after_policy_disabled(self):
+        maintenance, native = self._enable_dayz_maintenance()
+        start = self._enqueue("start")
+        self.assertIsNone(self.runtime.command_for_agent(self.agent_id))
+        prepared = native.command_for_agent(self.agent_id)
+        with self.assertRaisesRegex(RuntimeError, "DayZ interval start is active"):
+            maintenance.set_policy(self.instance_ids[0], {"enabled": False})
+        with self.backend.transaction() as connection:
+            connection.execute("UPDATE instance_maintenance_policy SET enabled=0,revision=revision+1 WHERE instance_id=?", (self.instance_ids[0],))
+        self.assertIsNone(self.runtime.command_for_agent(self.agent_id))
+        self.assertEqual(self.runtime.snapshot(start["command_id"])["status"], "failed")
+        self.assertEqual(native.snapshot(prepared["command_id"])["status"], "queued")
+
+    def test_pending_interval_start_rejects_unrelated_revision_at_same_due(self):
+        _, native = self._enable_dayz_maintenance()
+        start = self._enqueue("start")
+        self.assertIsNone(self.runtime.command_for_agent(self.agent_id))
+        prepared = native.command_for_agent(self.agent_id)
+        # Complete the old receipt after a change that does not affect due.
+        with self.backend.transaction() as connection:
+            connection.execute("UPDATE instance_maintenance_policy SET revision=revision+1 WHERE instance_id=?", (self.instance_ids[0],))
+        native.apply_result(self.agent_id, self._interval_ack(prepared))
+        self.assertIsNone(self.runtime.command_for_agent(self.agent_id))
+        self.assertEqual(self.runtime.snapshot(start["command_id"])["status"], "failed")
+        self.assertEqual(native.snapshot(prepared["command_id"])["status"], "completed")
+
+    def test_new_interval_policy_waits_while_dayz_start_is_queued(self):
+        from maintenance_repository import MaintenanceRepository
+        self._enqueue("start")
+        with self.assertRaisesRegex(RuntimeError, "DayZ interval start is active"):
+            MaintenanceRepository(self.backend).set_policy(self.instance_ids[0], {
+                "enabled": True, "schedule_mode": "interval", "interval_seconds": 28800,
+                "warning_offsets_seconds": [],
+            })
+
+    def test_interval_policy_edit_released_after_terminal_start(self):
+        maintenance, native = self._enable_dayz_maintenance()
+        start = self._enqueue("start")
+        self.assertIsNone(self.runtime.command_for_agent(self.agent_id))
+        prepared = native.command_for_agent(self.agent_id)
+        native.apply_result(self.agent_id, {
+            "command_id": prepared["command_id"], "instance_id": self.instance_ids[0],
+            "status": "failed", "error": "fixture preparation failed",
+        })
+        self.assertIsNone(self.runtime.command_for_agent(self.agent_id))
+        self.assertEqual(self.runtime.snapshot(start["command_id"])["status"], "failed")
+        self.assertFalse(maintenance.set_policy(self.instance_ids[0], {"enabled": False})["policy"]["enabled"])
 
     def test_no_maintenance_policy_retains_normal_lifecycle_delivery(self):
         start = self._enqueue("start")
