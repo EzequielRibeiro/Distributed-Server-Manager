@@ -158,6 +158,7 @@ def lifecycle(config: dict[str, Any], instance_id: str, action: str, *, native_b
     limits=runtime_limits(config)
     with runtime_operation(config,instance_id,f"lifecycle:{action}",lock_timeout_seconds=limits.lock_timeout_seconds):
         record=_owned(config,instance_id);firewall=None
+        interval_start_requested=None
         if action=="start" and native_bootstrap is not None:
             if str(record.get("game_id") or "").lower()!="dayz":
                 raise ValueError("native bootstrap start requirement is only valid for DayZ")
@@ -169,6 +170,9 @@ def lifecycle(config: dict[str, Any], instance_id: str, action: str, *, native_b
                 record, native_bootstrap,
                 read_history(str(native_bootstrap.get("command_id") or "")),
             )
+            if native_bootstrap.get("interval_policy") is not None:
+                from dayz_native_preparation_guard import require_stopped_instance
+                require_stopped_instance(status(config, instance_id))
         if action in {"start","restart"} and isinstance(record.get("catalog_runtime_policy"),dict):
             from privileged_firewall import reconcile as reconcile_firewall
             firewall=reconcile_firewall(record)
@@ -192,12 +196,25 @@ def lifecycle(config: dict[str, Any], instance_id: str, action: str, *, native_b
         if projected_dayz and action=="restart":
             result={**adapter.start(record), "action":"restart", "idempotent":False}
         else:
+            if action=="start" and isinstance(native_bootstrap,dict) and native_bootstrap.get("interval_policy") is not None:
+                import time
+                interval_start_requested=time.monotonic_ns()//1000
             result=getattr(adapter,action)(record)
         state=result.get("state") if isinstance(result,dict) else None;observed_state=_observed_state(state if isinstance(state,dict) else None,record.get("observed_state"));updated=dict(record);updated["desired_state"]="stopped" if action=="stop" else "running";updated["observed_state"]=observed_state;register_instance(updated)
         if action=="stop" and isinstance(record.get("catalog_runtime_policy"),dict):
             from privileged_firewall import remove as remove_firewall
             firewall=remove_firewall(record)
         increment(f"lifecycle_{action}");payload={"schema_version":1,"kind":"CapivaraInstanceLifecycle","scope":"instance-local","instance_id":record["instance_id"],"agent_id":record["agent_id"],"adapter":adapter.name,"action":action,"observed_state":observed_state,"operation":result}
+        if interval_start_requested is not None and adapter.name=="systemd":
+            from datetime import datetime, timezone
+            from dayz_native_preparation_guard import systemd_interval_start_proof
+            proof=systemd_interval_start_proof(
+                native_bootstrap,result,
+                start_requested_monotonic_us=interval_start_requested,
+                observed_monotonic_us=time.monotonic_ns()//1000,
+                observed_at=datetime.now(timezone.utc),
+            )
+            if proof is not None:payload["native_interval_start_proof"]=proof
         if firewall is not None:payload["firewall"]=firewall
         return payload
 def remove(config: dict[str, Any], instance_id: str) -> dict[str, Any]:

@@ -23,6 +23,7 @@ from dayz_native_preparation_guard import require_stopped_instance
 from dayz_messages import (
     DayZMessagesError,
     deadline_minutes_for_command,
+    interval_policy_for_command,
     materialize_shutdown_messages_xml,
     native_restart_plan,
 )
@@ -117,6 +118,7 @@ def handle_command(
 
         due_at = command.get("due_at")
         deadline_minutes = deadline_minutes_for_command(command)
+        interval_policy = interval_policy_for_command(command)
 
         # Native XML is startup configuration, not a live countdown. Use the
         # same lock as lifecycle:start and require real adapter stopped state.
@@ -141,6 +143,7 @@ def handle_command(
                 "deadline_minutes": deadline_minutes,
                 "materialized": True,
                 "due_at": str(due_at),
+                **({"interval_policy": interval_policy} if interval_policy is not None else {}),
                 "compatibility_warning": compatibility_warning,
             },
             "generated_at": _now(),

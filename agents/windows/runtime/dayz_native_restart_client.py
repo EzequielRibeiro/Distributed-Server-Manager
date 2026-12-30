@@ -22,6 +22,7 @@ for candidate in (RUNTIME_DIR, COMMON_DIR):
 from dayz_native_preparation_guard import require_stopped_instance
 from dayz_messages import (
     deadline_minutes_for_command,
+    interval_policy_for_command,
     materialize_shutdown_messages_xml,
     native_restart_plan,
 )
@@ -118,6 +119,7 @@ def handle_command(
 
         due_at = command.get("due_at")
         deadline_minutes = deadline_minutes_for_command(command)
+        interval_policy = interval_policy_for_command(command)
 
         # Serialize with lifecycle:start; never report preparation completed
         # when the game's process remains running or is unobservable.
@@ -140,6 +142,7 @@ def handle_command(
                 "deadline_minutes": deadline_minutes,
                 "materialized": True,
                 "due_at": str(due_at),
+                **({"interval_policy": interval_policy} if interval_policy is not None else {}),
             },
             "generated_at": _now(),
         }

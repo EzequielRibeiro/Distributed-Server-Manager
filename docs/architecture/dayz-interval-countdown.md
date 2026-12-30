@@ -1,9 +1,8 @@
 # DayZ: interval policy and startup countdown (#1068)
 
-Status: **draft, not deployable**. This first implementation establishes the shared
-Agent countdown contract and typed transport; it deliberately does not enable
-interval transport in production Controller call sites until the schedule anchor
-and proof correlation are implemented in this same PR.
+Status: **draft, not deployable**. The Agent countdown and typed receipt contracts now include policy revision
+and a Linux systemd process-start proof. Controller call sites are deliberately
+not activated until atomic persistence and schedule reconciliation are wired.
 
 ## Acceptance
 
@@ -29,6 +28,25 @@ and proof correlation are implemented in this same PR.
   proves it; Bohemia DZG-2653 and DZG-1473 remain independent. No fallback,
   release authorization, production deployment, restart, or direct XML edit.
 
-The optional transport parameter is not issued by Controller call sites yet.
-The next commit must wire both the authoritative policy and the new due binding;
-otherwise the PR must remain Draft and not be merged.
+## Second increment: preparation and startup evidence
+
+- An explicit interval with missing or invalid seconds is rejected. A typed
+  preparation can carry the policy revision; both Agents echo the exact policy.
+- Active interval preparations cannot be reused under a different policy or
+  command owner. The start guard verifies the local receipt, policy revision,
+  deadline and existing XML rather than trusting a same-due command.
+- Linux systemd reports MainPID, InvocationID, and ExecMainStartTimestampMonotonic.
+  A non-idempotent fresh start with a verified stopped precondition can emit a
+  pathless startup proof. The UTC estimate uses the Agent clock at observation;
+  it is not evidence of DayZ loading or honoring the shutdown message.
+- The pure Controller validator computes effective due from that correlated start
+  and interval (480 minutes in the regression), rejecting stale or mismatched
+  receipts. No database state is mutated by the validator.
+- Windows does not yet provide equivalent process-start identity/timestamp; its
+  interval receipt and stopped-state check are implemented, not its reanchor.
+
+Remaining: issue the authoritative interval and revision from both Controller
+call sites; persist authorization/start binding and effective due atomically;
+consume it in the maintenance worker; reconcile host reboot, policy changes and
+Windows startup evidence. Legacy flows remain unchanged. Keep Draft until
+these paths and end-to-end tests are completed; no production deployment.

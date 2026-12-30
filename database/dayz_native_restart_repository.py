@@ -25,12 +25,17 @@ class DayZNativeRestartRepository(NativeRestartRepository):
         due_at: Any,
         requested_by: str | None = None,
         interval_seconds: int | None = None,
+        policy_revision: int | None = None,
     ) -> dict[str, Any]:
         payload = {"schema_version": 1, "kind": "CapivaraDayZNativeRestart"}
         if interval_seconds is not None:
             if type(interval_seconds) is not int or not 3600 <= interval_seconds <= 604800 or interval_seconds % 60:
                 raise ValueError("DayZ interval must be whole minutes between 1 hour and 7 days")
             payload.update(schedule_mode="interval", interval_seconds=interval_seconds)
+        if policy_revision is not None:
+            if interval_seconds is None or type(policy_revision) is not int or policy_revision < 1:
+                raise ValueError("DayZ policy revision requires a valid interval")
+            payload["policy_revision"] = policy_revision
         return super().enqueue(
             agent_id=agent_id,
             instance_id=instance_id,

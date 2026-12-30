@@ -98,27 +98,34 @@ def deadline_minutes_for_due(due_at: Any, *, now: Any | None = None) -> int:
     return minutes
 
 
-def deadline_minutes_for_command(command: dict[str, Any], *, now: Any | None = None) -> int:
-    """Resolve the explicitly transmitted policy interval or a legacy fixed due time.
-
-    Interval mode uses elapsed minutes from the next startup. The absolute
-    due_at still belongs to the preparation receipt; the Controller must
-    separately re-anchor the maintenance schedule on verified startup.
-    """
-    dynamic = deadline_minutes_for_due(command.get("due_at"), now=now)
+def interval_policy_for_command(command: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract the interval contract; incomplete explicit modes fail closed."""
     payload = command.get("payload")
     if payload is None:
-        return dynamic
+        return None
     if not isinstance(payload, dict):
         raise DayZMessagesError("native restart payload must be an object")
-    if "interval_seconds" not in payload:
-        return dynamic
     if payload.get("schedule_mode") != "interval":
-        raise DayZMessagesError("interval_seconds requires interval schedule_mode")
-    seconds = payload["interval_seconds"]
+        if "interval_seconds" in payload or "policy_revision" in payload:
+            raise DayZMessagesError("interval fields require interval schedule_mode")
+        return None
+    seconds = payload.get("interval_seconds")
     if type(seconds) is not int or not 3600 <= seconds <= 604800 or seconds % 60:
         raise DayZMessagesError("DayZ interval must be whole minutes between 1 hour and 7 days")
-    return seconds // 60
+    policy = {"schedule_mode": "interval", "interval_seconds": seconds}
+    if "policy_revision" in payload:
+        revision = payload["policy_revision"]
+        if type(revision) is not int or revision < 1:
+            raise DayZMessagesError("invalid DayZ interval policy_revision")
+        policy["policy_revision"] = revision
+    return policy
+
+
+def deadline_minutes_for_command(command: dict[str, Any], *, now: Any | None = None) -> int:
+    """Use the configured interval or the legacy fixed-time countdown."""
+    dynamic = deadline_minutes_for_due(command.get("due_at"), now=now)
+    policy = interval_policy_for_command(command)
+    return policy["interval_seconds"] // 60 if policy is not None else dynamic
 
 
 def _runtime_root(record: dict[str, Any]) -> Path:

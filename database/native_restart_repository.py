@@ -94,14 +94,30 @@ class NativeRestartRepository:
                 )
             runtime_id = str(instance["runtime_id"] or "").strip() or None
             existing = session.execute(
-                "SELECT command_id,due_at,strategy FROM native_restart_commands "
+                "SELECT command_id,due_at,strategy,agent_id,payload_json,requested_by FROM native_restart_commands "
                 f"WHERE instance_id={ph} AND status IN ('queued','delivered') "
                 "ORDER BY created_at ASC LIMIT 1",
                 (instance_id,),
             ).fetchone()
             if existing is not None:
+                # Interval preparations cannot be reused across policy revisions,
+                # interval values, or independent owners even when due_at collides.
+                try:
+                    existing_payload = json.loads(existing["payload_json"] or "null")
+                except (TypeError, ValueError):
+                    existing_payload = None
+                typed_interval = any(
+                    isinstance(item, dict) and item.get("schedule_mode") == "interval"
+                    for item in (existing_payload, payload)
+                )
+                interval_conflict = typed_interval and (
+                    existing_payload != payload
+                    or str(existing["requested_by"] or "") != str(requested_by or "").strip()
+                )
                 if (
-                    _stamp(existing["due_at"]) != due
+                    interval_conflict
+                    or str(existing["agent_id"] or "") != agent_id
+                    or _stamp(existing["due_at"]) != due
                     or str(existing["strategy"] or "").strip().lower() != strategy
                 ):
                     raise NativeRestartCommandConflict(

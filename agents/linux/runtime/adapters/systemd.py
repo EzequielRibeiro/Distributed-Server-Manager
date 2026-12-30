@@ -74,6 +74,7 @@ class SystemdAdapter(InstanceRuntimeAdapter):
                 "--property=ExecMainStatus",
                 "--property=InvocationID",
                 "--property=ActiveEnterTimestamp",
+                "--property=ExecMainStartTimestampMonotonic",
                 "--property=InactiveExitTimestamp",
                 "--no-pager",
             ],
@@ -95,6 +96,10 @@ class SystemdAdapter(InstanceRuntimeAdapter):
             restart_count = int(values.get("NRestarts") or 0)
         except (TypeError, ValueError):
             restart_count = 0
+        try:
+            main_start_monotonic_us = int(values.get("ExecMainStartTimestampMonotonic") or 0)
+        except (TypeError, ValueError):
+            main_start_monotonic_us = 0
         return {
             "adapter": self.name,
             "unit": unit,
@@ -104,6 +109,7 @@ class SystemdAdapter(InstanceRuntimeAdapter):
             "sub_state": sub_state,
             "running": active_state == "active",
             "main_pid": main_pid or None,
+            "main_start_monotonic_us": main_start_monotonic_us if main_start_monotonic_us > 0 else None,
             "restart_count": max(0, restart_count),
             "invocation_id": values.get("InvocationID") or None,
             "active_enter_timestamp": values.get("ActiveEnterTimestamp") or None,
