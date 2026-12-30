@@ -260,6 +260,48 @@ class DayZNativeMaintenanceWorkerTest(unittest.TestCase):
         self.assertEqual(repo.finished[-1]["error_code"], "native_restart_unarmed")
         self.assertEqual(life.enqueued, [])
 
+    def test_interval_worker_reboot_blocks_automatic_lifecycle(self):
+        run=run_state()
+        repo,life,worker=self.make_worker(run)
+        repo.p.update(schedule_mode="interval",interval_seconds=28800,revision=7)
+        worker.native_restart.current.update(payload={"schedule_mode":"interval","interval_seconds":28800,"policy_revision":7},
+            result={"controller_interval_binding":{
+                "preparation_command_id":"dayz-maint-current","instance_id":run["instance_id"],
+                "agent_id":run["agent_id"],"policy_revision":7,"interval_seconds":28800,
+                "effective_due_at":run["due_at"],"main_pid":1069,"invocation_id":"a"*32,
+                "boot_id":"b"*32,"main_start_monotonic_us":5000000}})
+        complete(life,"pre","running")
+        life.states["pre"]["result"]["result"]["adapter_state"]={
+            "available":True,"active_state":"active","main_pid":1069,"exec_main_pid":1069,
+            "invocation_id":"a"*32,"boot_id":"c"*32,"main_start_monotonic_us":5000000}
+        worker.tick(now=datetime(2026,9,16,15,0,5,tzinfo=timezone.utc))
+        self.assertEqual(repo.finished[-1]["error_code"],"native_interval_boot_changed")
+        self.assertEqual(life.enqueued,[])
+
+    def test_interval_worker_accepts_bound_stopped_process_without_invocation_id(self):
+        run=run_state()
+        repo,life,worker=self.make_worker(run)
+        repo.p.update(schedule_mode="interval",interval_seconds=28800,revision=7)
+        start=5000000; end=start+28800*1000000
+        worker.native_restart.current.update(payload={"schedule_mode":"interval","interval_seconds":28800,"policy_revision":7},
+            result={"controller_interval_binding":{
+                "preparation_command_id":"dayz-maint-current","instance_id":run["instance_id"],
+                "agent_id":run["agent_id"],"policy_revision":7,"interval_seconds":28800,
+                "effective_due_at":run["due_at"],"main_pid":1069,"invocation_id":"a"*32,
+                "boot_id":"b"*32,"main_start_monotonic_us":start}})
+        complete(life,"pre","stopped")
+        payload=life.states["pre"]["result"]["result"]
+        payload["desired_state"]="running"
+        payload["adapter_state"]={
+            "available":True,"active_state":"inactive","main_pid":None,"exec_main_pid":1069,
+            "invocation_id":None,"boot_id":"b"*32,"main_start_monotonic_us":start,
+            "main_exit_monotonic_us":end,"observed_monotonic_us":end+5000000,
+            "result":"success","exec_main_code":"1","exec_main_status":"0"}
+        worker.tick(now=datetime(2026,9,16,15,0,5,tzinfo=timezone.utc))
+        # Still requires a separate fresh offline status before any work/start.
+        self.assertEqual([c["action"] for c in life.enqueued],["status"])
+        self.assertEqual(repo.finished,[])
+
     def test_armed_native_restart_never_enqueues_generic_stop(self):
         run = run_state()
         repo, life, worker = self.make_worker(run)

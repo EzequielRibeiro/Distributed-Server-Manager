@@ -60,6 +60,11 @@ def _native_doctor_ready(command:dict)->bool:
        or (type(adapter.get('main_pid')) is int and adapter['main_pid']>0))
  )
 def _observed_state(command:dict)->str:return str(_payload(command).get('observed_state') or 'unknown').strip().lower()
+def _interval_identity(binding,adapter,observed):
+ from dayz_interval_process_identity import interval_process_identity
+ return interval_process_identity(binding,adapter,observed,
+  late_grace_seconds=NATIVE_SHUTDOWN_TIMEOUT_SECONDS+NATIVE_SHUTDOWN_TERMINATION_GRACE_SECONDS)
+
 def _work_key(item:dict)->tuple[str,str]:return str(item.get('kind') or ''),str(item.get('ref') or '')
 
 class MaintenanceWorker:
@@ -250,11 +255,10 @@ class MaintenanceWorker:
     binding=((native or {}).get('result') or {}).get('controller_interval_binding')
     if isinstance(binding,dict):
      adapter=_payload(command or {}).get('adapter_state') or {}
-     if adapter.get('invocation_id')!=binding.get('invocation_id') or (
-      observed=='running' and adapter.get('main_pid')!=binding.get('main_pid')
-     ):
-      self.repository.finish(rid,success=False,error_code='native_interval_process_changed',
-       error_detail='Bound DayZ invocation no longer verifiable; automatic maintenance blocked',now=now)
+     identity=_interval_identity(binding,adapter,observed)
+     if identity not in {'same-running','same-exited'}:
+      self.repository.finish(rid,success=False,error_code='native_interval_boot_changed' if identity=='boot-changed' else 'native_interval_process_changed',
+       error_detail=f'Bound DayZ process is not verified ({identity}); automatic maintenance blocked',now=now)
       result['failed']+=1
       return event,False
     if observed=='stopped':
@@ -495,11 +499,12 @@ class MaintenanceWorker:
   if native_armed and policy.get('schedule_mode')=='interval':
    binding=(native_current.get('result') or {}).get('controller_interval_binding') or {}
    adapter=_payload(preflight or {}).get('adapter_state') or {}
-   # Absence of a retained invocation on a stopped process is not proof of
-   # a native shutdown. The offline-only path stays available, never auto-starts.
-   if adapter.get('invocation_id')!=binding.get('invocation_id') or (
-    observed=='running' and adapter.get('main_pid')!=binding.get('main_pid')
-   ):
+   identity=_interval_identity(binding,adapter,observed)
+   if identity=='boot-changed':
+    self.repository.finish(rid,success=False,error_code='native_interval_boot_changed',
+     error_detail='Host reboot invalidated the bound countdown; fresh DSM-authorized start is required',now=now)
+    result['failed']+=1;return
+   if identity not in {'same-running','same-exited'}:
     native_armed=False
   if capabilities.get('native_countdown') and observed not in {'running','stopped'}:
    self.repository.finish(rid,success=False,error_code='native_preflight_state_unverified',
@@ -594,9 +599,10 @@ class MaintenanceWorker:
    if decision=='wait-for-fresh-status' and probe_status in {'queued','delivered'}:return
    if decision=='allow-offline-work' and policy.get('schedule_mode')=='interval':
     binding=(native_current.get('result') or {}).get('controller_interval_binding') or {}
-    if (_payload(probe or {}).get('adapter_state') or {}).get('invocation_id')!=binding.get('invocation_id'):
-     self.repository.finish(rid,success=False,error_code='native_interval_offline_identity_unverified',
-      error_detail='Fresh stopped observation cannot be correlated to the bound DayZ invocation',now=now)
+    identity=_interval_identity(binding,_payload(probe or {}).get('adapter_state') or {},'stopped')
+    if identity!='same-exited':
+     self.repository.finish(rid,success=False,error_code='native_interval_boot_changed' if identity=='boot-changed' else 'native_interval_offline_identity_unverified',
+      error_detail=f'Fresh stopped observation cannot be correlated to the bound DayZ process ({identity})',now=now)
      result['failed']+=1;return
    if decision!='allow-offline-work':
     self.repository.finish(rid,success=False,
@@ -647,9 +653,10 @@ class MaintenanceWorker:
   if capabilities.get('native_countdown') and policy.get('schedule_mode')=='interval' and doctor_status=='completed':
    doctor_instance=_payload(doctor or {}).get('instance') or {}
    adapter=doctor_instance.get('adapter_state') or {}
-   if adapter.get('invocation_id')!=binding.get('invocation_id') or adapter.get('main_pid')!=binding.get('main_pid'):
-    self.repository.finish(rid,success=False,error_code='native_interval_readiness_identity_changed',
-     error_detail='DayZ readiness no longer refers to the verified startup',now=now)
+   identity=_interval_identity(binding,adapter,'running')
+   if identity!='same-running':
+    self.repository.finish(rid,success=False,error_code='native_interval_boot_changed' if identity=='boot-changed' else 'native_interval_readiness_identity_changed',
+     error_detail=f'DayZ readiness no longer refers to the verified startup ({identity})',now=now)
     result['failed']+=1;return
   if doctor_status=='completed' and ready_check(doctor or {}):
    event,committed=self._finalize_game_work(run,event,result)

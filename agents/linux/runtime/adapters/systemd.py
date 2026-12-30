@@ -75,6 +75,8 @@ class SystemdAdapter(InstanceRuntimeAdapter):
                 "--property=InvocationID",
                 "--property=ActiveEnterTimestamp",
                 "--property=ExecMainStartTimestampMonotonic",
+                "--property=ExecMainExitTimestampMonotonic",
+                "--property=ExecMainPID",
                 "--property=InactiveExitTimestamp",
                 "--no-pager",
             ],
@@ -100,6 +102,18 @@ class SystemdAdapter(InstanceRuntimeAdapter):
             main_start_monotonic_us = int(values.get("ExecMainStartTimestampMonotonic") or 0)
         except (TypeError, ValueError):
             main_start_monotonic_us = 0
+        def positive_int(key):
+            try:
+                value = int(values.get(key) or 0)
+                return value if value > 0 else None
+            except (TypeError, ValueError):
+                return None
+        try:
+            boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip().lower().replace("-", "")
+            if not re.fullmatch(r"[0-9a-f]{32}", boot_id) or boot_id == "0" * 32:
+                boot_id = None
+        except (OSError, UnicodeError):
+            boot_id = None
         return {
             "adapter": self.name,
             "unit": unit,
@@ -109,6 +123,10 @@ class SystemdAdapter(InstanceRuntimeAdapter):
             "sub_state": sub_state,
             "running": active_state == "active",
             "main_pid": main_pid or None,
+            "exec_main_pid": positive_int("ExecMainPID"),
+            "main_exit_monotonic_us": positive_int("ExecMainExitTimestampMonotonic"),
+            "observed_monotonic_us": time.monotonic_ns() // 1000,
+            "boot_id": boot_id,
             "main_start_monotonic_us": main_start_monotonic_us if main_start_monotonic_us > 0 else None,
             "restart_count": max(0, restart_count),
             "invocation_id": values.get("InvocationID") or None,

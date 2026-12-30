@@ -136,11 +136,16 @@ def systemd_interval_start_proof(
     pid = state.get("main_pid")
     invocation = state.get("invocation_id")
     started = state.get("main_start_monotonic_us")
+    boot_id = state.get("boot_id")
     if (
         type(pid) is not int or pid <= 0
         or not isinstance(invocation, str)
         or not re.fullmatch(r"[0-9a-fA-F]{32}", invocation)
         or invocation == "0" * 32
+        or not isinstance(boot_id, str)
+        or not re.fullmatch(r"[0-9a-f]{32}", boot_id)
+        or boot_id == "0" * 32
+        or state.get("exec_main_pid") != pid
         or type(started) is not int
         or not 0 < start_requested_monotonic_us <= started <= observed_monotonic_us
         or observed_at.tzinfo is None
@@ -153,6 +158,7 @@ def systemd_interval_start_proof(
         "interval_policy": dict(requirement["interval_policy"]),
         "main_pid": pid,
         "invocation_id": invocation,
+        "boot_id": boot_id,
         "main_start_monotonic_us": started,
         "started_at": actual_start.isoformat().replace("+00:00", "Z"),
         "source": "systemd-exec-main-start-monotonic",

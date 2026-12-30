@@ -99,3 +99,28 @@ worker regressions with unavailable infrastructure imports stubbed; Python
 compilation passed. Full worker suite could not import in the partial local
 fixture (alert_repository missing); run the suite against the full repository
 before merge. No release, deployment, live XML edit or game restart.
+
+## Fifth increment: Linux boot and retained process identity
+
+The Agent adds the kernel boot ID, ExecMainPID, ExecMainExitTimestampMonotonic
+and observation monotonic timestamp to systemd state. Interval start receipts
+must now contain a matching boot ID, retained PID and monotonic start. The
+Controller persists both boot ID and process start identity. A replacement boot
+is explicitly reported as native_interval_boot_changed, never inherited as
+an armed countdown. A normal exit may be correlated even when systemd clears
+InvocationID, but only with matching boot, retained ExecMainPID and start,
+clean exit status, no live MainPID and a monotonic exit inside the configured
+window (5 seconds early tolerance, existing shutdown + termination grace).
+Fresh offline status and readiness retain the same checks.
+
+This establishes process identity and clean exit, not proof that DayZ honored
+its native message. If fields are unavailable after exit, the worker still
+fails closed. A host reboot does not silently re-arm the old receipt: an
+automatic boot-start policy/pre-start receipt and reconciliation are still
+needed to re-anchor automatically; the current implementation requires a
+fresh authorized DSM start. Windows equivalent startup proof and physical
+Linux native shutdown are still outstanding. No production change.
+
+Validation: 30 focused tests and 5 static Agent parity tests; 4 isolated
+worker tests with infrastructure imports stubbed. Full CI and actual systemd
+retained-field behavior remain to be verified.

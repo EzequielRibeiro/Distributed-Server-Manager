@@ -32,7 +32,7 @@ class DayZIntervalStartBindingTest(unittest.TestCase):
                     "interval_policy": typed, "deadline_minutes": 480, "due_at": due}}}
         operation = {"action": "start", "changed": True, "idempotent": False,
                      "state": {"available": True, "active_state": "active", "main_pid": 1069,
-                               "invocation_id": "a" * 32, "main_start_monotonic_us": 5_000_000}}
+                               "invocation_id": "a" * 32, "boot_id": "b" * 32, "exec_main_pid": 1069, "main_start_monotonic_us": 5_000_000}}
         proof = systemd_interval_start_proof(
             {"command_id": "p", "due_at": due, "interval_policy": typed}, operation,
             start_requested_monotonic_us=4_000_000, observed_monotonic_us=7_000_000,
@@ -48,6 +48,8 @@ class DayZIntervalStartBindingTest(unittest.TestCase):
     def test_actual_start_plus_480_not_previous_due(self):
         policy, prep, start = self.fixture()
         binding = interval_start_binding(policy, prep, start)
+        self.assertEqual(binding["boot_id"], "b" * 32)
+        self.assertEqual(binding["main_start_monotonic_us"], 5_000_000)
         self.assertEqual(binding["started_at"], "2026-12-30T16:01:00Z")
         self.assertEqual(binding["effective_due_at"], "2026-12-31T00:01:00Z")
         self.assertEqual(binding, interval_start_binding(policy, prep, start))

@@ -62,12 +62,17 @@ def interval_start_binding(policy, preparation, start):
     ):
         raise ValueError("DayZ interval preparation/start proof is incomplete or mismatched")
     pid, invocation, monotonic = (proof.get(key) for key in ("main_pid", "invocation_id", "main_start_monotonic_us"))
+    boot_id = proof.get("boot_id")
     if (
         type(pid) is not int or pid <= 0
         or not isinstance(invocation, str) or not re.fullmatch(r"[0-9a-fA-F]{32}", invocation)
         or invocation == "0" * 32
+        or not isinstance(boot_id, str)
+        or not re.fullmatch(r"[0-9a-f]{32}", boot_id)
+        or boot_id == "0" * 32
+        or state.get("exec_main_pid") != pid
         or type(monotonic) is not int or monotonic <= 0
-        or any(proof.get(key) != state.get(key) for key in ("main_pid", "invocation_id", "main_start_monotonic_us"))
+        or any(proof.get(key) != state.get(key) for key in ("main_pid", "invocation_id", "main_start_monotonic_us", "boot_id"))
     ):
         raise ValueError("DayZ interval startup identity is unverified")
     due = _utc(preparation["due_at"])
@@ -88,6 +93,8 @@ def interval_start_binding(policy, preparation, start):
         "interval_seconds": seconds,
         "main_pid": pid,
         "invocation_id": invocation,
+        "boot_id": boot_id,
+        "main_start_monotonic_us": monotonic,
         "started_at": started_at.isoformat().replace("+00:00", "Z"),
         "effective_due_at": effective_due.isoformat().replace("+00:00", "Z"),
     }
