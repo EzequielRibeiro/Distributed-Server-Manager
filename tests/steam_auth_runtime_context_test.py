@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 from pathlib import Path
+import json
 import os
 import subprocess
 import tempfile
@@ -97,7 +98,12 @@ def test_auth_uses_same_persistent_home_and_probes_noninteractive_reuse():
     text = HELPER.read_text(encoding="utf-8")
     assert 'CAPIVARA_STEAM_HOME="${RUNTIME_HOME}"' in text
     assert "steam_auth_probe_reusable_session" in text
-    assert "</dev/null 2>&1" in text
+    assert 'core/steam_session_probe_once.py' in text
+    assert '--execute </dev/null' in text
+    probe = (ROOT / "core" / "steam_session_probe_once.py").read_text(encoding="utf-8")
+    assert "stdin=subprocess.DEVNULL" in probe
+    assert "stdout=subprocess.PIPE" in probe
+    assert "stderr=subprocess.STDOUT" in probe
     assert "Sessão não interativa validada" in text
 
 
@@ -131,7 +137,7 @@ def _probe_fake_steamcmd(output: str, exit_code: int = 0) -> subprocess.Complete
         )
         binary.chmod(0o700)
         return subprocess.run(
-            ["bash", "-c", 'source "$1"; steam_auth_exec_as_runtime(){ shift 3; "$@"; }; steam_auth_probe_reusable_session tester /tmp /tmp "$2" account' , "_", str(HELPER), str(binary)],
+            ["bash", "-c", 'source "$1"; steam_auth_exec_as_runtime(){ shift 3; "$@"; }; steam_auth_probe_reusable_session tester "$3" "$3" "$2" account "$4"', "_", str(HELPER), str(binary), td, str(ROOT)],
             capture_output=True, text=True, check=False,
         )
 
@@ -140,15 +146,18 @@ def test_noninteractive_auth_probe_requires_actual_login_marker():
     for output in (
         "Loading Steam API...OK\nLogging in user 'account' to Steam Public...OK\n",
         "Logging in using cached credentials.\nLogging in user 'account' [U:1:1234567] to Steam Public...OK\n",
-        "Logged in OK\n",
+        "Logging in user 'account' to Steam Public...\nOK\nWaiting for client config...OK\nWaiting for user info...OK\n",
     ):
         result = _probe_fake_steamcmd(output)
         assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)["result"] == "verified"
+        assert "Logging in user" not in result.stdout
 
 
 def test_noninteractive_auth_probe_fails_closed_on_zero_exit_without_login():
     for output in (
         "Loading Steam API...OK\n",
+        "Logged in OK\nPRIVATE_TOKEN\n",
         "Connecting anonymously to Steam Public...OK\nWaiting for user info...OK\n",
         "Waiting for user info...OK\n",
         "ERROR! Login Failure: Invalid Password\n",
@@ -157,7 +166,11 @@ def test_noninteractive_auth_probe_fails_closed_on_zero_exit_without_login():
     ):
         result = _probe_fake_steamcmd(output)
         assert result.returncode != 0, output
-        assert result.stdout == ""  # no sensitive SteamCMD output
+        diagnostic = json.loads(result.stdout)
+        assert diagnostic["result"] != "verified"
+        assert "PRIVATE_TOKEN" not in result.stdout + result.stderr
+        assert "Logging in user" not in result.stdout + result.stderr
+        assert "Invalid Password" not in result.stdout + result.stderr
 
 
 def test_noninteractive_auth_probe_rejects_login_for_another_account():
@@ -170,7 +183,9 @@ def test_noninteractive_auth_probe_rejects_login_for_another_account():
     ):
         result = _probe_fake_steamcmd(output)
         assert result.returncode != 0
-        assert result.stdout == ""
+        assert json.loads(result.stdout)["result"] == "account_mismatch"
+        assert "other-user" not in result.stdout + result.stderr
+        assert "1234567" not in result.stdout + result.stderr
 
 
 def test_noninteractive_auth_probe_rejects_nonzero_exit_with_success_marker():
