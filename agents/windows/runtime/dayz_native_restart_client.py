@@ -21,7 +21,7 @@ for candidate in (RUNTIME_DIR, COMMON_DIR):
 
 from dayz_native_preparation_guard import require_stopped_instance
 from dayz_messages import (
-    deadline_minutes_for_due,
+    deadline_minutes_for_command,
     materialize_shutdown_messages_xml,
     native_restart_plan,
 )
@@ -117,7 +117,7 @@ def handle_command(
             raise ValueError("native restart command requires DayZ instance")
 
         due_at = command.get("due_at")
-        deadline_minutes = deadline_minutes_for_due(due_at)
+        deadline_minutes = deadline_minutes_for_command(command)
 
         # Serialize with lifecycle:start; never report preparation completed
         # when the game's process remains running or is unobservable.

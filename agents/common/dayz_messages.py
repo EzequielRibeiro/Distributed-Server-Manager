@@ -98,6 +98,29 @@ def deadline_minutes_for_due(due_at: Any, *, now: Any | None = None) -> int:
     return minutes
 
 
+def deadline_minutes_for_command(command: dict[str, Any], *, now: Any | None = None) -> int:
+    """Resolve the explicitly transmitted policy interval or a legacy fixed due time.
+
+    Interval mode uses elapsed minutes from the next startup. The absolute
+    due_at still belongs to the preparation receipt; the Controller must
+    separately re-anchor the maintenance schedule on verified startup.
+    """
+    dynamic = deadline_minutes_for_due(command.get("due_at"), now=now)
+    payload = command.get("payload")
+    if payload is None:
+        return dynamic
+    if not isinstance(payload, dict):
+        raise DayZMessagesError("native restart payload must be an object")
+    if "interval_seconds" not in payload:
+        return dynamic
+    if payload.get("schedule_mode") != "interval":
+        raise DayZMessagesError("interval_seconds requires interval schedule_mode")
+    seconds = payload["interval_seconds"]
+    if type(seconds) is not int or not 3600 <= seconds <= 604800 or seconds % 60:
+        raise DayZMessagesError("DayZ interval must be whole minutes between 1 hour and 7 days")
+    return seconds // 60
+
+
 def _runtime_root(record: dict[str, Any]) -> Path:
     value = str(record.get("working_directory") or record.get("path") or "").strip()
     if not value:
@@ -317,6 +340,7 @@ __all__ = [
     "DayZShutdownMessage",
     "MANAGED_TEXT",
     "deadline_minutes_for_due",
+    "deadline_minutes_for_command",
     "materialize_shutdown_messages_xml",
     "native_restart_plan",
     "render_shutdown_messages_xml",

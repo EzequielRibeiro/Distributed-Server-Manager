@@ -22,7 +22,7 @@ for candidate in (RUNTIME_DIR, COMMON_DIR):
 from dayz_native_preparation_guard import require_stopped_instance
 from dayz_messages import (
     DayZMessagesError,
-    deadline_minutes_for_due,
+    deadline_minutes_for_command,
     materialize_shutdown_messages_xml,
     native_restart_plan,
 )
@@ -116,7 +116,7 @@ def handle_command(
             raise ValueError("native restart command requires DayZ instance")
 
         due_at = command.get("due_at")
-        deadline_minutes = deadline_minutes_for_due(due_at)
+        deadline_minutes = deadline_minutes_for_command(command)
 
         # Native XML is startup configuration, not a live countdown. Use the
         # same lock as lifecycle:start and require real adapter stopped state.

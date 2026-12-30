@@ -24,13 +24,19 @@ class DayZNativeRestartRepository(NativeRestartRepository):
         instance_id: str,
         due_at: Any,
         requested_by: str | None = None,
+        interval_seconds: int | None = None,
     ) -> dict[str, Any]:
+        payload = {"schema_version": 1, "kind": "CapivaraDayZNativeRestart"}
+        if interval_seconds is not None:
+            if type(interval_seconds) is not int or not 3600 <= interval_seconds <= 604800 or interval_seconds % 60:
+                raise ValueError("DayZ interval must be whole minutes between 1 hour and 7 days")
+            payload.update(schedule_mode="interval", interval_seconds=interval_seconds)
         return super().enqueue(
             agent_id=agent_id,
             instance_id=instance_id,
             due_at=due_at,
             strategy="dayz-shutdown-messages",
-            payload={"schema_version": 1, "kind": "CapivaraDayZNativeRestart"},
+            payload=payload,
             requested_by=requested_by,
             required_game_id="dayz",
         )
