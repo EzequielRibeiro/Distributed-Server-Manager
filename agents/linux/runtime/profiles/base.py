@@ -117,6 +117,14 @@ class GameRuntimeProfile(ABC):
         """
         return None
 
+    def systemd_prestart_hook(self, record: dict[str, Any]) -> tuple[str, tuple[str, ...]] | None:
+        """Return a trusted socket unit and unprivileged, best-effort pre-start argv.
+
+        Only locally installed profile code may opt in; persisted specs cannot
+        supply this hook. The default leaves every other runtime unchanged.
+        """
+        return None
+
     @abstractmethod
     def build_runtime_spec(self, instance: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
         raise NotImplementedError

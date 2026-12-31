@@ -40,5 +40,9 @@ def automatic_start_hold_reason(state_dir: Path, record: dict[str,Any]) -> str |
  # an existing fence. Unknown generic runtimes have no registered policy.
  factory=_PROFILES.get(str(record.get("game_id") or "").strip().lower())
  return factory().automatic_start_hold_reason(state_dir,record) if factory else None
+def systemd_prestart_hook(record: dict[str,Any]) -> tuple[str, tuple[str, ...]] | None:
+ # Canonical game identity only; no arbitrary environment alias or spec hook.
+ factory=_PROFILES.get(str(record.get("game_id") or "").strip().lower())
+ return factory().systemd_prestart_hook(record) if factory else None
 def supported_profiles()->tuple[str,...]:return tuple(sorted(_PROFILES))
-__all__=["resolve_profile","supported_profiles","automatic_start_hold_reason"]
+__all__=["resolve_profile","supported_profiles","automatic_start_hold_reason","systemd_prestart_hook"]
