@@ -218,6 +218,8 @@ mapfile -t PROFILE_FILES < <(
 ((${#RUNTIME_FILES[@]} > 0)) || fail "nenhum módulo Python encontrado em agent/runtime"
 ((${#PROFILE_FILES[@]} > 0)) || fail "nenhum profile Python encontrado em agent/runtime/profiles"
 for required in manifest.json VERSION agent/common/identity.py agent/privileged/materialize_instance.py agent/privileged/reconcile_firewall.py agent/privileged/reconcile_runtime_identity.py agent/privileged/uninstall_agent.py agent/privileged/console_journal_reader.py agent/privileged/prepare_customer_files.py agent/privileged/restore_instance_backup.py agent/privileged/create_instance_backup.py agent/policy/49-capivara-agent-instance-units.rules agent/updater/updater.py services/capivara-agent.service services/capivara-agent-console-reader.service services/capivara-agent-update.service services/capivara-agent-update.path services/capivara-agent-materialize@.service services/capivara-agent-firewall@.service services/capivara-agent-backup-restore@.service services/capivara-agent-backup-create@.service services/capivara-agent-runtime-identity.service services/capivara-agent-uninstall.service services/capivara-agent-uninstall.path; do [[ -f "${PACKAGE_DIR}/${required}" ]] || fail "arquivo obrigatório ausente: ${required}"; done
+PRESTART_FILES=(broker.py client.py validate.py stage.py capivara-dayz-prestart.socket capivara-dayz-prestart@.service)
+for file in "${PRESTART_FILES[@]}"; do [[ -f "${PACKAGE_DIR}/agent/prestart/${file}" ]] || fail "arquivo obrigatório ausente: agent/prestart/${file}"; done
 for file in "${RUNTIME_FILES[@]}"; do [[ -f "${PACKAGE_DIR}/agent/runtime/${file}" ]] || fail "arquivo obrigatório ausente: agent/runtime/${file}"; done
 for sub in adapters materializers; do for file in __init__.py base.py registry.py systemd.py; do [[ -f "${PACKAGE_DIR}/agent/runtime/${sub}/${file}" ]] || fail "arquivo obrigatório ausente: agent/runtime/${sub}/${file}"; done; done
 [[ -f "${PACKAGE_DIR}/agent/runtime/materializers/instance_state_access.py" ]] || fail "arquivo obrigatório ausente: agent/runtime/materializers/instance_state_access.py"
@@ -254,7 +256,7 @@ fi
 VERSION=$(tr -d '\r\n' <"${PACKAGE_DIR}/VERSION")
 if [[ -e "${CLI_PATH}" || -L "${CLI_PATH}" ]]; then EXISTING="$(readlink -f "${CLI_PATH}" 2>/dev/null || true)"; OLD="${INSTALL_ROOT}/runtime/local_cli.py"; NEW="${INSTALL_ROOT}/runtime/cap_dispatch.py"; [[ "${EXISTING}" == "${OLD}" || "${EXISTING}" == "${NEW}" ]] || fail "${CLI_PATH} já existe e não pertence ao Capivara Agent"; fi
 ensure_agent_account
-install -d -m 0755 -o root -g root "${INSTALL_ROOT}" "${INSTALL_ROOT}/runtime" "${INSTALL_ROOT}/runtime/adapters" "${INSTALL_ROOT}/runtime/materializers" "${INSTALL_ROOT}/runtime/profiles" "${INSTALL_ROOT}/privileged" "${INSTALL_ROOT}/common" "${INSTALL_ROOT}/updater"
+install -d -m 0755 -o root -g root "${INSTALL_ROOT}" "${INSTALL_ROOT}/runtime" "${INSTALL_ROOT}/runtime/adapters" "${INSTALL_ROOT}/runtime/materializers" "${INSTALL_ROOT}/runtime/profiles" "${INSTALL_ROOT}/privileged" "${INSTALL_ROOT}/common" "${INSTALL_ROOT}/updater" "${INSTALL_ROOT}/prestart"
 install -d -m 0711 -o root -g root "${INSTANCE_STORAGE_ROOT}"
 install -d -m 0755 -o root -g root "${SECURITY_CONFIG_DIR}" "${SECURITY_CONFIG_DIR}/yara-rules"
 install -d -m 0700 -o capivara-agent -g capivara-agent "${CONFIG_DIR}" "${STATE_DIR}" "${STATE_DIR}/game-data" "${STATE_DIR}/game-data-jobs" "${STATE_DIR}/game-data-jobs/history" "${STATE_DIR}/game-data-state" "${STATE_DIR}/update-history" "${STATE_DIR}/instances" "${STATE_DIR}/instance-results" "${STATE_DIR}/instance-command-history" "${STATE_DIR}/events" "${STATE_DIR}/instance-provisioning" "${STATE_DIR}/instance-provisioning/history" "${STATE_DIR}/instance-workspaces" "${STATE_DIR}/privileged-materialization" "${STATE_DIR}/privileged-firewall" "${STATE_DIR}/instance-locks" "${STATE_DIR}/instance-operations" "${STATE_DIR}/metrics" "${STATE_DIR}/storage-pool-migrations" "${STATE_DIR}/storage-pool-migrations/history" "${STATE_DIR}/privileged-backup-restore" "${STATE_DIR}/privileged-backup-create" "${STATE_DIR}/backups" "${STATE_DIR}/uninstall"
@@ -276,6 +278,10 @@ install -m 0755 "${PACKAGE_DIR}/agent/privileged/create_instance_backup.py" "${I
 install -m 0755 "${PACKAGE_DIR}/agent/updater/updater.py" "${INSTALL_ROOT}/updater/updater.py"
 for file in "${COMMON_FILES[@]}"; do
   install -m 0644 "${PACKAGE_DIR}/agent/common/${file}" "${INSTALL_ROOT}/common/${file}"
+done
+# Copy verified staging assets, not live units. Activation remains explicit.
+for file in "${PRESTART_FILES[@]}"; do
+  install -m 0644 "${PACKAGE_DIR}/agent/prestart/${file}" "${INSTALL_ROOT}/prestart/${file}"
 done
 install -m 0644 "${PACKAGE_DIR}/manifest.json" "${INSTALL_ROOT}/manifest.json"; printf '%s\n' "${VERSION}" >"${INSTALL_ROOT}/VERSION"
 install -d -m 0755 "${POLKIT_RULES_DIR}"; install -m 0644 "${PACKAGE_DIR}/agent/policy/49-capivara-agent-instance-units.rules" "${POLKIT_RULES_DIR}/49-capivara-agent-instance-units.rules"

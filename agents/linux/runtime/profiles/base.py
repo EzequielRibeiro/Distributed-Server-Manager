@@ -109,6 +109,22 @@ class GameRuntimeProfile(ABC):
         """
         return dict(context)
 
+    def automatic_start_hold_reason(self, state_dir: Path, record: dict[str, Any]) -> str | None:
+        """Return a durable profile-owned reason to defer automatic startup.
+
+        Explicit lifecycle commands remain governed by their own authorization.
+        The generic reconciler does not interpret a game-specific fence.
+        """
+        return None
+
+    def systemd_prestart_hook(self, record: dict[str, Any]) -> tuple[str, tuple[str, ...]] | None:
+        """Return a trusted socket unit and unprivileged, best-effort pre-start argv.
+
+        Only locally installed profile code may opt in; persisted specs cannot
+        supply this hook. The default leaves every other runtime unchanged.
+        """
+        return None
+
     @abstractmethod
     def build_runtime_spec(self, instance: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
         raise NotImplementedError

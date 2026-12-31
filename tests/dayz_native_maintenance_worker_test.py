@@ -216,6 +216,92 @@ class DayZNativeMaintenanceWorkerTest(unittest.TestCase):
         })
         return repo, life, worker
 
+    def test_interval_worker_issues_exact_policy_and_rejects_wrong_receipt(self):
+        run = run_state()
+        repo, life, worker = self.make_worker(run)
+        repo.p.update(schedule_mode="interval", interval_seconds=28800, revision=7)
+        issued = []
+        worker.native_restart.for_instance_due = lambda iid, due: None
+        def enqueue(**kwargs):
+            issued.append(kwargs)
+            return {"command_id": "next", "status": "queued", "requested_by": kwargs["requested_by"]}
+        worker.native_restart.enqueue = enqueue
+        now = datetime(2026, 9, 16, 15, 0, 5, tzinfo=timezone.utc)
+        event, ready = worker._prepare_next_native_restart(run, run["event"], now, {"native_restart_prepared": 0})
+        self.assertFalse(ready)
+        self.assertEqual(issued[0]["interval_seconds"], 28800)
+        self.assertEqual(issued[0]["policy_revision"], 7)
+        self.assertEqual(issued[0]["requested_by"], "interval-maintenance:r1")
+        worker.native_restart.current = {"command_id": "next", "status": "completed",
+            "requested_by": issued[0]["requested_by"], "result": {"result": {
+                "kind": "CapivaraDayZNativeRestartPrepared", "materialized": True,
+                "due_at": issued[0]["due_at"].isoformat(), "deadline_minutes": 125,
+                "interval_policy": {"schedule_mode": "interval", "interval_seconds": 28800, "policy_revision": 7}}}}
+        event, ready = worker._prepare_next_native_restart(run, event, now, {})
+        self.assertTrue(ready)
+        self.assertIn("work_error", event)
+        self.assertNotEqual(event["native_restart"]["status"], "completed")
+
+    def test_interval_worker_rejects_legacy_or_unbound_preparation(self):
+        run = run_state()
+        repo, life, worker = self.make_worker(run)
+        repo.p.update(schedule_mode="interval", interval_seconds=28800, revision=7)
+        self.assertIsNone(worker._native_command_for_current_due(run, run["event"]))
+        worker.native_restart.current["payload"] = {"schedule_mode":"interval", "interval_seconds":28800,"policy_revision":7}
+        self.assertIsNone(worker._native_command_for_current_due(run, run["event"]))
+        worker.native_restart.current["result"] = {"controller_interval_binding": {
+            "preparation_command_id":"dayz-maint-current","instance_id":run["instance_id"],
+            "agent_id":run["agent_id"],"policy_revision":7,"interval_seconds":28800,
+            "effective_due_at":run["due_at"],"main_pid":1069,"invocation_id":"a"*32}}
+        self.assertIsNotNone(worker._native_command_for_current_due(run, run["event"]))
+        complete(life, "pre", "running")
+        life.states["pre"]["result"]["result"]["adapter_state"] = {"main_pid":999,"invocation_id":"b"*32}
+        worker.tick(now=datetime(2026, 9, 16, 15, 0, 5, tzinfo=timezone.utc))
+        self.assertEqual(repo.finished[-1]["error_code"], "native_restart_unarmed")
+        self.assertEqual(life.enqueued, [])
+
+    def test_interval_worker_reboot_blocks_automatic_lifecycle(self):
+        run=run_state()
+        repo,life,worker=self.make_worker(run)
+        repo.p.update(schedule_mode="interval",interval_seconds=28800,revision=7)
+        worker.native_restart.current.update(payload={"schedule_mode":"interval","interval_seconds":28800,"policy_revision":7},
+            result={"controller_interval_binding":{
+                "preparation_command_id":"dayz-maint-current","instance_id":run["instance_id"],
+                "agent_id":run["agent_id"],"policy_revision":7,"interval_seconds":28800,
+                "effective_due_at":run["due_at"],"main_pid":1069,"invocation_id":"a"*32,
+                "boot_id":"b"*32,"main_start_monotonic_us":5000000}})
+        complete(life,"pre","running")
+        life.states["pre"]["result"]["result"]["adapter_state"]={
+            "available":True,"active_state":"active","main_pid":1069,"exec_main_pid":1069,
+            "invocation_id":"a"*32,"boot_id":"c"*32,"main_start_monotonic_us":5000000}
+        worker.tick(now=datetime(2026,9,16,15,0,5,tzinfo=timezone.utc))
+        self.assertEqual(repo.finished[-1]["error_code"],"native_interval_boot_changed")
+        self.assertEqual(life.enqueued,[])
+
+    def test_interval_worker_accepts_bound_stopped_process_without_invocation_id(self):
+        run=run_state()
+        repo,life,worker=self.make_worker(run)
+        repo.p.update(schedule_mode="interval",interval_seconds=28800,revision=7)
+        start=5000000; end=start+28800*1000000
+        worker.native_restart.current.update(payload={"schedule_mode":"interval","interval_seconds":28800,"policy_revision":7},
+            result={"controller_interval_binding":{
+                "preparation_command_id":"dayz-maint-current","instance_id":run["instance_id"],
+                "agent_id":run["agent_id"],"policy_revision":7,"interval_seconds":28800,
+                "effective_due_at":run["due_at"],"main_pid":1069,"invocation_id":"a"*32,
+                "boot_id":"b"*32,"main_start_monotonic_us":start}})
+        complete(life,"pre","stopped")
+        payload=life.states["pre"]["result"]["result"]
+        payload["desired_state"]="running"
+        payload["adapter_state"]={
+            "available":True,"active_state":"inactive","main_pid":None,"exec_main_pid":1069,
+            "invocation_id":None,"boot_id":"b"*32,"main_start_monotonic_us":start,
+            "main_exit_monotonic_us":end,"observed_monotonic_us":end+5000000,
+            "result":"success","exec_main_code":"1","exec_main_status":"0"}
+        worker.tick(now=datetime(2026,9,16,15,0,5,tzinfo=timezone.utc))
+        # Still requires a separate fresh offline status before any work/start.
+        self.assertEqual([c["action"] for c in life.enqueued],["status"])
+        self.assertEqual(repo.finished,[])
+
     def test_armed_native_restart_never_enqueues_generic_stop(self):
         run = run_state()
         repo, life, worker = self.make_worker(run)

@@ -72,6 +72,12 @@ for source in "${RUNTIME_SOURCES[@]}"; do
   copy "${source}" "agent/runtime/${relative}"
 done
 
+# The opt-in pre-start broker is shipped as staging material only.
+# No socket, service, enable marker or root snapshot is installed by packaging.
+for file in broker.py client.py validate.py stage.py capivara-dayz-prestart.socket capivara-dayz-prestart@.service; do
+  copy "agents/linux/prestart/${file}" "agent/prestart/${file}"
+done
+
 # Linux runtime imports the canonical shared Core contracts directly. They
 # must be in agent/runtime, because installed Agents have no repository core/
 # directory and legacy updaters propagate only runtime/*.py. Omitting these

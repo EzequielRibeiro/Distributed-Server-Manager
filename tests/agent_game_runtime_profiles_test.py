@@ -18,7 +18,7 @@ import instance_runtime
 import provisioning_state
 from materializers.systemd import render_unit
 from profiles.base import GameRuntimeProfile, ProfileError, port_bindings
-from profiles.registry import resolve_profile, supported_profiles
+from profiles.registry import automatic_start_hold_reason, resolve_profile, supported_profiles
 from runtime_spec import validate_runtime_spec
 
 
@@ -268,6 +268,20 @@ class GameRuntimeProfilesTest(unittest.TestCase):
         foreign = {**self.instance, "agent_id": "agent-two"}
         with self.assertRaises(PermissionError):
             game_runtime.build_runtime_spec(self.config, foreign, {"install_path": str(install), "ports": self.ports(24000)})
+
+    def test_automatic_start_policy_is_profile_owned_and_canonical(self):
+        from dayz_interval_reconcile_fence import hold, REASON
+        record = {**self.instance, "environment_id": "minecraft.java.vanilla"}
+        policy = {"schedule_mode": "interval", "interval_seconds": 28800, "policy_revision": 7}
+        self.assertIsNone(automatic_start_hold_reason(instance_runtime.STATE_DIR, record))
+        hold(instance_runtime.STATE_DIR, record, "prep", policy)
+        self.assertEqual(automatic_start_hold_reason(instance_runtime.STATE_DIR, record), REASON)
+        self.assertIsNone(automatic_start_hold_reason(instance_runtime.STATE_DIR, {
+            **record, "game_id": "minecraft", "environment_id": "dayz.stable",
+        }))
+        self.assertIsNone(automatic_start_hold_reason(instance_runtime.STATE_DIR, {
+            **record, "game_id": "example-second-game",
+        }))
 
     def test_two_profiles_converge_to_same_game_agnostic_runtime_contract(self):
         first_root = self.root / "one"; first_root.mkdir()

@@ -4,9 +4,15 @@ on:
   pull_request:
     paths:
       - 'agents/common/dayz_messages.py'
+      - 'agents/common/dayz_interval_prestart.py'
+      - 'database/dayz_interval_*.py'
+      - 'tests/dayz_interval_*test.py'
+      - 'tests/dayz_interval_prestart_systemd_e2e.sh'
+      - 'dashboard/agent_remote_http.py'
       - 'agents/common/dayz_native_preparation_guard.py'
       - 'tests/dayz_native_preparation_guard_test.py'
       - 'agents/linux/runtime/**'
+      - 'agents/linux/prestart/**'
       - 'agents/windows/runtime/**'
       - 'database/dayz_native_restart_repository.py'
       - 'database/native_restart_start_bootstrap.py'
@@ -35,9 +41,15 @@ on:
     branches: [main]
     paths:
       - 'agents/common/dayz_messages.py'
+      - 'agents/common/dayz_interval_prestart.py'
+      - 'database/dayz_interval_*.py'
+      - 'tests/dayz_interval_*test.py'
+      - 'tests/dayz_interval_prestart_systemd_e2e.sh'
+      - 'dashboard/agent_remote_http.py'
       - 'agents/common/dayz_native_preparation_guard.py'
       - 'tests/dayz_native_preparation_guard_test.py'
       - 'agents/linux/runtime/**'
+      - 'agents/linux/prestart/**'
       - 'agents/windows/runtime/**'
       - 'database/dayz_native_restart_repository.py'
       - 'database/native_restart_start_bootstrap.py'
@@ -104,6 +116,7 @@ jobs:
         env:
           PYTHONPATH: .
         run: |
+          python3 -m unittest discover -s tests -p 'dayz_interval_*test.py'
           python3 tests/dayz_native_messages_test.py
           python3 tests/dayz_native_preparation_guard_test.py
           python3 tests/agent_instance_runtime_lifecycle_arbitration_test.py
@@ -151,3 +164,11 @@ jobs:
               >&2
             exit 1
           fi
+
+  systemd-prestart:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Exercise real systemd pre-start socket on a disposable runner
+        run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_WORKSPACE bash tests/dayz_interval_prestart_systemd_e2e.sh

@@ -301,6 +301,19 @@ def _mapping(package_root: Path) -> list[tuple[Path, Path, int, str]]:
         dest = INSTALL_ROOT / "common" / source.name
         mapping.append((source, dest, 0o644, rel))
 
+    # New packages carry a complete, fixed allowlist of operator staging assets.
+    # Legacy packages omit this directory; never activate live proof services
+    # or write the protected root snapshot as part of an Agent update.
+    proof = package_root / "agent" / "prestart"
+    if proof.exists():
+        for name in ("broker.py", "client.py", "validate.py", "stage.py",
+                     "capivara-dayz-prestart.socket", "capivara-dayz-prestart@.service"):
+            relative = "agent/prestart/" + name
+            source = package_root / relative
+            if not source.is_file():
+                raise ValueError("incomplete pre-start staging payload: " + name)
+            mapping.append((source, INSTALL_ROOT / "prestart" / name, 0o644, relative))
+
     fixed = [
         (
             package_root / "agent/privileged/materialize_instance.py",

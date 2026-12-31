@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import HTTPServer
 from pathlib import Path
 import ssl
@@ -34,16 +34,37 @@ def _daemon_worker(spec):
     state_file=Path(spec["state_file"])
 
     class FixtureAdapter:
-        name="isolated-dayz-fixture"
+        # Simulate the normal systemd state contract, without touching systemd
+        # or the host. Retain distinct process and boot IDs per Agent.
+        name="systemd"
         def status(self, record):
-            running=state_file.is_file()
-            return {"adapter":self.name,"available":True,
-                    "active_state":"active" if running else "inactive"}
+            if state_file.is_file():
+                return json.loads(state_file.read_text(encoding="utf-8"))
+            return {"adapter":self.name,"available":True,"active_state":"inactive"}
         def start(self, record):
+            # Deterministic crash gate: the Controller can return the start
+            # in the same heartbeat as the preparation acknowledgement.
+            gate=state_file.with_suffix(".allow-start")
+            deadline=time.monotonic()+60
+            while not gate.is_file():
+                if time.monotonic()>deadline:raise RuntimeError("fixture start gate timed out")
+                time.sleep(0.02)
             changed=not state_file.is_file()
-            state_file.parent.mkdir(parents=True,exist_ok=True)
-            state_file.write_text("started",encoding="utf-8")
-            return {"changed":changed,"idempotent":not changed,
+            if changed:
+                import hashlib
+                key=record["instance_id"].encode()
+                pid=os.getpid()
+                state={"adapter":self.name,"available":True,"active_state":"active",
+                       "main_pid":pid,"exec_main_pid":pid,
+                       "invocation_id":hashlib.md5(key+b"-invocation",usedforsecurity=False).hexdigest(),
+                       "boot_id":hashlib.md5(key+b"-boot",usedforsecurity=False).hexdigest(),
+                       "main_start_monotonic_us":time.monotonic_ns()//1000,
+                       "main_exit_monotonic_us":None}
+                state_file.parent.mkdir(parents=True,exist_ok=True)
+                temporary=state_file.with_suffix(".tmp")
+                temporary.write_text(json.dumps(state),encoding="utf-8")
+                os.replace(temporary,state_file)
+            return {"action":"start","changed":changed,"idempotent":not changed,
                     "state":self.status(record)}
 
     instance_runtime.resolve_adapter=lambda _record:FixtureAdapter()
@@ -189,6 +210,7 @@ class TwoAgentDaemonBootstrapTest(unittest.TestCase):
                         details[aid]=log_path.read_text(encoding="utf-8",errors="replace")[-2200:] if log_path.exists() else "no log"
                     self.fail(f"Timed out waiting for {label}: {details}")
 
+                Path(configs[agents[1]]["state_file"]).with_suffix(".allow-start").touch()
                 for aid in agents:spawn(aid)
 
                 runtime_states=AgentRuntimeRepository(backend)
@@ -226,10 +248,18 @@ class TwoAgentDaemonBootstrapTest(unittest.TestCase):
 
                 # Wait for real authenticated Agent heartbeats and ACKs.
                 # The next heartbeat interval leaves a window to crash Agent A.
-                def prepared(aid):
+                def preparation(aid):
                     iid=instances[agents.index(aid)]
-                    due=maintenance.snapshot(iid)["state"]["next_due_at"]
-                    item=native.for_instance_due(iid,due)
+                    # The effective due index moves once the startup is bound.
+                    # Correlate the immutable preparation owner, not mutable due.
+                    with backend.connect() as db:
+                        row=db.execute(
+                            "SELECT command_id FROM native_restart_commands WHERE instance_id=? AND requested_by=?",
+                            (iid,"interval-bootstrap:"+commands[aid]["command_id"])).fetchone()
+                    return native.snapshot(str(row["command_id"])) if row else None
+
+                def prepared(aid):
+                    item=preparation(aid)
                     return item is not None and item.get("status")=="completed"
 
                 first=agents[0]
@@ -241,6 +271,7 @@ class TwoAgentDaemonBootstrapTest(unittest.TestCase):
                 workers[first].kill()
                 workers[first].wait(timeout=5)
                 logs[first].close()
+                Path(configs[first]["state_file"]).with_suffix(".allow-start").touch()
                 spawn(first)
 
                 wait_for(lambda:prepared(agents[1]),"native ACK from second Agent")
@@ -257,7 +288,17 @@ class TwoAgentDaemonBootstrapTest(unittest.TestCase):
                     self.assertTrue(flag.is_file(),aid)
                     xml=Path(configs[aid]["record"]["working_directory"])/"mpmissions"/mission/"db"/"messages.xml"
                     self.assertTrue(xml.is_file(),str(xml))
-                    self.assertIn("<shutdown>1</shutdown>",xml.read_text(encoding="utf-8"))
+                    xml_text=xml.read_text(encoding="utf-8")
+                    self.assertIn("<shutdown>1</shutdown>",xml_text)
+                    self.assertIn("<deadline>480</deadline>",xml_text)
+                    item=preparation(aid)
+                    binding=item["result"]["controller_interval_binding"]
+                    self.assertEqual(binding["start_command_id"],commands[aid]["command_id"])
+                    self.assertEqual(binding["interval_seconds"],28800)
+                    started=datetime.fromisoformat(binding["started_at"].replace("Z","+00:00"))
+                    effective=datetime.fromisoformat(binding["effective_due_at"].replace("Z","+00:00"))
+                    self.assertEqual(effective-started,timedelta(minutes=480))
+                    self.assertEqual(maintenance.snapshot(binding["instance_id"])["state"]["next_due_at"],binding["effective_due_at"])
                 self.assertNotEqual(
                     configs[agents[0]]["state_dir"],configs[agents[1]]["state_dir"],
                 )

@@ -540,6 +540,19 @@ def dispatch_heartbeat(payload: dict[str, Any] | None, *, headers, backend) -> t
         else:
             _attach_game_data_state(result, body, agent_id=agent_id, backend=backend)
         _attach_instance_state(result, body, agent_id=agent_id, backend=backend)
+        if status == "active" and not body.get("result_flush") and "dayz_interval_boot_observations" in body:
+            from datetime import datetime, timezone
+            from dayz_interval_boot_recovery import apply_heartbeat_boot_observations
+            from maintenance_repository import MaintenanceRepository
+            import logging
+            try:
+                result["dayz_interval_boot_recovery_count"] = apply_heartbeat_boot_observations(
+                    MaintenanceRepository(backend), agent_id=agent_id, body=body, now=datetime.now(timezone.utc))
+            except Exception:
+                # A transaction or database outage must not be reported as a
+                # successful recovery, nor prevent unrelated heartbeat telemetry.
+                logging.getLogger(__name__).exception("DayZ interval boot recovery failed")
+                result["dayz_interval_boot_recovery_status"] = "unavailable"
         # Optional #928 diagnostic: only after credential authentication.
         # The result is informational, never an update command or release gate.
         if "no_drain_compatibility_probe" in body:

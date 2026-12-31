@@ -10,6 +10,7 @@ import json
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import urllib.error
@@ -144,6 +145,19 @@ def _remove_payload(request: dict) -> dict:
     # Also gate direct invocations before stopping services or deleting data.
     require_privileged_mutation_admission()
     cleanup = {"service_stopped": False, "runtime_removed": False, "data_removed": False, "mode": request["mode"]}
+    # Retire only the standalone scope before removing the signed helper.
+    # A co-resident Hybrid scope, old unit references and tickets are preserved.
+    prestart_stage = INSTALL_ROOT / "prestart" / "stage.py"
+    if os.path.lexists(prestart_stage):
+        for path in (prestart_stage, *prestart_stage.parents):
+            info = path.lstat()
+            if info.st_uid != 0 or info.st_mode & 0o022 or stat.S_ISLNK(info.st_mode):
+                raise PermissionError("untrusted pre-start retirement helper")
+        if not stat.S_ISREG(prestart_stage.lstat().st_mode):
+            raise PermissionError("pre-start retirement helper is not a regular file")
+        _run("/usr/bin/python3", "-I", "-B", str(prestart_stage), "--action", "retire", "--role", "standalone")
+    elif os.path.lexists("/usr/lib/capivara-agent/dayz-prestart/standalone.json"):
+        raise RuntimeError("staged standalone pre-start scope requires its verified retirement helper")
     _stop_runtime()
     cleanup["service_stopped"] = True
 

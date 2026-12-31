@@ -81,6 +81,9 @@ def lifecycle(config,instance_id,action,*,native_bootstrap=None):
    from dayz_native_preparation_guard import require_prepared_start
    if not isinstance(native_bootstrap,dict):raise ValueError("invalid native bootstrap start requirement")
    require_prepared_start(record,native_bootstrap,read_history(str(native_bootstrap.get("command_id") or "")))
+   if native_bootstrap.get("interval_policy") is not None:
+    from dayz_native_preparation_guard import require_stopped_instance
+    require_stopped_instance(status(config,instance_id))
   if action in {"start","restart"} and managed:firewall=managed_firewall.reconcile(record)
   adapter=resolve_adapter(record);result=getattr(adapter,action)(record);state=result.get("state") if isinstance(result,dict) else None;observed_state=_observed_state(state if isinstance(state,dict) else None,record.get("observed_state"));updated=dict(record);updated["desired_state"]="stopped" if action=="stop" else "running";updated["observed_state"]=observed_state;register_instance(updated)
   if action=="stop" and managed:firewall=managed_firewall.remove(record)

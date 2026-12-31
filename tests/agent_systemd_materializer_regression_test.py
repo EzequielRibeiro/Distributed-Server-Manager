@@ -175,3 +175,28 @@ def test_agent_waits_beyond_profiled_shutdown_deadline(monkeypatch):
         result = adapter.stop(record)
         assert result["state"]["running"] is False
         assert seen == [expected_timeout]
+
+
+def test_dayz_prestart_hook_is_opt_in_and_never_privileged(monkeypatch):
+    import dayz_prestart_installation
+    monkeypatch.setattr(dayz_prestart_installation,"installed_client",lambda:None)
+    assert "capivara-dayz-prestart.socket" not in render_unit(_spec(game_id="dayz"))
+    path=Path("/usr/lib/capivara-agent/dayz-prestart/client.py")
+    monkeypatch.setattr(dayz_prestart_installation,"installed_client",lambda:path)
+    unit=render_unit(_spec(game_id="dayz"))
+    assert "Wants=capivara-dayz-prestart.socket" in unit
+    assert "After=capivara-dayz-prestart.socket" in unit
+    expected='ExecStartPre=-"/usr/bin/python3" "-I" "'+str(path)+'" "aurora-dayz-002"'
+    assert expected in unit
+    assert unit.index(expected)<unit.index("ExecStart=")
+    assert "ExecStartPre=+" not in unit
+    assert "capivara-dayz-prestart.socket" not in render_unit(_spec(game_id="palworld"))
+
+    # Neither an environment alias nor a user-provided spec hook may select an installed hook.
+    for spec in (_spec(game_id="palworld", environment_id="dayz.stable"),
+                 _spec(game_id="unknown", environment_id="dayz.stable"),
+                 _spec(game_id="palworld", systemd_prestart_hook=("evil.socket", ("/bin/false",)))):
+        rendered=render_unit(spec)
+        assert "capivara-dayz-prestart.socket" not in rendered
+        assert "evil.socket" not in rendered
+    assert expected in render_unit(_spec(game_id="dayz", environment_id="palworld"))

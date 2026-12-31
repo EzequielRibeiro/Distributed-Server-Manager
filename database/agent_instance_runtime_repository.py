@@ -135,7 +135,23 @@ class AgentInstanceRuntimeRepository:
         if reported_action=="remove":
             with self.session() as session:link=session.execute(f"SELECT contract_id FROM instance_contracts WHERE instance_id={ph}",(reported_instance_id,)).fetchone()
             if link is not None:contract_id=str(link["contract_id"])
-        with self.session(transaction=True) as session:session.execute("UPDATE agent_instance_commands SET "+f"status={ph},result_json={ph},last_error={ph},completed_at={ph},updated_at={ph} WHERE command_id={ph} AND status NOT IN ('completed','failed')",(status,payload,error,now,now,command_id))
+        with self.session(transaction=True) as session:
+            if reported_action=="start":
+                from dayz_interval_dispatch import _lock_instance, bind_interval_start_result
+                _lock_instance(self, session, reported_instance_id)
+                stored=session.execute(f"SELECT status,parameters_json FROM agent_instance_commands WHERE command_id={ph}",(command_id,)).fetchone()
+                if stored and stored["status"] not in FINAL_STATES:
+                    params=json.loads(stored["parameters_json"]) if stored["parameters_json"] else None
+                    if isinstance(params,dict) and "native_interval_authorization" in params:
+                        # Controller metadata cannot be supplied by the Agent.
+                        result={k:v for k,v in result.items() if k not in {"controller_interval_binding","controller_interval_binding_error"}}
+                        binding=bind_interval_start_result(self,session,{**current,"parameters":params},result,now)
+                        if binding is not None:
+                            result["controller_interval_binding"]=binding
+                        else:
+                            result["controller_interval_binding_error"]="DayZ interval startup not verified; schedule not re-armed"
+                        payload=json.dumps(result,separators=(",",":"),sort_keys=True)
+            session.execute("UPDATE agent_instance_commands SET "+f"status={ph},result_json={ph},last_error={ph},completed_at={ph},updated_at={ph} WHERE command_id={ph} AND status NOT IN ('completed','failed')",(status,payload,error,now,now,command_id))
         completed=self.snapshot(command_id)
         if reported_action in LIFECYCLE_ACTIONS:
             should_project=True
