@@ -91,5 +91,11 @@ if __name__=="__main__":
         output=json.dumps(validate(*sys.argv[1:]),allow_nan=False,separators=(",",":"))
         if len(output.encode())>8192:raise ValueError("oversized ticket")
         print(output)
-    except Exception:
+    except Exception as exc:
+        # Only immutable code identifiers are reported. The caller may
+        # journal this bounded diagnostic, never raw Agent state or XML.
+        tb=exc.__traceback__
+        while tb is not None and tb.tb_next is not None:tb=tb.tb_next
+        location=f"{tb.tb_frame.f_code.co_name}:{tb.tb_lineno}" if tb is not None else "unknown"
+        print(f"validator rejected: {type(exc).__name__} at {location}",file=sys.stderr,flush=True)
         raise SystemExit(1)

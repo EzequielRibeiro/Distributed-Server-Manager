@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import socket
 import stat
 import struct
@@ -18,6 +19,25 @@ import sys
 ROOT=Path("/usr/lib/capivara-agent/dayz-prestart")
 CLEAN_ENV={"PATH":"/usr/sbin:/usr/bin","LANG":"C","LC_ALL":"C"}
 _ROOT_UID=0
+
+
+def _rejection_diagnostic(exc):
+    """Log code location only; never request data, paths, XML or raw stderr."""
+    tb=exc.__traceback__
+    while tb is not None and tb.tb_next is not None:tb=tb.tb_next
+    location=f"{tb.tb_frame.f_code.co_name}:{tb.tb_lineno}" if tb is not None else "unknown"
+    detail=f"pre-start rejected: {type(exc).__name__} at {location}"
+    if isinstance(exc,subprocess.CalledProcessError):
+        detail+=f" (exit={exc.returncode})"
+        # Accept only the fixed diagnostic format from the immutable validator.
+        child=exc.stderr
+        if isinstance(child,bytes):
+            child=child.decode("ascii",errors="replace").strip()
+            if re.fullmatch(r"validator rejected: [A-Za-z_][A-Za-z0-9_]* at (?:[A-Za-z_][A-Za-z0-9_]*|<module>):[0-9]{1,6}",child):
+                detail+="; "+child
+    elif isinstance(exc,OSError) and exc.errno is not None:
+        detail+=f" (errno={exc.errno})"
+    return detail
 
 
 def trusted_code(path):
@@ -62,15 +82,21 @@ def request_id(connection):
 
 
 def check_peer(snapshot, *, unit, pid, uid, user_lookup=pwd.getpwnam):
-    if (snapshot.get("Id")!=unit or snapshot.get("LoadState")!="loaded"
-        or snapshot.get("ActiveState")!="activating" or snapshot.get("SubState")!="start-pre"
-        or snapshot.get("MainPID")!="0" or snapshot.get("ControlPID")!=str(pid)
-        or uid<=0 or pid<=0):
+    failed=tuple(name for name,ok in (
+        ("unit",snapshot.get("Id")==unit),
+        ("loaded",snapshot.get("LoadState")=="loaded"),
+        ("activating",snapshot.get("ActiveState")=="activating"),
+        ("start-pre",snapshot.get("SubState")=="start-pre"),
+        ("no-main-pid",snapshot.get("MainPID")=="0"),
+        ("control-pid",snapshot.get("ControlPID")==str(pid)),
+        ("nonroot-peer",uid>0 and pid>0),
+    ) if not ok)
+    if failed:
+        print("pre-start peer rejected: "+",".join(failed),file=sys.stderr,flush=True)
         raise PermissionError("peer is not systemd pre-start ControlPID")
     account=user_lookup(snapshot.get("User") or "")
     if account.pw_uid!=uid:raise PermissionError("peer is not the runtime user")
     invocation=snapshot.get("InvocationID")
-    import re
     if not isinstance(invocation,str) or not re.fullmatch(r"[0-9a-f]{32}",invocation) or invocation=="0"*32:
         raise ValueError("invalid invocation")
     return invocation
@@ -153,7 +179,8 @@ def main():
                 handle(connection)
             connection.sendall(b"ok\n")
             return 0
-        except Exception:
+        except Exception as exc:
+            print(_rejection_diagnostic(exc),file=sys.stderr,flush=True)
             try:connection.sendall(b"no\n")
             except OSError:pass
             return 1

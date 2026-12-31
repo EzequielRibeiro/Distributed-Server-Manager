@@ -81,7 +81,10 @@ class ScopeTest(unittest.TestCase):
         hold(self.state,self.record,"p",self.policy,authorized=True)
         xml=Path(self.fixture.plan.messages_path)
         xml.write_text(xml.read_text().replace("<deadline>480</deadline>","<deadline>125</deadline>"))
-        self.assertNotEqual(self.child().returncode,0)
+        failed=self.child()
+        self.assertNotEqual(failed.returncode,0)
+        self.assertRegex(failed.stderr.decode(),r"^validator rejected: \w+ at [\w<>]+:\d+\n$")
+        self.assertNotIn(str(xml).encode(),failed.stderr)
         original=self.state/"instances"/"i.json"
         moved=original.with_suffix(".old")
         original.rename(moved);original.symlink_to(moved)
@@ -127,6 +130,18 @@ class ScopeTest(unittest.TestCase):
             with self.assertRaises(ValueError):stage._scope("hybrid","/opt/../bad","/cfg","capivara")
         with patch.object(stage.pwd,"getpwnam",return_value=account),patch.object(stage.os,"getgrouplist",return_value=[1201,0]),self.assertRaises(PermissionError):
             stage._scope("standalone","/state","/cfg","control")
+
+    def test_diagnostics_never_emit_raw_errors_or_validator_stderr(self):
+        for error in (
+            PermissionError("private game XML path"),
+            subprocess.CalledProcessError(1,["secret"],stderr=b"private game XML path"),
+            subprocess.CalledProcessError(1,["secret"],stderr=b"validator rejected: ValueError at validate:45\n"),
+        ):
+            try:raise error
+            except Exception as exc:message=broker._rejection_diagnostic(exc)
+            self.assertNotIn("private game XML path",message)
+            self.assertNotIn("secret",message)
+        self.assertIn("validator rejected: ValueError at validate:45",message)
 
     def test_package_and_staging_assets_do_not_activate_units(self):
         names=("broker.py","client.py","validate.py","stage.py","capivara-dayz-prestart.socket","capivara-dayz-prestart@.service")
