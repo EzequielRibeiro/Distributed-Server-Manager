@@ -111,6 +111,101 @@ class DayZIntervalBootRecoveryTest(unittest.TestCase):
             self.assertEqual(json.loads(row["result_json"])["result"],prep["result"]["result"])
             self.assertIsNone(apply())
 
+    def scheduled_fixture(self,*,schedule=True):
+        # Real baseline SQLite, actual scheduling repository and authenticated
+        # proof persistence; no fake maintenance/session implementation.
+        from agent_instance_runtime_lifecycle_arbitration_test import AgentInstanceRuntimeLifecycleArbitrationTest
+        from maintenance_repository import MaintenanceRepository
+        from core.maintenance_platform import maintenance_event
+        fixture=AgentInstanceRuntimeLifecycleArbitrationTest()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        repo=MaintenanceRepository(fixture.backend)
+        iid,aid=fixture.instance_ids[0],fixture.agent_id
+        policy,old,prep,obs=self.fixture()
+        for item in (old,prep,obs,obs["pre_start"]):
+            item.update(instance_id=iid,agent_id=aid)
+        old.update(started_at="2026-12-30T08:00:00Z",effective_due_at="2026-12-30T16:00:00Z")
+        repo.set_policy(iid,{"enabled":True,"schedule_mode":"interval","interval_seconds":28800},now=self.now)
+        with fixture.backend.transaction() as db:
+            db.execute("UPDATE instance_maintenance_policy SET revision=7 WHERE instance_id=?",(iid,))
+            db.execute("UPDATE instance_maintenance_state SET next_due_at=? WHERE instance_id=?",(old["effective_due_at"],iid))
+            db.execute("INSERT INTO native_restart_commands(command_id,agent_id,instance_id,game_id,strategy,due_at,status,result_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                       ("p",aid,iid,"dayz",prep["strategy"],old["effective_due_at"],"completed",json.dumps(prep["result"]),old["started_at"],old["started_at"]))
+        rid=repo.ensure_run(iid,now=self.now)["run_id"] if schedule else None
+        event=maintenance_event(repo.policy(iid),{"native_countdown":True})
+        if rid:
+            repo.set_event(rid,event)
+            repo.mark_preflight(rid,"preflight")
+        def apply(observation=obs):
+            return persist_boot_recovery(repo,agent_id=aid,observation=observation,now=self.now)
+        return fixture,repo,iid,rid,event,old,obs,apply
+
+    def test_reconciler_wins_first_then_authenticated_heartbeat_recovers(self):
+        fixture,repo,iid,rid,event,old,obs,apply=self.scheduled_fixture()
+        from maintenance_repository import BOOT_RECOVERY_PENDING
+        # The old scheduler won the lock and initially blocks the heartbeat.
+        self.assertIsNone(apply())
+        failed=repo.finish(rid,success=False,error_code="native_interval_boot_changed",error_detail="verified new boot",now=self.now)
+        self.assertEqual(failed["status"],"failed")
+        before=repo.snapshot(iid)["state"]
+        self.assertEqual(before["next_due_at"],old["effective_due_at"])
+        self.assertTrue(before["last_error"].startswith(BOOT_RECOVERY_PENDING+":"))
+        self.assertIsNone(before["active_run_id"])
+        self.assertNotIn(iid,repo.candidates(now=self.now))
+        self.assertIsNone(repo.ensure_run(iid,now=self.now))
+        invalid=deepcopy(obs);invalid["configuration_sha256"]="2"*64
+        self.assertIsNone(apply(invalid))
+        self.assertEqual(repo.snapshot(iid)["state"],before)
+        binding=apply()
+        self.assertEqual(binding["effective_due_at"],"2026-12-31T03:59:32Z")
+        state=repo.snapshot(iid)["state"]
+        self.assertEqual(state["next_due_at"],binding["effective_due_at"])
+        self.assertIsNone(state["last_error"])
+        # Late duplicate completion cannot overwrite the reanchored binding.
+        repo.finish(rid,success=True,now=self.now+timedelta(minutes=1))
+        self.assertEqual(repo.snapshot(iid)["state"],state)
+        self.assertEqual(repo.run(rid)["status"],"failed")
+        self.assertIsNone(apply())
+
+    def test_heartbeat_wins_first_old_candidate_cannot_open_run(self):
+        fixture,repo,iid,rid,event,old,obs,apply=self.scheduled_fixture(schedule=False)
+        self.assertIn(iid,repo.candidates(now=self.now))
+        self.assertIsNotNone(apply())
+        # Candidate snapshot taken before heartbeat is no longer authoritative.
+        self.assertIsNone(repo.ensure_run(iid,now=self.now))
+
+    def test_boot_change_after_work_does_not_auto_recover(self):
+        fixture,repo,iid,rid,event,old,obs,apply=self.scheduled_fixture()
+        from maintenance_repository import BOOT_RECOVERY_UNSAFE
+        event["pending_work"]=[{"kind":"game-update","ref":"dayz","status":"activated","transaction_id":"tx"}]
+        repo.update_event(rid,event,stage="game-update-activated")
+        repo.finish(rid,success=False,error_code="native_interval_boot_changed",error_detail="verified new boot",now=self.now)
+        state=repo.snapshot(iid)["state"]
+        self.assertTrue(state["last_error"].startswith(BOOT_RECOVERY_UNSAFE+":"))
+        self.assertIsNone(apply())
+        self.assertNotIn(iid,repo.candidates(now=self.now))
+        self.assertIsNone(repo.ensure_run(iid,now=self.now))
+        self.assertEqual(repo.snapshot(iid)["state"],state)
+
+    def test_boot_change_after_lifecycle_dispatch_does_not_auto_recover(self):
+        fixture,repo,iid,rid,event,old,obs,apply=self.scheduled_fixture()
+        from maintenance_repository import BOOT_RECOVERY_UNSAFE
+        repo.mark_start(rid,"start")
+        # Even an incorrectly early stage cannot hide an existing mutation.
+        repo.update_event(rid,event,stage="preflight")
+        repo.finish(rid,success=False,error_code="native_interval_boot_changed",now=self.now)
+        self.assertTrue(repo.snapshot(iid)["state"]["last_error"].startswith(BOOT_RECOVERY_UNSAFE+":"))
+        self.assertIsNone(apply())
+
+    def test_non_boot_failure_retains_normal_scheduling(self):
+        fixture,repo,iid,rid,event,old,obs,apply=self.scheduled_fixture()
+        repo.finish(rid,success=False,error_code="native_restart_unarmed",error_detail="not armed",now=self.now)
+        state=repo.snapshot(iid)["state"]
+        self.assertEqual(state["last_error"],"not armed")
+        self.assertEqual(state["next_due_at"],"2026-12-31T04:00:00Z")
+        self.assertIsNone(apply())
+
     def test_replay_rejected_after_binding_changed(self):
         p,b,prep,obs=self.fixture();replacement=self.recover((p,b,prep,obs))
         prep["result"]["controller_interval_binding"]=replacement

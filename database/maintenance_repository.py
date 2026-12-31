@@ -16,6 +16,35 @@ def _parse(value:Any)->datetime|None:
  except (TypeError,ValueError):return None
 def _stamp(value:datetime|None)->str|None:return value.astimezone(timezone.utc).isoformat().replace("+00:00","Z") if value else None
 
+# Durable holds in the existing state field: only authenticated boot proof
+# may clear the recoverable hold; ambiguous maintenance requires intervention.
+BOOT_RECOVERY_PENDING = 'native_interval_boot_recovery_pending'
+BOOT_RECOVERY_UNSAFE = 'native_interval_boot_recovery_unsafe'
+
+def _boot_hold(value:Any)->bool:
+ return isinstance(value,str) and value.split(':',1)[0] in {BOOT_RECOVERY_PENDING,BOOT_RECOVERY_UNSAFE}
+
+def _safe_boot_recovery_run(run:dict[str,Any],state:dict[str,Any])->bool:
+ # Never supersede a run that may have already mutated the instance.
+ if run['stage'] not in {'preflight','awaiting-native-shutdown','native-shutdown-completed',
+                         'checking-native-shutdown-history','verifying-native-offline-state'}:
+  return False
+ if any(run.get(key) for key in ('save_command_id','stop_command_id','start_command_id',
+                                'lifecycle_command_id','readiness_command_id')):
+  return False
+ if _parse(run['due_at'])!=_parse(state['next_due_at']):return False
+ try:
+  event=json.loads(run['event_json'] or '{}')
+  if not isinstance(event,dict) or event.get('kind')!='CapivaraMaintenanceEvent':return False
+  if any(key in event for key in ('recovery','native_restart','work_error')):return False
+  work=event.get('pending_work')
+  if not isinstance(work,list):return False
+  return all(isinstance(item,dict) and item.get('status','pending') in {'pending','skipped'}
+             and not any(item.get(key) for key in ('desired_revision','job_id','transaction_id',
+                                                  'finalize_job_id','rollback_job_id','error'))
+             for item in work)
+ except (TypeError,ValueError):return False
+
 class MaintenanceRepository:
  def __init__(self,backend:DatabaseBackend):self.backend=backend;self.dialect=dialect_for_backend(backend)
  def initialize(self):return self.backend.initialize()
@@ -77,12 +106,12 @@ class MaintenanceRepository:
    except (TypeError,ValueError):value[target]=default
   return value
  def _policy_state_rows(self)->list[dict[str,Any]]:
-  with self.session() as session:rows=session.execute('SELECT p.*,s.next_due_at,s.active_run_id,i.agent_id FROM instance_maintenance_policy p JOIN instance_maintenance_state s ON s.instance_id=p.instance_id JOIN instances i ON i.id=p.instance_id WHERE p.enabled=1 ORDER BY s.next_due_at,p.instance_id').fetchall()
+  with self.session() as session:rows=session.execute('SELECT p.*,s.next_due_at,s.active_run_id,s.last_error,i.agent_id FROM instance_maintenance_policy p JOIN instance_maintenance_state s ON s.instance_id=p.instance_id JOIN instances i ON i.id=p.instance_id WHERE p.enabled=1 ORDER BY s.next_due_at,p.instance_id').fetchall()
   return [dict(row) for row in rows]
  def candidates(self,*,now:datetime|None=None,limit:int=500)->list[str]:
   current=(now or datetime.now(timezone.utc)).astimezone(timezone.utc);result=[]
   for row in self._policy_state_rows():
-   if row.get('active_run_id'):continue
+   if row.get('active_run_id') or _boot_hold(row.get('last_error')):continue
    due=_parse(row.get('next_due_at'))
    if due is None:continue
    policy=self._decode_policy(row);horizon=max(policy['warning_offsets_seconds'],default=0) if policy['broadcast_enabled'] else 0
@@ -94,9 +123,10 @@ class MaintenanceRepository:
   with self.session(transaction=True) as session:
    from dayz_interval_dispatch import _lock_instance
    instance=_lock_instance(self,session,iid)
-   state=session.execute(f'SELECT next_due_at,active_run_id FROM instance_maintenance_state WHERE instance_id={ph}',(iid,)).fetchone();policy_row=session.execute(f'SELECT * FROM instance_maintenance_policy WHERE instance_id={ph}',(iid,)).fetchone()
+   state=session.execute(f'SELECT next_due_at,active_run_id,last_error FROM instance_maintenance_state WHERE instance_id={ph}',(iid,)).fetchone();policy_row=session.execute(f'SELECT * FROM instance_maintenance_policy WHERE instance_id={ph}',(iid,)).fetchone()
    if not state or not policy_row or not instance or not bool(policy_row['enabled']):return None
    if str(instance['game_id'] or '').lower()=='dayz' and policy_row['schedule_mode']=='interval' and not state['active_run_id']:
+    if _boot_hold(state['last_error']):return None
     pending=session.execute(f"SELECT command_id FROM agent_instance_commands WHERE instance_id={ph} AND action='start' AND status IN ('queued','delivered')",(iid,)).fetchone()
     if pending:return None
    if state['active_run_id']:selected=str(state['active_run_id'])
@@ -144,8 +174,29 @@ class MaintenanceRepository:
   run=self.run(run_id);policy=self.policy(str(run['instance_id']));current=(now or datetime.now(timezone.utc)).astimezone(timezone.utc)
   return next_due_at(policy,now=current,anchor=current)
  def finish(self,run_id:str,*,success:bool,error_code:str|None=None,error_detail:str|None=None,now:datetime|None=None,next_due_override:datetime|str|None=None)->dict[str,Any]:
-  run=self.run(run_id);policy=self.policy(str(run['instance_id']));current=(now or datetime.now(timezone.utc)).astimezone(timezone.utc);due=_parse(next_due_override) if next_due_override is not None else next_due_at(policy,now=current,anchor=current);stamp=_stamp(current);status='completed' if success else 'failed';stage='completed' if success else 'failed';detail=str(error_detail or '')[:2000] or None;code=str(error_code or '')[:128] or None;ph=self.dialect.placeholder
+  run=self.run(run_id);iid=str(run['instance_id']);current=(now or datetime.now(timezone.utc)).astimezone(timezone.utc);stamp=_stamp(current);status='completed' if success else 'failed';detail=str(error_detail or '')[:2000] or None;code=str(error_code or '')[:128] or None;ph=self.dialect.placeholder
   with self.session(transaction=True) as session:
-   session.execute(f'UPDATE instance_maintenance_runs SET status={ph},stage={ph},error_code={ph},error_detail={ph},completed_at={ph},updated_at={ph} WHERE run_id={ph}',(status,stage,code,detail,stamp,stamp,run_id));session.execute(f'UPDATE instance_maintenance_state SET next_due_at={ph},active_run_id=NULL,last_completed_at={ph},last_error={ph},updated_at={ph} WHERE instance_id={ph}',(_stamp(due),stamp,None if success else detail,stamp,run['instance_id']))
+   from dayz_interval_dispatch import _lock_instance
+   instance=_lock_instance(self,session,iid)
+   live=session.execute(f'SELECT * FROM instance_maintenance_runs WHERE run_id={ph}',(run_id,)).fetchone()
+   state=session.execute(f'SELECT * FROM instance_maintenance_state WHERE instance_id={ph}',(iid,)).fetchone()
+   policy_row=session.execute(f'SELECT * FROM instance_maintenance_policy WHERE instance_id={ph}',(iid,)).fetchone()
+   # A duplicate or stale worker must never overwrite a recovered schedule.
+   if instance and live and state and policy_row and live['status'] in {'pending','running'} and state['active_run_id']==run_id:
+    policy=self._decode_policy(dict(policy_row))
+    boot_changed=(not success and code=='native_interval_boot_changed' and
+                  str(instance['game_id'] or '').lower()=='dayz' and
+                  policy['enabled'] and policy['schedule_mode']=='interval')
+    if boot_changed:
+     # Preserve both due indexes for the authenticated heartbeat. A run with
+     # possible offline work is held too, but cannot be rearmed by heartbeat.
+     safe=_safe_boot_recovery_run(dict(live),dict(state))
+     pending=session.execute(f"SELECT command_id FROM agent_instance_commands WHERE instance_id={ph} AND action IN ('start','stop','restart','remove','save') AND status IN ('queued','delivered')",(iid,)).fetchone()
+     marker=BOOT_RECOVERY_PENDING if safe and not pending else BOOT_RECOVERY_UNSAFE
+     session.execute(f'UPDATE instance_maintenance_state SET active_run_id=NULL,last_error={ph},updated_at={ph} WHERE instance_id={ph}',((marker+': '+(detail or code))[:2000],stamp,iid))
+    else:
+     due=_parse(next_due_override) if next_due_override is not None else next_due_at(policy,now=current,anchor=current)
+     session.execute(f'UPDATE instance_maintenance_state SET next_due_at={ph},active_run_id=NULL,last_completed_at={ph},last_error={ph},updated_at={ph} WHERE instance_id={ph}',(_stamp(due),stamp,None if success else detail,stamp,iid))
+    session.execute(f'UPDATE instance_maintenance_runs SET status={ph},stage={ph},error_code={ph},error_detail={ph},completed_at={ph},updated_at={ph} WHERE run_id={ph}',(status,status,code,detail,stamp,stamp,run_id))
   return self.run(run_id)
 __all__=['MaintenanceRepository']

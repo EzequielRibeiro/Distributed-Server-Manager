@@ -140,10 +140,14 @@ def persist_boot_recovery(repository, *, agent_id, observation, now):
         if not instance or instance["agent_id"]!=agent_id or instance["game_id"]!="dayz":
             return None
         policy_row=session.execute(
-            "SELECT p.enabled,p.schedule_mode,p.interval_seconds,p.revision,s.active_run_id,s.next_due_at "
+            "SELECT p.enabled,p.schedule_mode,p.interval_seconds,p.revision,s.active_run_id,s.next_due_at,s.last_error "
             "FROM instance_maintenance_policy p JOIN instance_maintenance_state s ON s.instance_id=p.instance_id "
             f"WHERE p.instance_id={ph}",(iid,)).fetchone()
-        if not policy_row or policy_row["active_run_id"]:
+        # An interrupted run with possible mutations requires operator recovery,
+        # even if a later heartbeat has otherwise valid new-boot evidence.
+        from maintenance_repository import BOOT_RECOVERY_UNSAFE
+        if (not policy_row or policy_row["active_run_id"] or
+            str(policy_row["last_error"] or "").split(":",1)[0]==BOOT_RECOVERY_UNSAFE):
             return None
         pending=session.execute(
             f"SELECT command_id FROM agent_instance_commands WHERE instance_id={ph} "

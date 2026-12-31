@@ -240,3 +240,25 @@ invalidate the countdown. No VPS modification, restart or release.
 Local: 47 focused tests and 5 static parity tests passed; 2 additional
 runtime reconciliation cases are wired into the existing full-repository
 CI suite (cannot execute them locally with the partial fixture).
+
+## Reconciler arbitration when a new boot invalidates the old countdown
+
+The scheduler and authenticated heartbeat now serialize finalization and
+reanchoring on the same instance lock. If the scheduler first observes a
+changed boot during a read-only phase of the old run, it fails that run but
+preserves the scheduled due and preparation index. The durable
+`native_interval_boot_recovery_pending` hold suppresses new scheduled runs
+until a valid, current new-boot proof atomically replaces both due indexes.
+Invalid observations and duplicate/stale worker completions do not alter the
+held/recovered state. If the heartbeat wins first, ensure_run rechecks the
+new schedule under the lock.
+
+Only explicitly read-only stages with no dispatched lifecycle mutation,
+no activated/dispatched work, no next preparation or rollback record, and
+no outstanding lifecycle mutation qualify. Otherwise the confirmed reboot
+sets `native_interval_boot_recovery_unsafe` and blocks automatic recovery,
+including an otherwise valid heartbeat. Explicit operator reconciliation
+is required before rearming. No schema migration or new service is required.
+Other failure codes retain their existing behavior; a timeout without a
+verified boot change is not treated as a recovery ticket. Trusted pre-start
+installation and actual systemd/DayZ validation remain separate gates.
