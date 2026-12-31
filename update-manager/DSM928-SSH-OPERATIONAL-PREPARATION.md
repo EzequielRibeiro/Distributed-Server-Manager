@@ -568,3 +568,27 @@ sentinelas nem modifica evidência terminal. Sem arquivo local anterior,
 sem confirmação remota completa, com outro transaction ID ou com drift do
 produto, não permite mutação. Não autoriza implantação ou alterações em
 produção; homologação operacional equivalente permanece obrigatória.
+
+
+#### Homologação Controller/Hybrid em chroot
+
+O mesmo ensaio opt-in valida o owner do Controller em diretório privado com
+os 14 flocks reais (admissão updater, dois HTTP, nove Workers, dois Hybrid),
+contidos independentemente, e interrupção abrupta após cada fsync. Verifica
+lock/inode e evidências imutáveis, reconciliação real dos bytes do baseline
+de fixture, journal original, e preservação de pending quando o Agent
+deixa de responder na última checagem. A prova de assinatura, PostgreSQL,
+systemd e consultas SSH são injetadas; não atesta esses serviços em hosts
+reais. No runner descartável, os locks do Controller têm UID/GID distintos
+reais. Para reproduzir localmente em user namespace de um único UID, onde
+chown para uma segunda identidade não é permitido, o ensaio pode simular
+somente os metadados de dono dos inodes de lock explicitamente identificados:
+
+```bash
+CAPIVARA_DSM928_ARCHIVED_RELEASE_E2E=1 CAPIVARA_DSM928_MAPPED_ROOT_FIXTURE=1 unshare -Ur python3 -B tests/update_game_uptime_archived_release_rehearsal_test.py
+```
+
+Essa opção é restrita ao ensaio, exige mapeamento unitário, não é habilitada
+pela CI e não modifica o código de produção. A homologação distribuída e a
+validação após falhas/reboot dos participantes serão consolidadas em um
+único ensaio integrado; não há autorização de produção.

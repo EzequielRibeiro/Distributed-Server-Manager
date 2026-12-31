@@ -204,7 +204,7 @@ jobs:
               echo "Documentation-only PR: no systemd service execution needed"
               ;;
           esac
-      - name: Rehearse archived standalone release with real locks in a disposable chroot
+      - name: Rehearse archived standalone and Controller release with real locks in a disposable chroot
         shell: bash
         run: |
           set -euo pipefail

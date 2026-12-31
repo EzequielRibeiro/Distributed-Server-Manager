@@ -5,6 +5,7 @@ Systemd/process observations are injected; no host service is inspected or
 controlled. Run as root in CI or with an isolated user namespace locally.
 """
 import fcntl
+import encodings.ascii  # preload before chroot without a system Python tree
 import hashlib
 import json
 import os
@@ -228,6 +229,284 @@ class ArchivedReleaseChrootRehearsal(unittest.TestCase):
         self.assertEqual(code, 0, result)
         self.assertEqual(result["removed_sentinels"], list(self.c._ARCHIVED_RELEASE_ORDER[1:]))
         self.assertFalse(result["lease_renewed"])
+        self.assert_preserved()
+
+
+@unittest.skipUnless(ENABLED, "opt-in private chroot rehearsal")
+class ArchivedControllerChrootRehearsal(unittest.TestCase):
+    """Exercise the exact Controller owner with fixed paths inside a chroot.
+
+    Kernel locks, journal reader, product-byte reconciliation and unlink/fsync
+    remain real. Systemd/DB/SSH and signature trust are fixture observations.
+    A single-UID local user namespace can explicitly simulate only lock owner
+    metadata; CI running as root must use real separate-UID lock ownership.
+    """
+    path = ArchivedReleaseChrootRehearsal.path
+    write = ArchivedReleaseChrootRehearsal.write
+    immutable_bytes = ArchivedReleaseChrootRehearsal.immutable_bytes
+
+    def setUp(self):
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        ArchivedReleaseChrootRehearsal.setUp(self)
+        def load(name):
+            loader = SourceFileLoader("rehearsal_" + name.replace("-", "_"), str(ROOT / "update-manager" / name))
+            spec = importlib.util.spec_from_loader(loader.name, loader)
+            module = importlib.util.module_from_spec(spec)
+            loader.exec_module(module)
+            return module
+        self.owner = load("game-uptime-installed-transaction.py")
+        self.lease = load("game-uptime-local-scope-lease.py")
+        self.plan = load("game-uptime-plan.py")
+        self.uid = 1001
+        self.mapped = os.environ.get("CAPIVARA_DSM928_MAPPED_ROOT_FIXTURE") == "1"
+        if self.mapped:
+            mapping = Path("/proc/self/uid_map").read_text().split()
+            self.assertEqual(len(mapping), 3)
+            self.assertEqual((mapping[0], mapping[2]), ("0", "1"))
+        workers = self.path(self.run + "/worker-operations")
+        workers.mkdir(mode=0o755)
+        self.controller_locks = [self.run + "/controller-agent-http-admission.lock",
+                                 self.run + "/controller-agent-http.lock",
+                                 *(self.run + "/worker-operations/" + name + ".lock" for name in self.lease.WORKERS)]
+        for path in self.controller_locks:
+            lock = self.path(path)
+            lock.touch()
+            lock.chmod(0o600)
+            if not self.mapped:
+                os.chown(lock, self.uid, self.uid)
+        self.lock_paths += self.controller_locks
+        self.lock_inodes = [self.path(path).stat().st_ino for path in self.lock_paths]
+        self.controller_inodes = {(self.path(path).stat().st_dev, self.path(path).stat().st_ino) for path in self.controller_locks}
+        workspace = self.state + "/transaction-" + self.tx
+        self.path(workspace).mkdir(mode=0o700)
+        self.boot = "22222222-2222-2222-2222-222222222222"
+        self.path("/proc/sys/kernel/random").mkdir(parents=True)
+        self.path("/proc/sys/kernel/random/boot_id").write_text(self.boot + "\n")
+        for folder in ("/usr/local/libexec/capivara-dsm-928-updater/update-manager",
+                       "/usr/local/libexec/capivara-dsm-928-agent", "/opt/dsm",
+                       self.state + "/installed-baseline/payload"):
+            self.path(folder).mkdir(parents=True, exist_ok=True)
+        snapshot = self.path("/usr/local/libexec/capivara-dsm-928-updater/update-manager")
+        for filename in ("game-uptime-installed-transaction.py", "game-uptime-local-scope-lease.py",
+                         "game-uptime-plan.py"):
+            target = snapshot / filename
+            target.write_bytes((ROOT / "update-manager" / filename).read_bytes())
+            target.chmod(0o644)
+        for folder in ("/opt/dsm", self.state + "/installed-baseline/payload"):
+            self.write(folder + "/release-manifest.json", {"version": "fixture"}, 0o644)
+            self.path(folder + "/version").write_text("2.0.133-fixture\n")
+            self.path(folder + "/version").chmod(0o644)
+        identity = [self.uid, self.uid]
+        admission = {"kind": "DSM928InstalledAdmission", "schema_version": 1, "scope": self.scope,
+                     "local_hybrid_agent_id": "hybrid", "product_identity": identity,
+                     "product_file_journal_sha256": None, "planned_paths": ["version"],
+                     "restart_required": False, "live_no_drain_authorized": False}
+        self.write(workspace + "/admission.json", admission, 0o600)
+        product = {"kind": "DSM928ProductFileTransaction", "schema_version": 1,
+                   "transaction_id": self.tx, "release_sha256": self.scope["release_sha256"],
+                   "product_identity": identity, "installed_execution": True,
+                   "entries": [{"path": "version"}], "live_no_drain_authorized": False}
+        self.write(workspace + "/dsm928-product-files.json", product, 0o600)
+        report = {"kind": "DSM928InstalledUptimeTransaction", "schema_version": 2, "scope": self.scope,
+                  "local_hybrid_agent_id": "hybrid", "product_identity": identity,
+                  "product_file_journal_sha256": hashlib.sha256(self.c._recovery_bytes(product)).hexdigest(),
+                  "recovery_mode": "product_transaction", "status": "verified", "live_no_drain_authorized": False}
+        self.write(workspace + "/game-uptime-transaction.json", report, 0o600)
+        self.decision = {"outcome": "verified", "journal_sha256": hashlib.sha256(self.c._recovery_bytes(report)).hexdigest()}
+        binding = {key: self.scope[key] for key in ("transaction_id", "release_sha256", "issued_at", "expires_at")}
+        self.write(self.state + "/distributed-transaction-" + self.tx + ".json",
+                   {"kind": "DSM928DistributedTransaction", "schema_version": 1, **binding,
+                    "participant_agent_ids": self.scope["expected_agent_ids"], "local_hybrid_agent_id": "hybrid",
+                    "standalone_agent_ids": ["standalone"], "live_no_drain_authorized": False}, 0o600)
+        for phase, prefix in (("prepared", "distributed-prepared-"), ("apply_started", "distributed-apply-started-")):
+            self.write(self.state + "/" + prefix + self.tx + ".json",
+                       {"kind": "DSM928DistributedPhase", "schema_version": 1,
+                        "transaction_id": self.tx, "release_sha256": self.scope["release_sha256"],
+                        "participant_agent_ids": self.scope["expected_agent_ids"], "phase": phase,
+                        "live_no_drain_authorized": False}, 0o600)
+        self.write(self.state + "/game-witness-" + self.tx + ".json",
+                   {"kind": "DSM928InstalledGameIdentityWitness", "schema_version": 1,
+                    "transaction_id": self.tx, "release_sha256": self.scope["release_sha256"], "agent_id": "hybrid",
+                    "snapshot": {"boot_id": "11111111-1111-1111-1111-111111111111", "units": []},
+                    "live_no_drain_authorized": False}, 0o600)
+        self.write(self.state + "/daemon-witness-" + self.tx + ".json",
+                   {"kind": "DSM928InstalledDaemonInventoryWitness", "schema_version": 1, **self.scope,
+                    "local_hybrid_agent_id": "hybrid", "controller_uid": self.uid,
+                    "inventory_sha256": "c"*64, "live_no_drain_authorized": False}, 0o600)
+        ack = {"kind": "DSM928AgentQuiescenceAck", "schema_version": 1,
+               **self.scope, "agent_id": "standalone", "cooperating_local_lock_families_retained": 2,
+               "persistent_hold_prepared": True, "managed_systemd_work_quiescent": True,
+               "managed_cron_inventory_clear": True, "live_no_drain_authorized": False}
+        self.write(self.state + "/distributed-ack-" + self.tx + "-standalone.json",
+                   {"kind": "DSM928ControllerReceivedAgentAck", "schema_version": 1, **binding,
+                    "agent_id": "standalone", "recovery_scope": True,
+                    "ack": {**ack, "sha256": hashlib.sha256(self.c._recovery_bytes(ack)).hexdigest()},
+                    "live_no_drain_authorized": False}, 0o600)
+        self.write(self.state + "/distributed-local-ack-" + self.tx + ".json",
+                   {"kind": "DSM928ControllerQuiescenceAck", "schema_version": 1, **binding,
+                    "local_hybrid_agent_id": "hybrid", "expected_agent_ids": self.scope["expected_agent_ids"],
+                    "controller_registry_inventory_matched": True, "controller_worker_flocks_retained": True,
+                    "managed_mutator_coverage_clear": True, "managed_systemd_work_quiescent": True,
+                    "live_no_drain_authorized": False}, 0o600)
+        # Replace the standalone archive from the common setup with the
+        # exact Controller archive (which has no confirmation digest field).
+        archive_path = self.state + "/released-" + self.tx + ".json"
+        archive = json.loads(self.path(archive_path).read_bytes())
+        archive.pop("confirmation_sha256")
+        archive.update(self.decision)
+        self.write(archive_path, archive, 0o600)
+        self.digest = hashlib.sha256(self.c._recovery_bytes(archive)).hexdigest()
+        self.immutable = self.immutable_controller()
+
+    def immutable_controller(self):
+        excluded = {self.path(path) for path in self.sentinel_paths.values()} | {self.path(path) for path in self.lock_paths}
+        return {str(path.relative_to(self.root)): path.read_bytes()
+                for path in self.root.rglob("*") if path.is_file() and path not in excluded}
+
+    def assert_preserved(self):
+        self.assertEqual(self.immutable_controller(), self.immutable)
+        self.assertEqual([self.path(path).stat().st_ino for path in self.lock_paths], self.lock_inodes)
+
+    def remaining(self):
+        return [name for name in self.c._ARCHIVED_RELEASE_ORDER if self.path(self.sentinel_paths[name]).exists()]
+
+    def invoke(self, *, crash_after=None, close_fd=None, remote_lost=False, signature_bad=False):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        import game_uptime_ssh_transport as transport
+        reader, writer = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            os.close(reader)
+            if close_fd is not None:
+                os.close(close_fd)
+            try:
+                os.chroot(self.root)
+                os.chdir("/")
+                if self.mapped:
+                    # Local namespace has only UID 0 mapped; simulate owner
+                    # metadata for these exact fixture lock inodes only.
+                    # Normal CI never enters this branch.
+                    real_lstat, real_fstat = Path.lstat, os.fstat
+                    class OwnerView:
+                        def __init__(self, info):
+                            self.info = info
+                        def __getattr__(self, key):
+                            return self.uid if key == "st_uid" else getattr(self.info, key)
+                        uid = self.uid
+                    def view(info):
+                        return OwnerView(info) if (info.st_dev, info.st_ino) in self.controller_inodes else info
+                    Path.lstat = lambda path: view(real_lstat(path))
+                    os.fstat = lambda fd: view(real_fstat(fd))
+                # Verify the real root directory/owner guard with a fixed
+                # source path inside this disposable chroot; audited imports
+                # are preloaded and mapped explicitly below.
+                self.owner.__file__ = str(self.owner.SNAPSHOT / "update-manager/game-uptime-installed-transaction.py")
+                runtime = Path("/usr/local/libexec/capivara-dsm-928-agent")
+                sys.path.insert(0, str(runtime))
+                self.owner._installed_runtime_imports = lambda: nullcontext()
+                self.lease._runtime_dir = lambda installed: runtime
+                self.lease._read_installed_controller_agents = lambda *a, **kw: ("stable-registry", "stable-queues")
+                self.lease._check_controller_topology_settled = lambda: None
+                self.lease.observe_managed_mutator_coverage = lambda **kw: ()
+                self.c._check_installed_systemd_work = lambda: None
+                self.c._installed_game_snapshot = lambda: {"boot_id": self.boot, "units": []}
+                proof = {"artifact_origin_verified": not signature_bad, "target_tree_bound_to_signed_tar": True,
+                         "verified_archive_sha256": self.scope["release_sha256"]}
+                review = SimpleNamespace(verify_installed_baseline=lambda: proof)
+                self.owner._load = lambda name: {"game-uptime-local-scope-lease.py": self.lease,
+                    "game-uptime-operational-release-review.py": review, "game-uptime-plan.py": self.plan}[name]
+                observation = {"state": "archive_matched_sentinels_absent",
+                               "sentinels": {name: "missing" for name in self.sentinels},
+                               "terminal_matched": True, "confirmation_matched": True, "archive_matched": True}
+                remote_calls = 0
+                def remote(**kw):
+                    nonlocal remote_calls
+                    remote_calls += 1
+                    if remote_lost and remote_calls == 2:
+                        return {"standalone": {"state": "blocked_or_unreachable"}}
+                    return {"standalone": observation}
+                transport.inspect_ssh_agent_recovery = remote
+                if crash_after is not None:
+                    real_fsync = os.fsync
+                    calls = 0
+                    def interrupt(fd):
+                        nonlocal calls
+                        real_fsync(fd)
+                        calls += 1
+                        if calls == crash_after:
+                            os._exit(97)
+                    os.fsync = interrupt
+                result = self.owner.finalize_archived_controller_recovery(self.tx, self.digest)
+                os.write(writer, json.dumps(result).encode())
+                os._exit(0)
+            except (OSError, RuntimeError, ValueError) as exc:
+                os.write(writer, json.dumps({"blocked": str(exc), "type": type(exc).__name__}).encode())
+                os._exit(2)
+            except BaseException as exc:
+                os.write(writer, json.dumps({"unexpected": repr(exc)}).encode())
+                os._exit(3)
+        os.close(writer)
+        with os.fdopen(reader, "rb") as pipe:
+            raw = pipe.read()
+        _, status = os.waitpid(pid, 0)
+        return os.waitstatus_to_exitcode(status), json.loads(raw) if raw else None
+
+    def test_controller_all_fourteen_locks_contended_independently(self):
+        self.assertEqual(len(self.lock_paths), 14)
+        for path in self.lock_paths:
+            with self.subTest(path=path):
+                fd = os.open(self.path(path), os.O_RDONLY)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    code, result = self.invoke(close_fd=fd)
+                    self.assertEqual(code, 2, result)
+                    self.assertRegex(result["blocked"], "busy|in_flight|agent_operation_lock_unavailable")
+                finally:
+                    os.close(fd)
+                self.assertEqual(self.remaining(), list(self.c._ARCHIVED_RELEASE_ORDER))
+                self.assert_preserved()
+        code, result = self.invoke()
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["status"], "archived_controller_release_completed")
+        self.assertEqual(self.remaining(), [])
+        self.assert_preserved()
+
+    def test_controller_abrupt_death_after_each_fsync_and_retry(self):
+        for count in range(1, 5):
+            code, result = self.invoke(crash_after=1)
+            self.assertEqual((code, result), (97, None))
+            self.assertEqual(self.remaining(), list(self.c._ARCHIVED_RELEASE_ORDER[count:]))
+            self.assert_preserved()
+        code, result = self.invoke()
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["status"], "archived_controller_release_already_complete")
+        self.assertFalse(result["global_release_verified"])
+        self.assertFalse(result["original_game_uptime_verified"])
+        self.assert_preserved()
+
+    def test_controller_remote_loss_signature_and_product_drift_keep_pending(self):
+        code, result = self.invoke(signature_bad=True)
+        self.assertEqual(code, 2, result)
+        self.assertIn("signed_baseline_mismatch", result["blocked"])
+        self.assertEqual(self.remaining(), list(self.c._ARCHIVED_RELEASE_ORDER))
+        version = self.path("/opt/dsm/version")
+        original = version.read_bytes()
+        version.write_text("changed")
+        code, result = self.invoke()
+        self.assertEqual(code, 2, result)
+        self.assertIn("baseline drift", result["blocked"])
+        self.assertEqual(self.remaining(), list(self.c._ARCHIVED_RELEASE_ORDER))
+        version.write_bytes(original)
+        code, result = self.invoke(remote_lost=True)
+        self.assertEqual(code, 2, result)
+        self.assertIn("remote_completion_unverified", result["blocked"])
+        self.assertEqual(self.remaining(), ["no-drain-pending.json"])
+        self.assert_preserved()
+        code, result = self.invoke()
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["removed_sentinels"], ["pending"])
         self.assert_preserved()
 
 
