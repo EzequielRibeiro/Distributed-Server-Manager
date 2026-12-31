@@ -29,6 +29,7 @@ def _module(name,path):
 
 broker=_module("scope_broker",PRESTART/"broker.py")
 stage=_module("scope_stage",PRESTART/"stage.py")
+validator=_module("scope_validator",PRESTART/"validate.py")
 
 
 class ScopeTest(unittest.TestCase):
@@ -142,6 +143,28 @@ class ScopeTest(unittest.TestCase):
             self.assertNotIn("private game XML path",message)
             self.assertNotIn("secret",message)
         self.assertIn("validator rejected: ValueError at validate:45",message)
+
+    def test_validator_rejects_retained_capabilities_and_root_groups(self):
+        status={"CapEff":"0","CapPrm":"0","CapAmb":"0","CapInh":"0","NoNewPrivs":"1"}
+        def proc():
+            return "\n".join(f"{k}: {v}" for k,v in status.items())
+        with patch.object(validator.os,"geteuid",return_value=1200),patch.object(validator.os,"getegid",return_value=1201), \
+             patch.object(validator.os,"getgroups",return_value=[1201]),patch.object(validator.Path,"read_text",side_effect=lambda:proc()):
+            validator._require_unprivileged()
+            for key in ("CapEff","CapPrm","CapAmb"):
+                status[key]="80"
+                with self.assertRaises(PermissionError):validator._require_unprivileged()
+                status[key]="0"
+            status["CapInh"]="80";validator._require_unprivileged()
+            status["NoNewPrivs"]="0"
+            with self.assertRaises(PermissionError):validator._require_unprivileged()
+            status["CapInh"]="0"
+            with patch.object(validator.os,"getgroups",return_value=[0,1201]),self.assertRaises(PermissionError):
+                validator._require_unprivileged()
+        unit=(PRESTART/"capivara-dayz-prestart@.service").read_text()
+        self.assertIn("CapabilityBoundingSet=CAP_SETUID CAP_SETGID",unit)
+        self.assertIn("AmbientCapabilities=CAP_SETUID CAP_SETGID",unit)
+        self.assertIn("NoNewPrivileges=yes",unit)
 
     def test_package_and_staging_assets_do_not_activate_units(self):
         names=("broker.py","client.py","validate.py","stage.py","capivara-dayz-prestart.socket","capivara-dayz-prestart@.service")

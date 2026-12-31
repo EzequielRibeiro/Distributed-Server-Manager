@@ -16,6 +16,19 @@ import time
 MAX_STATE_BYTES=2*1024*1024
 
 
+def _require_unprivileged():
+    if os.geteuid()==0 or os.getegid()==0 or 0 in os.getgroups():
+        raise PermissionError("validator must run as nonroot control identity")
+    status=dict(line.split(":",1) for line in Path("/proc/self/status").read_text().splitlines() if ":" in line)
+    if any(int(status[name].strip(),16) for name in ("CapEff","CapPrm","CapAmb")):
+        raise PermissionError("validator retained process capabilities")
+    # With an explicitly ambient-capable parent, Linux can retain an
+    # inheritable mask after dropping UID. NoNewPrivs must prevent any
+    # later exec from converting that mask into usable privileges.
+    if int(status["CapInh"].strip(),16) and status["NoNewPrivs"].strip()!="1":
+        raise PermissionError("validator inheritable capabilities without no-new-privileges")
+
+
 def _token(value):
     if not isinstance(value,str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,191}",value):
         raise ValueError("invalid identity")
@@ -58,7 +71,7 @@ def _load(path, *, optional=False):
 
 
 def validate(instance_id,invocation_id,agent_id,state_dir,config_path):
-    if os.geteuid()==0:raise PermissionError("validator must not run as root")
+    _require_unprivileged()
     instance_id,agent_id=_token(instance_id),_token(agent_id)
     if not re.fullmatch(r"[0-9a-f]{32}",invocation_id) or invocation_id=="0"*32:
         raise ValueError("bad invocation")
