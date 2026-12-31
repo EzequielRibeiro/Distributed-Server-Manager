@@ -3,6 +3,8 @@
 Install this file and the standalone publisher in a root-owned immutable code
 directory. Never import any Agent-writable Python module as root.
 """
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -15,6 +17,7 @@ import sys
 
 ROOT=Path("/usr/lib/capivara-agent/dayz-prestart")
 CLEAN_ENV={"PATH":"/usr/sbin:/usr/bin","LANG":"C","LC_ALL":"C"}
+_ROOT_UID=0
 
 
 def trusted_code(path):
@@ -24,6 +27,24 @@ def trusted_code(path):
             raise PermissionError("untrusted pre-start code location")
     if not stat.S_ISREG(path.lstat().st_mode):
         raise PermissionError("pre-start code must be regular")
+
+
+@contextmanager
+def enabled_session():
+    """Serialize marker/role changes against attestation and publication."""
+    path=ROOT/".lifecycle.lock"
+    trusted_code(path)
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+    try:
+        info=os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid!=_ROOT_UID
+            or stat.S_IMODE(info.st_mode)!=0o600 or info.st_nlink!=1 or info.st_size!=0):
+            raise PermissionError("unsafe lifecycle lock")
+        fcntl.flock(fd,fcntl.LOCK_SH|fcntl.LOCK_NB)
+        trusted_code(ROOT/"enabled")
+        yield
+    finally:
+        os.close(fd)
 
 
 def request_id(connection):
@@ -128,7 +149,8 @@ def main():
     trusted_code(ROOT/"broker.py")
     with socket.socket(fileno=os.dup(0)) as connection:
         try:
-            handle(connection)
+            with enabled_session():
+                handle(connection)
             connection.sendall(b"ok\n")
             return 0
         except Exception:

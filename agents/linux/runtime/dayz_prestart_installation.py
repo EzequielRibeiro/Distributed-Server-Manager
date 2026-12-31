@@ -26,6 +26,12 @@ def installed_client():
     for name in ("enabled","client.py","broker.py","validate.py","dayz_interval_prestart_publish.py",
                  "dayz_interval_reconcile_fence.py","dayz_interval_prestart.py","dayz_messages.py"):
         if not _trusted(ROOT/name):return None
+    lock=ROOT/".lifecycle.lock"
+    if not _trusted(lock):return None
+    try:
+        info=lock.lstat()
+        if stat.S_IMODE(info.st_mode)!=0o600 or info.st_nlink!=1 or info.st_size!=0:return None
+    except OSError:return None
     if not any(_trusted(ROOT/name) for name in ("standalone.json","hybrid.json")):return None
     for name in (SOCKET_UNIT,"capivara-dayz-prestart@.service"):
         if not _trusted(SYSTEMD/name):return None

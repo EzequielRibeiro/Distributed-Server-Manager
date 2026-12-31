@@ -347,3 +347,32 @@ Local: 55 interval tests + 5 parity tests, syntax compilation, and
 systemd-analyze verify of both socket/service units and ExecStartPre syntax
 passed. The added materializer regression is pending complete CI.
 No deployment or restart.
+
+## Explicit socket activation, reversal and role retirement
+
+The signed package includes the lifecycle CLI in `agent/prestart/stage.py`;
+installed standalone path is `/opt/capivara-agent/prestart/stage.py`. From
+verified root-owned staged code, the operator may run `--action activate` only
+after the separate activation decision. It validates staged scopes and unit
+assets, reloads systemd and starts only the attestation socket, then publishes
+the root-owned marker. Nothing rewrites or restarts a game unit. Game units
+receive the optional hook only through subsequent authorized materialization.
+
+`--action deactivate` first removes the marker, then stops only the socket.
+An already materialized game unit may still pull in the socket, but the broker
+refuses new attestations without the marker. A stable root-owned lock serializes
+staging, activation, reversal and role retirement against broker publication;
+a busy lock fails closed and requires retry later. Prior valid tickets are
+preserved as historical process evidence; neither Controller bindings nor
+fences are reset by reversing this integration.
+
+`--action retire --role standalone` (also called by the standalone uninstaller)
+or `--role hybrid` removes only that scope; if it is the last one the marker is
+removed and socket stopped first. Shared root-owned snapshot, unit definitions,
+lock and tickets remain inert when no scope exists. They are deliberately not
+removed automatically because already materialized game units can still refer
+to them. Full physical removal requires a separately authorized verification of
+all persistent and loaded unit references after rematerialization. This is not
+an automatic migration or a native DayZ shutdown correction. Activation,
+reversal, reboot and socket peer checks still require real isolated systemd
+homologation before any production authorization.
