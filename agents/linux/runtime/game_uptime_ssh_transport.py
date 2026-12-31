@@ -259,6 +259,37 @@ def retain_ssh_agent_sessions(*, transaction_id, release_sha256, issued_at,
                    "live_no_drain_authorized": False}
 
 
+def inspect_ssh_agent_recovery(*, scope, local_hybrid_agent_id, decision):
+    """Read historical terminal evidence from every pinned standalone endpoint."""
+    _snapshot_trusted()
+    if str(LIBEXEC) not in sys.path:
+        raise SSHTransportBlocked("audited_snapshot_import_path_required")
+    from game_uptime_hold_coordinator import inspect_agent_recovery_session, _session_scope
+    validated = _session_scope(scope["transaction_id"], scope["release_sha256"], scope["issued_at"],
+                               scope["expires_at"], scope["expected_agent_ids"])
+    if scope != validated or type(local_hybrid_agent_id) is not str or local_hybrid_agent_id not in scope["expected_agent_ids"]:
+        raise SSHTransportBlocked("invalid_recovery_inspection_scope")
+    for directory in (Path("/etc"), TRUST_DIR):
+        _root_directory(directory)
+    if _root_file(LOCAL_ID, 192) != (local_hybrid_agent_id + "\n").encode("ascii"):
+        raise SSHTransportBlocked("pinned_local_hybrid_identity_mismatch")
+    ids = [agent for agent in scope["expected_agent_ids"] if agent != local_hybrid_agent_id]
+    if not ids:
+        return {}
+    results = {}
+    with _pinned_ssh_openers(ids) as openers:
+        for agent, opener in sorted(openers.items()):
+            try:
+                with opener() as (read_fd, write_fd):
+                    results[agent] = inspect_agent_recovery_session(
+                        read_fd, write_fd, scope=scope, agent_id=agent,
+                        hybrid=local_hybrid_agent_id, decision=decision)
+            except (OSError, RuntimeError, ValueError):
+                # Never omit an unreachable or incompatible participant.
+                results[agent] = {"state": "blocked_or_unreachable"}
+    return results
+
+
 def probe_ssh_agent_sessions(expected_agent_ids):
     """Read-only operational preflight, one authenticated probe per pinned host.
 
@@ -283,6 +314,22 @@ def probe_ssh_agent_sessions(expected_agent_ids):
             "remote_agents_acked": False, "live_no_drain_authorized": False}
 
 
+def _finalize_archived_recovery(tx, confirmation_sha256):
+    """Local root operator entrypoint, deliberately not reachable through --serve."""
+    _snapshot_trusted()
+    for directory in (Path("/etc"), TRUST_DIR):
+        _root_directory(directory)
+    raw = _root_file(LOCAL_ID, 192)
+    agent = raw.decode("ascii").removesuffix("\n")
+    if not _ID.fullmatch(agent) or raw != (agent + "\n").encode("ascii"):
+        raise SSHTransportBlocked("invalid_pinned_agent_identity")
+    sys.pycache_prefix = "/dev/null"
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(LIBEXEC))
+    from game_uptime_hold_coordinator import finalize_archived_standalone_recovery
+    return finalize_archived_standalone_recovery(tx, agent, confirmation_sha256)
+
+
 def _serve():
     _snapshot_trusted()
     for directory in (Path("/etc"), TRUST_DIR):
@@ -304,6 +351,10 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["--serve"]:
             _serve()
+        elif len(sys.argv) == 4 and sys.argv[1] == "--finalize-archived-recovery":
+            report = _finalize_archived_recovery(sys.argv[2], sys.argv[3])
+            print(json.dumps(report, sort_keys=True))
+            raise SystemExit(0 if report["status"] in ("archived_release_completed", "archived_release_already_complete") else 2)
         elif len(sys.argv) >= 3 and sys.argv[1] == "--probe":
             _snapshot_trusted()
             sys.path.insert(0, str(LIBEXEC))

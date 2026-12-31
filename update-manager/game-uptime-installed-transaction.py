@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -379,7 +380,7 @@ def _engine(module, workspace, identity, scope, digest, tx):
         product_identity=identity, _installed_scope=scope)
 
 
-def _require_trusted_snapshot(target):
+def _require_trusted_snapshot_code():
     if os.geteuid() != 0 or Path(__file__) != SNAPSHOT / "update-manager/game-uptime-installed-transaction.py":
         raise InstalledTransactionBlocked("audited_root_updater_snapshot_required")
     # The entire independent snapshot, not the candidate or installed DSM,
@@ -392,9 +393,15 @@ def _require_trusted_snapshot(target):
             _trusted(Path(directory) / name, directory=True)
         for name in files:
             _trusted(Path(directory) / name)
+    for folder in (Path("/var"), Path("/var/lib"), STATE):
+        _trusted(folder, directory=True)
+
+
+def _require_trusted_snapshot(target):
+    _require_trusted_snapshot_code()
     if Path(target) != TARGET:
         raise InstalledTransactionBlocked("fixed_reviewed_payload_required")
-    for folder in (Path("/var"), Path("/var/lib"), STATE, TARGET.parent, TARGET):
+    for folder in (TARGET.parent, TARGET):
         _trusted(folder, directory=True)
 
 
@@ -732,8 +739,8 @@ def _run_installed():
             "terminal_holds_released": True}
 
 
-def _validate_recovery_report(report, tx, now):
-    """Recovery never adopts a new release, inventory or lease window."""
+def _validate_recovery_report_evidence(report, tx):
+    """Validate historical evidence without treating it as an active lease."""
     if (type(tx) is not str or not re.fullmatch(r"[0-9a-f]{32}", tx)
             or type(report) is not dict or set(report) not in ({
                 "kind", "schema_version", "scope", "local_hybrid_agent_id",
@@ -745,7 +752,8 @@ def _validate_recovery_report(report, tx, now):
             or report["kind"] != "DSM928InstalledUptimeTransaction"
             or report["schema_version"] != 2
             or report["live_no_drain_authorized"] is not False
-            or report["status"] not in ("prepared", "verified", "rolled_back", "recovered_rollback")):
+            or report["status"] not in ("prepared", "verified", "rolled_back", "recovered_rollback",
+                                        "manual_recovery_required")):
         raise InstalledTransactionBlocked("installed_recovery_journal_invalid_or_manual_review_required")
     recovery_mode = report.get("recovery_mode", "product_transaction")
     if recovery_mode not in ("product_transaction", "admission_only"):
@@ -759,7 +767,7 @@ def _validate_recovery_report(report, tx, now):
             or any(type(x) is not str or not re.fullmatch(r"[0-9a-f]{64}", x)
                    for x in (scope["release_sha256"], report["product_file_journal_sha256"]))
             or type(scope["issued_at"]) is not int or type(scope["expires_at"]) is not int
-            or not 0 < scope["issued_at"] <= now < scope["expires_at"] <= scope["issued_at"] + 900
+            or not 0 < scope["issued_at"] < scope["expires_at"] <= scope["issued_at"] + 900
             or type(identity) is not list or len(identity) != 2
             or any(type(x) is not int or x <= 0 for x in identity)):
         raise InstalledTransactionBlocked("installed_recovery_binding_or_lease_invalid")
@@ -771,8 +779,17 @@ def _validate_recovery_report(report, tx, now):
         raise InstalledTransactionBlocked("installed_recovery_inventory_invalid")
     return {**scope, "local_hybrid_agent_id": report["local_hybrid_agent_id"],
             "expected_controller_uid": identity[0], "expected_worker_uid": identity[0],
-            "recovery_mode": recovery_mode,
-            "recover_existing": True, "operator_reviewed": True}
+            "recovery_mode": recovery_mode}
+
+
+def _validate_recovery_report(report, tx, now):
+    """Recovery never adopts a new release, inventory or lease window."""
+    options = _validate_recovery_report_evidence(report, tx)
+    if report["status"] == "manual_recovery_required":
+        raise InstalledTransactionBlocked("installed_recovery_journal_invalid_or_manual_review_required")
+    if not options["issued_at"] <= now < options["expires_at"]:
+        raise InstalledTransactionBlocked("installed_recovery_binding_or_lease_invalid")
+    return {**options, "recover_existing": True, "operator_reviewed": True}
 
 
 def _read_recovery_report(workspace):
@@ -830,6 +847,14 @@ def _read_admission(workspace, tx):
     manifest = json.loads(raw)
     if raw != (json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n").encode():
         raise InstalledTransactionBlocked("distributed_admission_manifest_not_canonical")
+    _validate_admission_evidence(manifest, tx)
+    if not manifest["scope"]["issued_at"] <= int(time.time()) < manifest["scope"]["expires_at"]:
+        raise InstalledTransactionBlocked("distributed_admission_scope_invalid_or_expired")
+    return manifest, hashlib.sha256(raw).hexdigest()
+
+
+def _validate_admission_evidence(manifest, tx):
+    """Immutable admission shape, independent of whether its window elapsed."""
     if (type(manifest) is not dict or set(manifest) != {
             "kind", "schema_version", "scope", "local_hybrid_agent_id",
             "product_identity", "product_file_journal_sha256", "planned_paths",
@@ -846,8 +871,7 @@ def _read_admission(workspace, tx):
             or type(scope["release_sha256"]) is not str
             or not re.fullmatch(r"[0-9a-f]{64}", scope["release_sha256"])
             or type(scope["issued_at"]) is not int or type(scope["expires_at"]) is not int
-            or not scope["issued_at"] <= int(time.time()) < scope["expires_at"]
-            or scope["expires_at"] > scope["issued_at"] + 900
+            or not 0 < scope["issued_at"] < scope["expires_at"] <= scope["issued_at"] + 900
             or type(scope["expected_agent_ids"]) is not list
             or not 1 <= len(scope["expected_agent_ids"]) <= 64
             or any(type(item) is not str or not re.fullmatch(r"[A-Za-z0-9._-]{1,191}", item)
@@ -860,7 +884,7 @@ def _read_admission(workspace, tx):
             or type(manifest["planned_paths"]) is not list
             or type(manifest["restart_required"]) is not bool):
         raise InstalledTransactionBlocked("distributed_admission_scope_invalid_or_expired")
-    return manifest, hashlib.sha256(raw).hexdigest()
+    return manifest
 
 
 def _recover_partial_admission(tx, workspace):
@@ -995,9 +1019,605 @@ def _recover_installed(tx):
             "terminal_holds_released": True}
 
 
+# #1162: observation only; deliberately not a recovery entrypoint.
+_INSPECT_HOLD = Path("/run/capivara-dsm/no-drain-maintenance.json")
+
+
+def _read_inspection_json(path, *, mode=0o600, owner=0, maximum=65536):
+    """Bounded no-follow read with exact root-owned canonical evidence."""
+    try:
+        parent = path.parent.lstat()
+    except FileNotFoundError:
+        return None
+    if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != owner
+            or parent.st_mode & 0o022):
+        raise InstalledTransactionBlocked("inspection_evidence_parent_untrusted")
+    try:
+        before = path.lstat()
+    except FileNotFoundError:
+        return None
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    try:
+        def fingerprint(info):
+            return (info.st_dev, info.st_ino, info.st_uid, info.st_mode,
+                    info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        opened = os.fstat(fd)
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_uid != owner
+                or stat.S_IMODE(opened.st_mode) != mode or opened.st_nlink != 1
+                or not 0 < opened.st_size <= maximum
+                or fingerprint(before) != fingerprint(opened)):
+            raise InstalledTransactionBlocked("inspection_evidence_untrusted")
+        with os.fdopen(os.dup(fd), "rb") as stream:
+            raw = stream.read(maximum + 1)
+        if (len(raw) != opened.st_size
+                or fingerprint(os.fstat(fd)) != fingerprint(opened)
+                or fingerprint(path.lstat()) != fingerprint(opened)):
+            raise InstalledTransactionBlocked("inspection_evidence_changed")
+    finally:
+        os.close(fd)
+    value = json.loads(raw)
+    if (type(value) is not dict
+            or raw != (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()):
+        raise InstalledTransactionBlocked("inspection_evidence_not_canonical")
+    return value, hashlib.sha256(raw).hexdigest()
+
+
+def _historical_quiescence_receipts(scope, hybrid, receipts):
+    """Match only Controller-persisted evidence, not present remote state."""
+    ids = scope["expected_agent_ids"]
+    binding = {key: scope[key] for key in ("transaction_id", "release_sha256",
+                                           "issued_at", "expires_at")}
+    if set(receipts) != set(ids):
+        raise InstalledTransactionBlocked("inspection_receipt_inventory_mismatch")
+
+    def canonical(value):
+        return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+    states = {}
+    for agent in ids:
+        record = receipts[agent]
+        if record is None:
+            states[agent] = "missing"
+            continue
+        body = record[0]
+        if agent == hybrid:
+            expected = {
+                "kind": "DSM928ControllerQuiescenceAck", "schema_version": 1,
+                **binding, "local_hybrid_agent_id": hybrid, "expected_agent_ids": ids,
+                "controller_registry_inventory_matched": True,
+                "controller_worker_flocks_retained": True,
+                "managed_mutator_coverage_clear": True, "managed_systemd_work_quiescent": True,
+                "live_no_drain_authorized": False,
+            }
+        else:
+            recovery = body.get("recovery_scope")
+            if type(recovery) is not bool:
+                raise InstalledTransactionBlocked("inspection_remote_ack_binding_mismatch")
+            ack = {
+                "kind": "DSM928AgentQuiescenceAck", "schema_version": 1,
+                **binding, "agent_id": agent, "expected_agent_ids": ids,
+                "cooperating_local_lock_families_retained": 2,
+                "persistent_hold_prepared": True, "managed_systemd_work_quiescent": True,
+                "managed_cron_inventory_clear": True, "live_no_drain_authorized": False,
+            }
+            expected = {
+                "kind": "DSM928ControllerReceivedAgentAck", "schema_version": 1,
+                **binding, "agent_id": agent, "recovery_scope": recovery,
+                "ack": {**ack, "sha256": hashlib.sha256(canonical(ack)).hexdigest()},
+                "live_no_drain_authorized": False,
+            }
+        if canonical(body) != canonical(expected):
+            raise InstalledTransactionBlocked("inspection_quiescence_ack_binding_mismatch")
+        states[agent] = "historical_match"
+    return states
+
+
+def _classify_recovery_evidence(tx, records, *, now, boot_id):
+    """Classify local records only. A positive match never authorizes recovery."""
+    if type(tx) is not str or not re.fullmatch(r"[0-9a-f]{32}", tx):
+        raise InstalledTransactionBlocked("invalid_installed_recovery_transaction")
+    admission = records["admission"]
+    if admission is None:
+        raise InstalledTransactionBlocked("immutable_admission_evidence_missing")
+    manifest, admission_sha = admission
+    _validate_admission_evidence(manifest, tx)
+    scope = manifest["scope"]
+    digest, ids = scope["release_sha256"], scope["expected_agent_ids"]
+    hybrid = manifest["local_hybrid_agent_id"]
+    binding = {key: scope[key] for key in ("transaction_id", "release_sha256",
+                                          "issued_at", "expires_at")}
+    expected_distributed = {"kind": "DSM928DistributedTransaction", "schema_version": 1,
+                            **binding, "participant_agent_ids": ids,
+                            "local_hybrid_agent_id": hybrid,
+                            "standalone_agent_ids": sorted(set(ids) - {hybrid}),
+                            "live_no_drain_authorized": False}
+    receipt_states = _historical_quiescence_receipts(scope, hybrid, records["quiescence_receipts"])
+    distributed = records["distributed"]
+    if distributed is not None and distributed[0] != expected_distributed:
+        raise InstalledTransactionBlocked("inspection_distributed_binding_mismatch")
+    for name, phase in (("prepared", "prepared"), ("apply", "apply_started")):
+        value = records[name]
+        expected = {"kind": "DSM928DistributedPhase", "schema_version": 1,
+                    "transaction_id": tx, "release_sha256": digest,
+                    "participant_agent_ids": ids, "phase": phase,
+                    "live_no_drain_authorized": False}
+        if value is not None and (distributed is None or value[0] != expected):
+            raise InstalledTransactionBlocked("inspection_phase_binding_mismatch")
+    if records["apply"] is not None and records["prepared"] is None:
+        raise InstalledTransactionBlocked("inspection_apply_without_prepare")
+
+    report_status, report_sha = None, None
+    if records["report"] is not None:
+        report, report_sha = records["report"]
+        _validate_recovery_report_evidence(report, tx)
+        if (report["scope"] != scope or report["local_hybrid_agent_id"] != hybrid
+                or report["product_identity"] != manifest["product_identity"]):
+            raise InstalledTransactionBlocked("inspection_product_journal_binding_mismatch")
+        if report.get("recovery_mode", "product_transaction") == "admission_only":
+            if (report["status"] != "recovered_rollback" or records["apply"] is not None
+                    or report["product_file_journal_sha256"] != admission_sha):
+                raise InstalledTransactionBlocked("inspection_admission_terminal_mismatch")
+        elif records["prepared"] is None:
+            raise InstalledTransactionBlocked("inspection_product_journal_without_prepare")
+        report_status = report["status"]
+
+    local_states = {}
+    for name, kind, expected_extra in (
+            ("pending", "CapivaraDSMNoDrainPendingJournal",
+             {"state": "prepared_requires_distributed_fence", "live_no_drain_authorized": False}),
+            ("hold", "CapivaraDSMNoDrainMaintenanceHold", {})):
+        value = records[name]
+        if value is None:
+            local_states[name] = "missing"
+            continue
+        body = value[0]
+        other_tx = body.get("transaction_id")
+        if type(other_tx) is not str or not re.fullmatch(r"[0-9a-f]{32}", other_tx):
+            raise InstalledTransactionBlocked("inspection_local_sentinel_invalid")
+        observed_binding = {"transaction_id": other_tx, "issued_at": body.get("issued_at"),
+                            "expires_at": body.get("expires_at")}
+        if (body != {"kind": kind, "schema_version": 1, **observed_binding, **expected_extra}
+                or any(type(observed_binding[k]) is not int for k in ("issued_at", "expires_at"))
+                or not 0 < observed_binding["issued_at"] < observed_binding["expires_at"]
+                    <= observed_binding["issued_at"] + 900):
+            raise InstalledTransactionBlocked("inspection_local_sentinel_invalid")
+        if other_tx != tx:
+            local_states[name] = "other_transaction"
+        elif any(observed_binding[k] != scope[k] for k in observed_binding):
+            raise InstalledTransactionBlocked("inspection_local_sentinel_binding_mismatch")
+        else:
+            local_states[name] = "matched"
+
+    for name, expected in (
+            ("binding", {"kind": "CapivaraDSMNoDrainReleaseBinding", "schema_version": 1,
+                         **binding, "scope": "root_pinned_release_identity_only",
+                         "live_no_drain_authorized": False}),
+            ("inventory", {"kind": "DSM928OperatorAgentInventory", "schema_version": 1,
+                           **binding, "agent_ids": ids})):
+        value = records[name]
+        if value is None:
+            local_states[name] = "missing"
+        elif value[0] == expected:
+            local_states[name] = "matched"
+        elif (type(value[0].get("transaction_id")) is str
+                and re.fullmatch(r"[0-9a-f]{32}", value[0]["transaction_id"])
+                and value[0]["transaction_id"] != tx):
+            local_states[name] = "other_transaction"
+        else:
+            raise InstalledTransactionBlocked("inspection_local_" + name + "_binding_mismatch")
+
+    witness = records["game_witness"]
+    boot_state = "unobserved"
+    if witness is not None:
+        body = witness[0]
+        snapshot = body.get("snapshot")
+        if (type(snapshot) is not dict or set(snapshot) != {"boot_id", "units"}
+                or type(snapshot["units"]) is not list
+                or type(snapshot["boot_id"]) is not str
+                or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", snapshot["boot_id"])
+                or body != {"kind": "DSM928InstalledGameIdentityWitness", "schema_version": 1,
+                            "transaction_id": tx, "release_sha256": digest, "agent_id": hybrid,
+                            "snapshot": snapshot, "live_no_drain_authorized": False}):
+            raise InstalledTransactionBlocked("inspection_game_witness_binding_mismatch")
+        boot_state = "same_boot" if snapshot["boot_id"] == boot_id else "boot_changed"
+
+    archive = records["archive"]
+    if archive is not None:
+        value = archive[0]
+        if (report_status not in ("verified", "rolled_back", "recovered_rollback")
+                or value.get("kind") != "DSM928ArchivedInstalledHold"
+                or value.get("schema_version") != 1 or value.get("transaction_id") != tx
+                or value.get("outcome") != report_status or value.get("journal_sha256") != report_sha
+                or value.get("live_no_drain_authorized") is not False
+                or type(value.get("evidence")) is not dict):
+            raise InstalledTransactionBlocked("inspection_local_archive_binding_mismatch")
+        clock = {key: scope[key] for key in ("transaction_id", "issued_at", "expires_at")}
+        archived_expected = {
+            "no-drain-maintenance.json": {"kind": "CapivaraDSMNoDrainMaintenanceHold",
+                                          "schema_version": 1, **clock},
+            "no-drain-pending.json": {"kind": "CapivaraDSMNoDrainPendingJournal",
+                                     "schema_version": 1, **clock,
+                                     "state": "prepared_requires_distributed_fence",
+                                     "live_no_drain_authorized": False},
+            "no-drain-release-binding.json": {"kind": "CapivaraDSMNoDrainReleaseBinding",
+                                              "schema_version": 1, **binding,
+                                              "scope": "root_pinned_release_identity_only",
+                                              "live_no_drain_authorized": False},
+            "no-drain-agent-inventory.json": {"kind": "DSM928OperatorAgentInventory",
+                                              "schema_version": 1, **binding, "agent_ids": ids},
+        }
+        if set(value["evidence"]) != set(archived_expected):
+            raise InstalledTransactionBlocked("inspection_local_archive_evidence_incomplete")
+        for name, expected in archived_expected.items():
+            content = json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n"
+            if value["evidence"][name] != {"content": content,
+                                          "sha256": hashlib.sha256(content.encode()).hexdigest()}:
+                raise InstalledTransactionBlocked("inspection_local_archive_evidence_mismatch")
+
+    lease = ("not_yet_valid" if now < scope["issued_at"] else
+             "expired" if now >= scope["expires_at"] else "original_window_open")
+    terminal = report_status in ("verified", "rolled_back", "recovered_rollback")
+    phase = ("terminal_journal_recorded" if terminal else
+             "apply_started" if records["apply"] is not None else
+             "prepared" if records["prepared"] is not None else
+             "partial_prepare" if distributed is not None else "admission_registered")
+    blockers = ["remote_participant_state_not_verified", "retained_fences_not_verified",
+                "product_and_daemon_state_not_verified"]
+    if lease != "original_window_open":
+        blockers.append("original_lease_" + lease)
+    if boot_state != "same_boot":
+        blockers.append("original_boot_" + boot_state)
+    if report_status == "manual_recovery_required":
+        blockers.append("product_manual_recovery_required")
+    if records["apply"] is not None and report_status is None:
+        blockers.append("apply_marker_without_product_journal")
+    for name, state in local_states.items():
+        if state != "matched":
+            blockers.append("local_" + name + "_" + state)
+    if archive is not None and "matched" in local_states.values():
+        blockers.append("local_archive_with_remaining_sentinel")
+    if any(state == "missing" for state in receipt_states.values()):
+        blockers.append("historical_quiescence_receipts_incomplete")
+    if terminal:
+        blockers.append("terminal_release_requires_participant_reconciliation")
+    return {"status": "inspection_only", "transaction_id": tx,
+            "release_sha256": digest, "expected_agent_count": len(ids),
+            "phase": phase, "journal_status": report_status,
+            "historical_quiescence_receipts": receipt_states,
+            "current_remote_quiescence_verified": False,
+            "lease_state": lease, "boot_state": boot_state,
+            "local_pending_state": local_states["pending"],
+            "local_hold_state": local_states["hold"],
+            "local_release_binding_state": local_states["binding"],
+            "local_inventory_state": local_states["inventory"],
+            "local_archive_observed": archive is not None,
+            "local_archive_sha256": archive[1] if archive is not None else None,
+            "blockers": sorted(blockers), "recovery_authorized": False,
+            "live_no_drain_authorized": False, "hold_release_performed": False,
+            "lease_renewed": False, "remote_release_verified": False}
+
+
+def _recovery_readers(tx):
+    """Fixed root paths shared by inspection and archived terminal completion."""
+    if type(tx) is not str or not re.fullmatch(r"[0-9a-f]{32}", tx):
+        raise InstalledTransactionBlocked("invalid_installed_recovery_transaction")
+    _trusted(Path("/run"), directory=True)
+    workspace = STATE / ("transaction-" + tx)
+    _trusted(workspace, directory=True)
+    if stat.S_IMODE(workspace.lstat().st_mode) != 0o700:
+        raise InstalledTransactionBlocked("installed_recovery_workspace_not_private")
+    paths = {
+        "admission": (workspace / "admission.json", 0o600),
+        "report": (workspace / "game-uptime-transaction.json", 0o600),
+        "distributed": (STATE / ("distributed-transaction-" + tx + ".json"), 0o600),
+        "prepared": (STATE / ("distributed-prepared-" + tx + ".json"), 0o600),
+        "apply": (STATE / ("distributed-apply-started-" + tx + ".json"), 0o600),
+        "game_witness": (STATE / ("game-witness-" + tx + ".json"), 0o600),
+        "archive": (STATE / ("released-" + tx + ".json"), 0o600),
+        "pending": (STATE / "no-drain-pending.json", 0o600),
+        "binding": (STATE / "no-drain-release-binding.json", 0o644),
+        "inventory": (STATE / "no-drain-agent-inventory.json", 0o600),
+        "hold": (_INSPECT_HOLD, 0o644),
+    }
+    def read_all():
+        records = {name: _read_inspection_json(path, mode=mode)
+                   for name, (path, mode) in paths.items()}
+        if records["admission"] is None:
+            raise InstalledTransactionBlocked("immutable_admission_evidence_missing")
+        manifest = records["admission"][0]
+        _validate_admission_evidence(manifest, tx)
+        hybrid = manifest["local_hybrid_agent_id"]
+        records["quiescence_receipts"] = {
+            agent: _read_inspection_json(
+                STATE / (("distributed-local-ack-" + tx + ".json") if agent == hybrid
+                         else ("distributed-ack-" + tx + "-" + agent + ".json")))
+            for agent in manifest["scope"]["expected_agent_ids"]}
+        return records
+    def read_boot():
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", boot):
+            raise InstalledTransactionBlocked("inspection_current_boot_unverified")
+        return boot
+    return paths, read_all, read_boot
+
+
+def inspect_recovery(tx, *, distributed=False):
+    """Read historical facts after expiry/reboot; never acquire or release a fence."""
+    _require_trusted_snapshot_code()
+    _, read_all, read_boot = _recovery_readers(tx)
+    boot, records = read_boot(), read_all()
+    result = _classify_recovery_evidence(tx, records, now=int(time.time()), boot_id=boot)
+    if distributed:
+        manifest = records["admission"][0]
+        scope = manifest["scope"]
+        decision = None
+        if result["journal_status"] in ("verified", "rolled_back", "recovered_rollback"):
+            decision = {"outcome": result["journal_status"],
+                        "journal_sha256": records["report"][1]}
+        with _installed_runtime_imports():
+            from game_uptime_ssh_transport import inspect_ssh_agent_recovery
+            if decision is not None:
+                from game_uptime_hold_coordinator import _installed_confirmation, _recovery_bytes
+                confirmation = _installed_confirmation(scope, manifest["local_hybrid_agent_id"],
+                                                        scope["expected_agent_ids"], **decision)
+                result["expected_terminal_confirmation_sha256"] = hashlib.sha256(
+                    _recovery_bytes(confirmation)).hexdigest()
+            observations = inspect_ssh_agent_recovery(
+                scope=scope, local_hybrid_agent_id=manifest["local_hybrid_agent_id"], decision=decision)
+        expected = set(scope["expected_agent_ids"]) - {manifest["local_hybrid_agent_id"]}
+        if set(observations) != expected:
+            raise InstalledTransactionBlocked("inspection_remote_inventory_incomplete")
+        result["remote_terminal_observations"] = observations
+        if any(value["state"] == "blocked_or_unreachable" for value in observations.values()):
+            result["blockers"].append("remote_terminal_inspection_incomplete")
+        if any(value["state"] == "archive_matched_sentinels_remaining" for value in observations.values()):
+            result["blockers"].append("remote_partial_release_observed")
+        if any(value["state"] == "sentinel_conflict" for value in observations.values()):
+            result["blockers"].append("remote_sentinel_conflict")
+        result["blockers"].sort()
+        # These are sequential observations, not a distributed retained fence.
+        # They never remove the original recovery blockers or authorize release.
+    if read_all() != records or read_boot() != boot:
+        raise InstalledTransactionBlocked("inspection_evidence_changed_during_observation")
+    return result
+
+
+_CONTROLLER_ARCHIVED_RELEASE_ORDER = ("hold", "binding", "inventory", "pending")
+
+
+def _review_archived_controller_release(tx, archive_sha256, records, *, now, boot_id):
+    """Only finish the original Controller archive; absence never means success."""
+    result = _classify_recovery_evidence(tx, records, now=now, boot_id=boot_id)
+    archive = records["archive"]
+    if (type(archive_sha256) is not str or not re.fullmatch(r"[0-9a-f]{64}", archive_sha256)
+            or archive is None or archive[1] != archive_sha256
+            or result["lease_state"] != "expired"
+            or result["phase"] != "terminal_journal_recorded"
+            or records["distributed"] is None or records["prepared"] is None
+            or records["game_witness"] is None
+            or any(v != "historical_match" for v in result["historical_quiescence_receipts"].values())):
+        raise InstalledTransactionBlocked("reviewed_archived_controller_terminal_evidence_required")
+    body = archive[0]
+    if set(body) != {"kind", "schema_version", "transaction_id", "outcome",
+                     "journal_sha256", "evidence", "live_no_drain_authorized"} or type(body["schema_version"]) is not int:
+        raise InstalledTransactionBlocked("archived_controller_archive_shape_invalid")
+    names = {"hold": "local_hold_state", "binding": "local_release_binding_state",
+             "inventory": "local_inventory_state", "pending": "local_pending_state"}
+    states = [result[names[name]] for name in _CONTROLLER_ARCHIVED_RELEASE_ORDER]
+    if any(state not in ("matched", "missing") for state in states):
+        raise InstalledTransactionBlocked("archived_controller_sentinel_conflict")
+    remaining = [state == "matched" for state in states]
+    if remaining != sorted(remaining):
+        raise InstalledTransactionBlocked("archived_controller_release_order_conflict")
+    # Require exact canonical equality, not Python's bool/int-equivalent dict comparison.
+    filenames = {"hold": "no-drain-maintenance.json", "binding": "no-drain-release-binding.json",
+                 "inventory": "no-drain-agent-inventory.json", "pending": "no-drain-pending.json"}
+    for name, present in zip(_CONTROLLER_ARCHIVED_RELEASE_ORDER, remaining):
+        if present:
+            raw = (json.dumps(records[name][0], sort_keys=True, separators=(",", ":")) + "\n").encode()
+            if (body["evidence"][filenames[name]] != {"content": raw.decode(), "sha256": hashlib.sha256(raw).hexdigest()}
+                    or records[name][1] != hashlib.sha256(raw).hexdigest()):
+                raise InstalledTransactionBlocked("archived_controller_sentinel_digest_mismatch")
+    return remaining
+
+
+def _require_archived_remote_completion(observations, ids, hybrid):
+    expected = set(ids) - {hybrid}
+    if type(observations) is not dict or set(observations) != expected:
+        raise InstalledTransactionBlocked("archived_controller_remote_inventory_incomplete")
+    for value in observations.values():
+        if (type(value) is not dict or value.get("state") != "archive_matched_sentinels_absent"
+                or any(value.get(k) is not True for k in ("terminal_matched", "confirmation_matched", "archive_matched"))
+                or type(value.get("sentinels")) is not dict
+                or set(value["sentinels"]) != {"no-drain-maintenance.json", "no-drain-pending.json",
+                                                "no-drain-release-binding.json", "no-drain-agent-inventory.json"}
+                or any(v != "missing" for v in value["sentinels"].values())):
+            raise InstalledTransactionBlocked("archived_controller_remote_completion_unverified")
+
+
+def _complete_archived_controller_release(tx, archive_sha256, *, read, remove, checkpoint, remote_check,
+                                          now, boot_id):
+    original = read()
+    remaining = _review_archived_controller_release(tx, archive_sha256, original, now=now(), boot_id=boot_id)
+    expected = dict(original)
+    checkpoint()
+    remote_check()
+    removed = []
+    for name, present in zip(_CONTROLLER_ARCHIVED_RELEASE_ORDER, remaining):
+        if not present:
+            continue
+        if name == "pending":
+            # Fresh authenticated observations before the persistent barrier is cleared.
+            remote_check()
+        checkpoint()
+        if read() != expected:
+            raise InstalledTransactionBlocked("archived_controller_evidence_changed")
+        remove(name, expected[name])
+        expected[name] = None
+        removed.append(name)
+    checkpoint()
+    if read() != expected:
+        raise InstalledTransactionBlocked("archived_controller_evidence_changed")
+    return {"status": "archived_controller_release_completed" if removed else "archived_controller_release_already_complete",
+            "transaction_id": tx, "removed_sentinels": removed,
+            "lease_renewed": False, "product_changed": False,
+            "original_game_uptime_verified": False, "global_release_verified": False,
+            "live_no_drain_authorized": False}
+
+
+def finalize_archived_controller_recovery(tx, archive_sha256):
+    """Root-only completion of already-archived local terminal cleanup."""
+    _require_trusted_snapshot_code()
+    paths, read_all, read_boot = _recovery_readers(tx)
+    boot, initial = read_boot(), read_all()
+    _review_archived_controller_release(tx, archive_sha256, initial, now=int(time.time()), boot_id=boot)
+    manifest = initial["admission"][0]
+    scope, hybrid = manifest["scope"], manifest["local_hybrid_agent_id"]
+    uid = manifest["product_identity"][0]
+    decision = {"outcome": initial["report"][0]["status"], "journal_sha256": initial["report"][1]}
+    # Retain the original daemon witness and restart evidence as historical
+    # records; the original PIDs need not (and after reboot cannot) match.
+    witness_paths = {"daemon": STATE / ("daemon-witness-" + tx + ".json")}
+    for n in (1, 2):
+        witness_paths["restart-" + str(n)] = STATE / ("daemon-restart-" + tx + "-" + str(n) + ".json")
+        witness_paths["intent-" + str(n)] = STATE / ("daemon-restart-intent-" + tx + "-" + str(n) + ".json")
+    def read_witnesses():
+        return {name: _read_inspection_json(path) for name, path in witness_paths.items()}
+    with _installed_runtime_imports():
+        lease = _load("game-uptime-local-scope-lease.py")
+        from game_uptime_hold_coordinator import _check_installed_systemd_work, _installed_game_snapshot
+        from game_uptime_ssh_transport import inspect_ssh_agent_recovery
+        with lease.retain_archived_controller_locks(uid) as lock_checkpoint:
+            if read_all() != initial or read_boot() != boot:
+                raise InstalledTransactionBlocked("archived_controller_evidence_changed")
+            witnesses = read_witnesses()
+            daemon = witnesses["daemon"]
+            expected_scope = {**scope, "local_hybrid_agent_id": hybrid, "controller_uid": uid}
+            if daemon is None:
+                raise InstalledTransactionBlocked("archived_controller_daemon_witness_missing")
+            inventory_digest = daemon[0].get("inventory_sha256")
+            expected = {"kind": "DSM928InstalledDaemonInventoryWitness", "schema_version": 1,
+                        **expected_scope, "inventory_sha256": inventory_digest, "live_no_drain_authorized": False}
+            if (daemon[0] != expected or type(inventory_digest) is not str
+                    or not re.fullmatch(r"[0-9a-f]{64}", inventory_digest)):
+                raise InstalledTransactionBlocked("archived_controller_daemon_witness_invalid")
+            previous_digest = daemon[1]
+            gap = False
+            count = 0
+            for n in (1, 2):
+                receipt, intent = witnesses["restart-" + str(n)], witnesses["intent-" + str(n)]
+                if receipt is None and intent is None:
+                    gap = True
+                    continue
+                if gap or receipt is None or intent is None:
+                    raise InstalledTransactionBlocked("archived_controller_restart_evidence_incomplete")
+                after = receipt[0].get("after_inventory_sha256")
+                expected = {"kind": "DSM928DaemonRestartTransitionWitness", "schema_version": 1,
+                            "transaction_id": tx, "release_sha256": scope["release_sha256"], "sequence": n,
+                            "previous_sha256": previous_digest, "before_inventory_sha256": inventory_digest,
+                            "after_inventory_sha256": after, "live_no_drain_authorized": False}
+                expected_intent = {"kind": "DSM928DaemonRestartIntent", "schema_version": 1,
+                                   "transaction_id": tx, "release_sha256": scope["release_sha256"], "sequence": n,
+                                   "before_inventory_sha256": inventory_digest, "live_no_drain_authorized": False}
+                if (receipt[0] != expected or intent[0] != expected_intent
+                        or type(after) is not str or not re.fullmatch(r"[0-9a-f]{64}", after) or after == inventory_digest):
+                    raise InstalledTransactionBlocked("archived_controller_restart_evidence_invalid")
+                previous_digest, inventory_digest = receipt[1], after
+                count += 1
+            product_mode = initial["report"][0].get("recovery_mode", "product_transaction")
+            _verify_terminal_restart({"restart_receipt_count": lambda: count},
+                manifest["restart_required"] and product_mode == "product_transaction", decision["outcome"])
+
+            review = _load("game-uptime-operational-release-review.py")
+            plan = _load("game-uptime-plan.py")
+            baseline = STATE / "installed-baseline"
+            def verify_product():
+                if product_mode == "product_transaction":
+                    product_journal = _read_inspection_json(
+                        STATE / ("transaction-" + tx) / "dsm928-product-files.json",
+                        maximum=48 * 1024 * 1024)
+                    if (product_journal is None
+                            or product_journal[1] != initial["report"][0]["product_file_journal_sha256"]
+                            or product_journal[0].get("kind") != "DSM928ProductFileTransaction"
+                            or product_journal[0].get("transaction_id") != tx
+                            or product_journal[0].get("release_sha256") != scope["release_sha256"]
+                            or product_journal[0].get("product_identity") != manifest["product_identity"]
+                            or product_journal[0].get("installed_execution") is not True
+                            or product_journal[0].get("live_no_drain_authorized") is not False):
+                        raise InstalledTransactionBlocked("archived_controller_product_journal_unverified")
+                proof = review.verify_installed_baseline()
+                if (proof.get("artifact_origin_verified") is not True
+                        or proof.get("target_tree_bound_to_signed_tar") is not True
+                        or (decision["outcome"] == "verified"
+                            and proof.get("verified_archive_sha256") != scope["release_sha256"])):
+                    raise InstalledTransactionBlocked("archived_controller_signed_baseline_mismatch")
+                signed = plan._inventory(baseline / "payload")
+                overrides = plan._reviewed_local_overlays(baseline)
+                actual = plan._inventory(INSTALLED, signed_paths=set(signed))
+                plan._reconcile_signed_baseline(INSTALLED, actual, signed, signed, overrides)
+                return proof
+            proof = verify_product()
+            def inventory():
+                # No old expired cutoff: assess current queues with the normal forward margin.
+                return lease._read_installed_controller_agents(scope["expected_agent_ids"], hybrid, expected_uid=uid)
+            current = inventory()
+            games = _installed_game_snapshot()
+            def checkpoint():
+                lock_checkpoint()
+                if read_boot() != boot or read_witnesses() != witnesses:
+                    raise InstalledTransactionBlocked("archived_controller_witness_changed")
+                lease._check_controller_topology_settled()
+                _check_installed_systemd_work()
+                if manifest["restart_required"] and product_mode == "product_transaction":
+                    _verify_live_cache_policy()
+                if (inventory() != current or _installed_game_snapshot() != games
+                        or lease.observe_managed_mutator_coverage(baseline=baseline / "payload")):
+                    raise InstalledTransactionBlocked("archived_controller_current_state_unverified")
+            def remote_check():
+                # Historical Controller archive is durable proof of the original
+                # all-agent release. Fresh SSH observations are an additional
+                # fail-closed gate, not a new global fence or lease.
+                lock_checkpoint()
+                observations = inspect_ssh_agent_recovery(scope=scope, local_hybrid_agent_id=hybrid, decision=decision)
+                _require_archived_remote_completion(observations, scope["expected_agent_ids"], hybrid)
+                if verify_product() != proof:
+                    raise InstalledTransactionBlocked("archived_controller_signed_baseline_changed")
+            def identity(path):
+                info = path.lstat()
+                return (info.st_dev, info.st_ino, info.st_uid, info.st_gid, info.st_mode,
+                        info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            def remove(name, expected):
+                if name not in _CONTROLLER_ARCHIVED_RELEASE_ORDER:
+                    raise InstalledTransactionBlocked("archived_controller_unexpected_path")
+                path, mode = paths[name]
+                before = identity(path)
+                if _read_inspection_json(path, mode=mode) != expected:
+                    raise InstalledTransactionBlocked("archived_controller_sentinel_changed")
+                folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    found = os.stat(path.name, dir_fd=folder, follow_symlinks=False)
+                    named = (found.st_dev, found.st_ino, found.st_uid, found.st_gid, found.st_mode,
+                             found.st_nlink, found.st_size, found.st_mtime_ns, found.st_ctime_ns)
+                    if named != before or identity(path) != before:
+                        raise InstalledTransactionBlocked("archived_controller_sentinel_changed")
+                    os.unlink(path.name, dir_fd=folder)
+                    os.fsync(folder)
+                finally:
+                    os.close(folder)
+            checkpoint()
+            if read_all() != initial:
+                raise InstalledTransactionBlocked("archived_controller_evidence_changed")
+            return _complete_archived_controller_release(tx, archive_sha256, read=read_all, remove=remove,
+                checkpoint=checkpoint, remote_check=remote_check, now=lambda: int(time.time()), boot_id=boot)
+
+
 def main():
     try:
-        if len(sys.argv) == 3 and sys.argv[1] == "--recover":
+        if len(sys.argv) == 3 and sys.argv[1] in ("--inspect-recovery", "--inspect-distributed-recovery"):
+            result = inspect_recovery(sys.argv[2], distributed=sys.argv[1] == "--inspect-distributed-recovery")
+        elif len(sys.argv) == 4 and sys.argv[1] == "--finalize-archived-controller-recovery":
+            result = finalize_archived_controller_recovery(sys.argv[2], sys.argv[3])
+        elif len(sys.argv) == 3 and sys.argv[1] == "--recover":
             result = recover(sys.argv[2])
         elif sys.argv[1:] == ["--provision-operational-inputs"]:
             result = provision_operational_inputs()
@@ -1008,8 +1628,9 @@ def main():
         else:
             raise InstalledTransactionBlocked("exactly_one_reviewed_payload_or_recovery_id_required")
         print(json.dumps(result, sort_keys=True))
-        return 0 if result["status"] in ("verified", "provisioned", "baseline_reconciled") else 2
-    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+        return 0 if result["status"] in ("verified", "provisioned", "baseline_reconciled",
+            "archived_controller_release_completed", "archived_controller_release_already_complete") else 2
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         print(json.dumps({"status": "blocked", "reason": str(exc)[:1000],
                           "ordinary_draining_fallback": False}, sort_keys=True))
         return 2

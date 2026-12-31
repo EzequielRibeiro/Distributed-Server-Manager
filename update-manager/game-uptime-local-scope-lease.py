@@ -346,6 +346,49 @@ def _acquire_controller_locks(ordered, acquired, *, deadline):
 
 
 @contextmanager
+def retain_archived_controller_locks(expected_uid):
+    """Retain existing Controller/Worker/Hybrid locks, without lease admission."""
+    if os.geteuid() != 0 or type(expected_uid) is not int or expected_uid <= 0:
+        raise LocalScopeLeaseBlocked("root_archived_controller_locks_required")
+    runtime = _runtime_dir(True)
+    if str(runtime) not in sys.path:
+        raise LocalScopeLeaseBlocked("audited_snapshot_import_path_required")
+    from game_uptime_privileged_flock import UPDATE_ADMISSION_LOCK, exclusive_update_admission
+    for folder in (CONTROLLER_LOCK.parent, WORKER_LOCK_DIR, PENDING_PATH.parent):
+        _directory_chain(folder, fixture_root=None, owner=0)
+    expected_files = {name + ".lock" for name in WORKERS}
+    ordered = ((CONTROLLER_ADMISSION_LOCK, expected_uid), (CONTROLLER_LOCK, expected_uid),
+               *((WORKER_LOCK_DIR / (name + ".lock"), expected_uid) for name in WORKERS))
+    acquired = []
+    admission_pin = _evidence_identity(UPDATE_ADMISSION_LOCK)
+    with ExitStack() as stack:
+        stack.enter_context(exclusive_update_admission(provision=False))
+        try:
+            if {path.name for path in WORKER_LOCK_DIR.iterdir()} != expected_files:
+                raise LocalScopeLeaseBlocked("worker_lock_inventory_incomplete_or_unexpected")
+            _acquire_controller_locks(ordered, acquired, deadline=None)
+            agent_checkpoint = _retain_agent_operations(stack, CONTROLLER_LOCK.parent, owner=0, installed=True)
+            def checkpoint():
+                if (_evidence_identity(UPDATE_ADMISSION_LOCK) != admission_pin
+                        or {path.name for path in WORKER_LOCK_DIR.iterdir()} != expected_files):
+                    raise LocalScopeLeaseBlocked("archived_controller_lock_inventory_changed")
+                for (path, uid), fd in zip(ordered, acquired):
+                    named, held = path.lstat(), os.fstat(fd)
+                    if ((named.st_dev, named.st_ino) != (held.st_dev, held.st_ino)
+                            or not stat.S_ISREG(named.st_mode) or named.st_uid != uid
+                            or named.st_nlink != 1 or named.st_size != 0
+                            or stat.S_IMODE(named.st_mode) != 0o600):
+                        raise LocalScopeLeaseBlocked("retained_lock_identity_changed")
+                agent_checkpoint()
+            checkpoint()
+            yield checkpoint
+        finally:
+            # The admission mutex remains held until the entire stack exits.
+            while acquired:
+                os.close(acquired.pop())
+
+
+@contextmanager
 def retain_local_scopes(*, transaction_id: str, release_sha256: str,
                         expected_controller_uid: int,
                         expected_worker_uid: int,

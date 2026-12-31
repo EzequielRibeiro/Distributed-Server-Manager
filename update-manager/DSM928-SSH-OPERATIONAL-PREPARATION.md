@@ -415,3 +415,194 @@ Registre o estado terminal, os recibos distribuídos, os hashes finais, a
 liberação dos marcadores e a comparação dos processos de jogo nos dois
 hosts. A CI valida o código em ambiente descartável. O aceite distribuído
 depende dessa evidência das réplicas.
+
+## #1162 — diagnóstico histórico de uma transação interrompida
+
+Após a futura instalação autorizada do snapshot que contém este diagnóstico,
+o operador pode apontar ao ID original da transação (32 hexadecimais):
+
+```bash
+owner=/usr/local/libexec/capivara-dsm-928-updater/update-manager
+python3 -I -S -B "$owner/game-uptime-installed-transaction.py" --inspect-recovery <id>
+```
+
+A inspeção é somente leitura; funciona mesmo quando a janela original
+expirou ou o boot do Controller mudou, sem exigir que o payload revisado
+ainda exista. Compara admissão, manifesto de participantes, marcadores de
+fase, journal de produto, evidência de boot, sentinelas e arquivo terminal
+local quando presentes. Retorna `inspection_only` (código 2 deliberado),
+incluindo bloqueios, sem publicar autorização. A leitura não constitui
+snapshot distribuído atômico, não verifica o estado atual dos produtos,
+daemons, jogos nem dos participantes remotos e não prova que os holds
+foram liberados. Arquivo terminal local não substitui recibos remotos.
+
+O campo `historical_quiescence_receipts` correlaciona o ACK local e os ACKs
+remotos gravados pelo Controller com o inventário imutável de admissão,
+ID de transação, digest da release, janela original e hash do ACK interno.
+`historical_match` significa somente correspondência histórica; `missing`
+indica ausência de recibo. Divergência de conteúdo bloqueia a inspeção.
+`current_remote_quiescence_verified` permanece falso, mesmo se todos os
+recibos históricos coincidirem. O protocolo de sessão só persiste novos
+ACKs recebidos após validar a resposta integral da sessão; recibos antigos
+não demonstram que essa validação foi concluída.
+
+Não usar como aprovação de `--recover`, não renovar lease, não executar
+novo PREPARE/APPLY, não recriar o marcador de /run e não excluir sentinelas.
+O fluxo de recuperação executável continua aceitando exclusivamente a
+janela original válida e suas proteções preexistentes. A reconciliação
+operacional **mutável** após expiração/reboot permanece bloqueada de forma geral.
+As continuações implementadas a seguir concluem somente liberações já
+confirmadas e arquivadas, standalone ou Controller/Hybrid. A recuperação
+de produto/decisão não terminal e a criação de novo arquivo após expiração
+permanecem bloqueadas.
+
+Para inspecionar também os recibos terminais dos Agents standalone, usando
+o inventário imutável, as identidades SSH pinadas e o comando autorizado
+já existente:
+
+```bash
+python3 -I -S -B "$owner/game-uptime-installed-transaction.py" --inspect-distributed-recovery <id>
+```
+
+A consulta exige o snapshot atualizado e compatível em todos os hosts.
+Utiliza challenge independente por sessão, não requer lease válido e não
+abre PREPARE, RECOVER ou RELEASE. Compara a decisão terminal do Controller
+com terminal, confirmação global, arquivo e sentinelas no Agent. Um Agent
+inacessível ou incompatível aparece como `blocked_or_unreachable`; não é
+excluído do inventário. `archive_matched_sentinels_remaining` evidencia
+uma liberação incompleta, e `archive_matched_sentinels_absent` indica somente
+a correspondência dos artefatos e ausência observada das sentinelas.
+Nenhum estado comprova fencing atual, integridade do produto, PIDs,
+liberação global ou autorização de recuperação. Não usa a consulta para
+limpar sentinelas, reemitir decisões ou renovar o lease.
+
+
+### Continuação local de liberação já arquivada (standalone, após expiração)
+
+O operador root deve obter a inspeção distribuída do Controller e revisar
+o campo `expected_terminal_confirmation_sha256` para a decisão original.
+Não é uma autorização automática. O novo comando é local ao Agent standalone,
+não disponível na sessão SSH remota `--serve`, e não deve ser utilizado em
+produção sem homologação e autorização operacional independente:
+
+```bash
+python3 -I -S -B -X pycache_prefix=/dev/null /usr/local/libexec/capivara-dsm-928-agent/game_uptime_ssh_transport.py --finalize-archived-recovery <id> <confirmation-sha256>
+```
+
+Só aceita lease expirado, identidade local pinada, decisão/confirmação/arquivo
+íntegros e exatamente correspondentes à transação, inventário e digest
+revisados, além dos ACK e testemunhos originais. Exige a disponibilidade dos
+três locks **já provisionados** (admissão de update, finalização Agent e helpers)
+e verifica inventário de trabalhos systemd/cron e identidade atual dos jogos
+e daemon enquanto os retém. Não provisiona locks, não recria a sentinela
+volátil e não altera a janela de lease. Os testemunhos originais permanecem
+intactos; após reboot, a identidade atual jamais comprova continuidade dos PIDs
+originais.
+
+Apenas continua a ordem original de remoção, com fsync do diretório a cada
+passo: marcador volátil, binding, inventário, sentinela pendente por último.
+Uma ordem impossível, arquivo ausente, conflito ou evidência alterada bloqueia.
+Uma interrupção pode ser retomada com o mesmo ID e digest; se nada resta,
+o resultado é `archived_release_already_complete` sem novas exclusões.
+A decisão, confirmação, arquivo terminal e testemunhos não são apagados.
+Falha após uma exclusão não recria sentinelas; reexecute somente após revisão
+dos recibos e nova inspeção. Não autoriza atualizar ou reiniciar jogos,
+recuperar produto, liberar Controller/Hybrid, criar decisão, liberar Agent
+sem arquivo terminal, ou declarar liberação global. O fluxo normal de
+recuperação e as proteções de produção continuam inalterados.
+
+
+#### Homologação automatizada isolada
+
+O ensaio opt-in `tests/update_game_uptime_archived_release_rehearsal_test.py`
+executa a rotina instalada de finalização em um chroot privado e temporário;
+mantém as implementações reais de flock, validação de arquivos de root,
+unlink e fsync. Exercita bloqueio independente dos três locks, finalização
+após perda do marcador volátil, integridade de binding, permissão e symlink,
+lock ausente sem provisionamento, e interrupção abrupta após cada fsync com
+retomada e idempotência. Os registros terminais e os inodes dos locks intactos
+são conferidos. As observações de systemd/daemon/jogos são simuladas, sem
+inspecionar serviços do host; isso não constitui prova de uptime de jogos
+ou homologação SSH em hosts reais.
+
+O workflow de diagnóstico executa o ensaio no runner descartável. Em um
+laboratório Linux com user namespaces habilitados, também pode ser executado
+sem elevar privilégios no host:
+
+```bash
+CAPIVARA_DSM928_ARCHIVED_RELEASE_E2E=1 unshare -Ur python3 -B tests/update_game_uptime_archived_release_rehearsal_test.py
+```
+
+
+### Continuação local de liberação já arquivada (Controller/Hybrid)
+
+O root do Controller deve revisar a inspeção distribuída e utilizar o
+`local_archive_sha256` original (não o digest de confirmação do standalone).
+Não é uma autorização automática:
+
+```bash
+python3 -I -S -B -X pycache_prefix=/dev/null "$owner/game-uptime-installed-transaction.py" --finalize-archived-controller-recovery <id> <local-archive-sha256>
+```
+
+O novo caminho não usa `--recover`, não cria arquivo terminal e não modifica
+o produto. Exige lease expirado, admissão e journal terminais íntegros,
+arquivo local exato, ACKs históricos completos e testemunhos originais,
+incluindo sequência válida de intent/receipt de restart quando aplicável.
+Retém os locks preexistentes de admissão do updater, admissão HTTP, HTTP,
+nove Workers e as duas famílias Hybrid. Não provisiona locks. Verifica
+identidade corrente dos processos, inventário PostgreSQL e filas,
+topologia, cobertura dos callers gerenciados, systemd/cron, política de
+cache quando aplicável, digest do journal de produto e reconciliação com
+baseline assinado (para outcome verified, também exige o digest da release).
+O testemunho dos PIDs antigos não é substituído.
+
+Todos os Agents standalone do inventário original precisam responder via
+SSH pinado com terminal, confirmação e arquivo exatos e sentinelas ausentes.
+A consulta é repetida antes de remover a sentinela persistente; falha ou
+conflito mantém o bloqueio. Essa confirmação é uma observação sequencial
+adicional, não fencing remoto simultâneo nem renovação de lease.
+Conclui apenas a sequência de liberação já iniciada, fsync a cada remoção,
+pending sempre por último. Uma reexecução com o mesmo digest não remove
+novamente sentinelas já ausentes. Se falhar após uma remoção, não recria
+sentinelas nem modifica evidência terminal. Sem arquivo local anterior,
+sem confirmação remota completa, com outro transaction ID ou com drift do
+produto, não permite mutação. Não autoriza implantação ou alterações em
+produção; homologação operacional equivalente permanece obrigatória.
+
+
+#### Homologação Controller/Hybrid em chroot
+
+O mesmo ensaio opt-in valida o owner do Controller em diretório privado com
+os 14 flocks reais (admissão updater, dois HTTP, nove Workers, dois Hybrid),
+contidos independentemente, e interrupção abrupta após cada fsync. Verifica
+lock/inode e evidências imutáveis, reconciliação real dos bytes do baseline
+de fixture, journal original, e preservação de pending quando o Agent
+deixa de responder na última checagem. A prova de assinatura, PostgreSQL,
+systemd e consultas SSH são injetadas; não atesta esses serviços em hosts
+reais. No runner descartável, os locks do Controller têm UID/GID distintos
+reais. Para reproduzir localmente em user namespace de um único UID, onde
+chown para uma segunda identidade não é permitido, o ensaio pode simular
+somente os metadados de dono dos inodes de lock explicitamente identificados:
+
+```bash
+CAPIVARA_DSM928_ARCHIVED_RELEASE_E2E=1 CAPIVARA_DSM928_MAPPED_ROOT_FIXTURE=1 unshare -Ur python3 -B tests/update_game_uptime_archived_release_rehearsal_test.py
+```
+
+Essa opção é restrita ao ensaio, exige mapeamento unitário, não é habilitada
+pela CI e não modifica o código de produção. A homologação distribuída consolida Controller/Hybrid e dois Agents
+standalone, cada um com arquivos, locks e processo em chroot independente.
+O protocolo real de inspeção (inventário e pins de fixture, identidade,
+challenge, escopo, decisão e resposta correlacionada) trafega por sockets
+duplex independentes; somente o estabelecimento SSH é substituído. O ensaio
+simula perda do marcador volátil de reboot, interrupções abruptas após
+fsync, indisponibilidade de participante antes da primeira verificação e
+antes da remoção de pending, e retomada idempotente. Verifica preservação
+das evidências e dos inodes de lock nos três participantes. Nenhum lease
+é renovado, nenhum produto é alterado e nenhuma capacidade de no-drain
+é autorizada.
+
+Limites: não executa autenticação SSH real, reboot do SO, assinatura
+criptográfica real, nem serviços PostgreSQL/systemd reais. A recuperação
+aqui exige arquivo terminal preexistente e não cobre recuperação de
+transações não terminais ou atualização de Agents. Não é autorização de
+produção; a #1096 permanece HOLD.

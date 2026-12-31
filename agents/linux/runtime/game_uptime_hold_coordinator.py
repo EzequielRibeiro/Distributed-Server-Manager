@@ -1129,6 +1129,345 @@ def _retained_session_deadline(scope, clock, *, monotonic=None):
     return deadline
 
 
+def _recovery_record(path, mode):
+    """Read exact root-owned historical evidence without creating anything."""
+    from game_uptime_ssh_transport import _root_file
+    # Check ancestors even if the volatile /run directory disappeared.
+    for parent in reversed(path.parents):
+        try:
+            info = parent.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise HoldPreparationBlocked("recovery_evidence_directory_untrusted")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_IMODE(info.st_mode) != mode:
+        raise HoldPreparationBlocked("recovery_evidence_mode_invalid")
+    raw = _root_file(path, 32768, private=mode == 0o600)
+    value = json.loads(raw)
+    if type(value) is not dict or raw != _recovery_bytes(value):
+        raise HoldPreparationBlocked("recovery_evidence_not_canonical")
+    return value
+
+
+def _recovery_bytes(value):
+    return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+def _recovery_expected_sentinels(scope):
+    clock = {key: scope[key] for key in ("transaction_id", "issued_at", "expires_at")}
+    binding = {**clock, "release_sha256": scope["release_sha256"]}
+    return {
+        "no-drain-maintenance.json": {"kind": "CapivaraDSMNoDrainMaintenanceHold",
+                                      "schema_version": 1, **clock},
+        "no-drain-pending.json": {"kind": "CapivaraDSMNoDrainPendingJournal",
+                                 "schema_version": 1, **clock,
+                                 "state": "prepared_requires_distributed_fence",
+                                 "live_no_drain_authorized": False},
+        "no-drain-release-binding.json": {"kind": "CapivaraDSMNoDrainReleaseBinding",
+                                          "schema_version": 1, **binding,
+                                          "scope": "root_pinned_release_identity_only",
+                                          "live_no_drain_authorized": False},
+        "no-drain-agent-inventory.json": {"kind": "DSM928OperatorAgentInventory",
+                                          "schema_version": 1, **binding,
+                                          "agent_ids": scope["expected_agent_ids"]},
+    }
+
+
+def _classify_standalone_recovery(scope, agent_id, hybrid, decision, records):
+    """Historical terminal reconciliation; unverifiable evidence never permits release."""
+    sentinels = _recovery_expected_sentinels(scope)
+    states = {}
+    for name, expected in sentinels.items():
+        body = records[name]
+        if body is None:
+            states[name] = "missing"
+        elif _recovery_bytes(body) == _recovery_bytes(expected):
+            states[name] = "matched"
+        else:
+            # Never treat a foreign current transaction or malformed file as absent.
+            states[name] = "conflict"
+    terminal, confirmation, archive = (records[name] for name in ("terminal", "confirmation", "archive"))
+    if terminal is not None:
+        if decision is None or _recovery_bytes(terminal) != _recovery_bytes(
+                _agent_terminal_payload(scope, agent_id, decision)):
+            raise HoldPreparationBlocked("recovery_terminal_decision_conflict")
+    if confirmation is not None:
+        if terminal is None or _recovery_bytes(confirmation) != _recovery_bytes(
+                _installed_confirmation(scope, hybrid, scope["expected_agent_ids"], **decision)):
+            raise HoldPreparationBlocked("recovery_terminal_confirmation_conflict")
+    if archive is not None:
+        if confirmation is None:
+            raise HoldPreparationBlocked("recovery_archive_without_confirmation")
+        evidence = {}
+        for name, expected in sentinels.items():
+            raw = _recovery_bytes(expected)
+            evidence[name] = {"content": raw.decode(), "sha256": hashlib.sha256(raw).hexdigest()}
+        expected = {"kind": "DSM928ArchivedInstalledHold", "schema_version": 1,
+                    "transaction_id": scope["transaction_id"], **decision,
+                    "confirmation_sha256": hashlib.sha256(_recovery_bytes(confirmation)).hexdigest(),
+                    "evidence": evidence, "live_no_drain_authorized": False}
+        if _recovery_bytes(archive) != _recovery_bytes(expected):
+            raise HoldPreparationBlocked("recovery_archive_binding_conflict")
+    if "conflict" in states.values():
+        status = "sentinel_conflict"
+    elif archive is not None:
+        status = ("archive_matched_sentinels_absent" if all(v == "missing" for v in states.values())
+                  else "archive_matched_sentinels_remaining")
+    elif confirmation is not None:
+        status = "terminal_confirmation_without_archive"
+    elif terminal is not None:
+        status = "terminal_recorded_without_confirmation"
+    elif all(v == "missing" for v in states.values()):
+        status = "no_matching_evidence"
+    else:
+        status = "sentinels_without_terminal"
+    return {"state": status, "sentinels": states,
+            "terminal_matched": terminal is not None, "confirmation_matched": confirmation is not None,
+            "archive_matched": archive is not None}
+
+
+def _standalone_recovery_paths(tx):
+    if type(tx) is not str or not _ID.fullmatch(tx):
+        raise HoldPreparationBlocked("invalid_recovery_transaction")
+    state = PENDING_PATH.parent
+    return {
+        "no-drain-maintenance.json": (HOLD_PATH, 0o644),
+        "no-drain-pending.json": (PENDING_PATH, 0o600),
+        "no-drain-release-binding.json": (state / "no-drain-release-binding.json", 0o644),
+        "no-drain-agent-inventory.json": (state / "no-drain-agent-inventory.json", 0o600),
+        "terminal": (state / ("terminal-" + tx + ".json"), 0o600),
+        "confirmation": (state / ("terminal-confirmation-" + tx + ".json"), 0o600),
+        "archive": (state / ("released-" + tx + ".json"), 0o600),
+    }
+
+
+def _inspect_standalone_recovery(scope, agent_id, hybrid, decision):
+    if os.geteuid() != 0:
+        raise HoldPreparationBlocked("root_recovery_inspection_required")
+    paths = _standalone_recovery_paths(scope["transaction_id"])
+    def read():
+        return {name: _recovery_record(path, mode) for name, (path, mode) in paths.items()}
+    records = read()
+    result = _classify_standalone_recovery(scope, agent_id, hybrid, decision, records)
+    if _recovery_bytes(read()) != _recovery_bytes(records):
+        raise HoldPreparationBlocked("recovery_evidence_changed")
+    return result
+
+
+_ARCHIVED_RELEASE_ORDER = ("no-drain-maintenance.json", "no-drain-release-binding.json",
+                           "no-drain-agent-inventory.json", "no-drain-pending.json")
+
+
+def _review_archived_recovery(tx, agent_id, confirmation_sha256, records, *, now):
+    """Only finish an already-started, archived standalone terminal release."""
+    confirmation = records["confirmation"]
+    if (type(confirmation_sha256) is not str or not re.fullmatch(r"[0-9a-f]{64}", confirmation_sha256)
+            or type(confirmation) is not dict
+            or hashlib.sha256(_recovery_bytes(confirmation)).hexdigest() != confirmation_sha256
+            or confirmation.get("transaction_id") != tx):
+        raise HoldPreparationBlocked("reviewed_terminal_confirmation_digest_required")
+    scope = _session_scope(tx, confirmation.get("release_sha256"), confirmation.get("issued_at"),
+                           confirmation.get("expires_at"), confirmation.get("recorded_agent_ids"))
+    hybrid = confirmation.get("local_hybrid_agent_id")
+    if (type(agent_id) is not str or agent_id not in scope["expected_agent_ids"]
+            or type(hybrid) is not str or hybrid not in scope["expected_agent_ids"] or agent_id == hybrid
+            or now < scope["expires_at"]):
+        raise HoldPreparationBlocked("expired_standalone_terminal_scope_required")
+    decision = _terminal_decision(confirmation.get("outcome"), confirmation.get("journal_sha256"))
+    result = _classify_standalone_recovery(scope, agent_id, hybrid, decision, records)
+    if result["state"] not in ("archive_matched_sentinels_remaining", "archive_matched_sentinels_absent"):
+        raise HoldPreparationBlocked("complete_archived_terminal_evidence_required")
+    # Every deletion in the original release is durable before the next.
+    # A reboot can remove the volatile first marker but not reorder the rest.
+    states = [result["sentinels"][name] for name in _ARCHIVED_RELEASE_ORDER]
+    remaining = [state == "matched" for state in states]
+    if remaining != sorted(remaining):
+        raise HoldPreparationBlocked("archived_release_order_conflict")
+    return scope, remaining
+
+
+def _complete_archived_release(tx, agent_id, confirmation_sha256, *, read, remove, checkpoint, now):
+    """Internal idempotent continuation. No new evidence, no new decision."""
+    original = read()
+    _, remaining = _review_archived_recovery(tx, agent_id, confirmation_sha256, original, now=now())
+    expected = dict(original)
+    removed = []
+    for name, present in zip(_ARCHIVED_RELEASE_ORDER, remaining):
+        if not present:
+            continue
+        checkpoint()
+        if _recovery_bytes(read()) != _recovery_bytes(expected):
+            raise HoldPreparationBlocked("archived_release_evidence_changed")
+        remove(name, expected[name])
+        expected[name] = None
+        removed.append(name)
+    checkpoint()
+    if _recovery_bytes(read()) != _recovery_bytes(expected):
+        raise HoldPreparationBlocked("archived_release_evidence_changed")
+    return {"status": "archived_release_completed" if removed else "archived_release_already_complete",
+            "transaction_id": tx, "agent_id": agent_id,
+            "removed_sentinels": removed, "lease_renewed": False,
+            "product_changed": False, "live_no_drain_authorized": False,
+            "original_game_uptime_verified": False, "global_release_verified": False}
+
+
+def finalize_archived_standalone_recovery(tx, agent_id, confirmation_sha256):
+    """Explicit root-local continuation after expiry; never called by SSH serve."""
+    if os.geteuid() != 0:
+        raise HoldPreparationBlocked("root_archived_release_required")
+    paths = _standalone_recovery_paths(tx)
+    from game_uptime_privileged_flock import (
+        LOCK_PATH as HELPER, UPDATE_ADMISSION_LOCK, exclusive_privileged_helper_lock,
+        exclusive_update_admission,
+    )
+    from game_uptime_finalization_flock import LOCK_PATH as CHILD, exclusive_finalization_lock
+
+    def identity(path):
+        info = path.lstat()
+        return (info.st_dev, info.st_ino, info.st_uid, info.st_gid, info.st_mode,
+                info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    # No provisioning, no replacement of absent locks, no reopening old lease.
+    lock_paths = (UPDATE_ADMISSION_LOCK, HELPER, CHILD)
+    pins = tuple(identity(path) for path in lock_paths)
+    with exclusive_update_admission(provision=False), exclusive_finalization_lock(), exclusive_privileged_helper_lock():
+        if tuple(identity(path) for path in lock_paths) != pins:
+            raise HoldPreparationBlocked("archived_release_lock_changed")
+
+        def read():
+            return {name: _recovery_record(path, mode) for name, (path, mode) in paths.items()}
+
+        observed = read()
+        scope, _ = _review_archived_recovery(tx, agent_id, confirmation_sha256, observed, now=int(time.time()))
+        # The exact historical root records must survive; they are not
+        # rewritten to pretend that original PIDs survived a reboot.
+        state = PENDING_PATH.parent
+        witness_files = {
+            "game_witness": state / ("game-witness-" + tx + ".json"),
+            "daemon_witness": state / ("agent-daemon-witness-" + tx + ".json"),
+            "ack": state / ("quiescence-ack-" + tx + ".json"),
+        }
+        def read_witnesses():
+            return {name: _recovery_record(path, 0o600) for name, path in witness_files.items()}
+        witnesses = read_witnesses()
+        for name, kind in (("game_witness", "DSM928InstalledGameIdentityWitness"),
+                           ("daemon_witness", "DSM928InstalledStandaloneAgentWitness")):
+            body = witnesses[name]
+            if type(body) is not dict or type(body.get("snapshot")) is not dict or _recovery_bytes(body) != _recovery_bytes({
+                    "kind": kind, "schema_version": 1, "transaction_id": tx,
+                    "release_sha256": scope["release_sha256"], "agent_id": agent_id,
+                    "snapshot": body["snapshot"], "live_no_drain_authorized": False}):
+                raise HoldPreparationBlocked("archived_release_original_witness_missing_or_conflicting")
+        expected_ack = {"kind": "DSM928AgentQuiescenceAck", "schema_version": 1,
+                        **scope, "agent_id": agent_id, "cooperating_local_lock_families_retained": 2,
+                        "persistent_hold_prepared": True, "managed_systemd_work_quiescent": True,
+                        "managed_cron_inventory_clear": True, "live_no_drain_authorized": False}
+        if _recovery_bytes(witnesses["ack"]) != _recovery_bytes(expected_ack):
+            raise HoldPreparationBlocked("archived_release_original_ack_missing_or_conflicting")
+        _check_installed_systemd_work()
+        games, daemon = _installed_game_snapshot(), _installed_agent_daemon_snapshot()
+
+        def checkpoint():
+            if tuple(identity(path) for path in lock_paths) != pins:
+                raise HoldPreparationBlocked("archived_release_lock_changed")
+            if _recovery_bytes(read_witnesses()) != _recovery_bytes(witnesses):
+                raise HoldPreparationBlocked("archived_release_original_witness_changed")
+            _check_installed_systemd_work()
+            if _installed_game_snapshot() != games or _installed_agent_daemon_snapshot() != daemon:
+                raise HoldPreparationBlocked("archived_release_current_process_identity_changed")
+
+        def remove(name, expected):
+            path, mode = paths[name]
+            if name not in _ARCHIVED_RELEASE_ORDER:
+                raise HoldPreparationBlocked("archived_release_unexpected_path")
+            before = identity(path)
+            if _recovery_bytes(_recovery_record(path, mode)) != _recovery_bytes(expected):
+                raise HoldPreparationBlocked("archived_release_sentinel_changed")
+            folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                named = os.stat(path.name, dir_fd=folder, follow_symlinks=False)
+                found = (named.st_dev, named.st_ino, named.st_uid, named.st_gid, named.st_mode,
+                         named.st_nlink, named.st_size, named.st_mtime_ns, named.st_ctime_ns)
+                if found != before or identity(path) != before:
+                    raise HoldPreparationBlocked("archived_release_sentinel_changed")
+                os.unlink(path.name, dir_fd=folder)
+                os.fsync(folder)
+            finally:
+                os.close(folder)
+
+        # Recheck against the exact observation made under the exclusive locks.
+        checkpoint()
+        if _recovery_bytes(read()) != _recovery_bytes(observed):
+            raise HoldPreparationBlocked("archived_release_evidence_changed")
+        return _complete_archived_release(tx, agent_id, confirmation_sha256,
+                                          read=read, remove=remove, checkpoint=checkpoint,
+                                          now=lambda: int(time.time()))
+
+
+def _recovery_inspection_request(request, local_agent_id):
+    fields = {"transaction_id", "release_sha256", "issued_at", "expires_at", "expected_agent_ids"}
+    if (set(request) != fields | {"protocol", "action", "agent_id", "challenge",
+                                 "local_hybrid_agent_id", "decision"}
+            or request["protocol"] != _SESSION_PROTOCOL or request["action"] != "inspect_recovery"
+            or request["agent_id"] != local_agent_id or type(request["challenge"]) is not str
+            or not _ID.fullmatch(request["challenge"])):
+        raise HoldPreparationBlocked("recovery_inspection_request_invalid")
+    scope = _session_scope(request["transaction_id"], request["release_sha256"],
+                           request["issued_at"], request["expires_at"], request["expected_agent_ids"])
+    hybrid = request["local_hybrid_agent_id"]
+    if (request["expected_agent_ids"] != scope["expected_agent_ids"]
+            or type(hybrid) is not str or hybrid not in scope["expected_agent_ids"]
+            or local_agent_id not in scope["expected_agent_ids"] or hybrid == local_agent_id):
+        raise HoldPreparationBlocked("recovery_inspection_inventory_invalid")
+    decision = request["decision"]
+    if decision is not None:
+        if type(decision) is not dict or set(decision) != {"outcome", "journal_sha256"}:
+            raise HoldPreparationBlocked("recovery_inspection_decision_invalid")
+        decision = _terminal_decision(**decision)
+    return scope, hybrid, decision
+
+
+def inspect_agent_recovery_session(read_fd, write_fd, *, scope, agent_id, hybrid, decision):
+    """Read-only one-frame challenge using an already authenticated channel."""
+    request = {**scope, "protocol": _SESSION_PROTOCOL, "action": "inspect_recovery",
+               "agent_id": agent_id, "challenge": secrets.token_hex(16),
+               "local_hybrid_agent_id": hybrid, "decision": decision}
+    _recovery_inspection_request(request, agent_id)
+    deadline = time.monotonic() + 10
+    _session_write(write_fd, request, deadline)
+    reply = _session_read(read_fd, deadline)
+    observation = reply.get("observation")
+    if type(observation) is not dict or set(observation) != {
+            "state", "sentinels", "terminal_matched", "confirmation_matched", "archive_matched"}:
+        raise HoldPreparationBlocked("recovery_inspection_response_invalid")
+    sentinels = observation["sentinels"]
+    if (type(sentinels) is not dict or set(sentinels) != set(_recovery_expected_sentinels(scope))
+            or any(v not in ("matched", "missing", "conflict") for v in sentinels.values())
+            or any(type(observation[k]) is not bool for k in
+                   ("terminal_matched", "confirmation_matched", "archive_matched"))):
+        raise HoldPreparationBlocked("recovery_inspection_response_invalid")
+    t, c, a = (observation[k] for k in ("terminal_matched", "confirmation_matched", "archive_matched"))
+    if (a and not c or c and not t or t and decision is None):
+        raise HoldPreparationBlocked("recovery_inspection_response_invalid")
+    states = sentinels.values()
+    expected_state = ("sentinel_conflict" if "conflict" in states else
+                      ("archive_matched_sentinels_absent" if all(v == "missing" for v in states)
+                       else "archive_matched_sentinels_remaining") if a else
+                      "terminal_confirmation_without_archive" if c else
+                      "terminal_recorded_without_confirmation" if t else
+                      "no_matching_evidence" if all(v == "missing" for v in states)
+                      else "sentinels_without_terminal")
+    expected = {**request, "action": "recovery_inspected", "observation": observation,
+                "maintenance_state_changed": False, "live_no_drain_authorized": False}
+    if observation["state"] != expected_state or _session_bytes(reply) != _session_bytes(expected):
+        raise HoldPreparationBlocked("recovery_inspection_response_invalid")
+    return observation
+
+
 def serve_prepared_agent_session(read_fd: int, write_fd: int, *,
                                  local_agent_id: str,
                                  scope_factory=prepare_standalone_agent_scope,
@@ -1159,6 +1498,13 @@ def serve_prepared_agent_session(read_fd: int, write_fd: int, *,
             "maintenance_state_changed": False,
             "remote_agents_acked": False, "live_no_drain_authorized": False,
         }, deadline)
+        return
+    if request.get("action") == "inspect_recovery":
+        scope, hybrid, decision = _recovery_inspection_request(request, local_agent_id)
+        observation = _inspect_standalone_recovery(scope, local_agent_id, hybrid, decision)
+        _session_write(write_fd, {**request, "action": "recovery_inspected",
+                                 "observation": observation, "maintenance_state_changed": False,
+                                 "live_no_drain_authorized": False}, deadline)
         return
     fields = {"transaction_id", "release_sha256", "issued_at", "expires_at", "expected_agent_ids"}
     action = request.get("action")
@@ -1408,16 +1754,6 @@ def retain_distributed_agent_sessions(*, transaction_id: str, release_sha256: st
         if (ack != {**ack_payload, "sha256": ack_digest}
                 or type(recovering_this_agent) is not bool):
             raise HoldPreparationBlocked("distributed_quiescence_ack_invalid")
-        if action == initial_action:
-            if ack_writer is None:
-                if now is None:
-                    raise HoldPreparationBlocked("durable_controller_ack_writer_required")
-            elif ack_writer(agent, ack, recovering_this_agent) is not True:
-                raise HoldPreparationBlocked("controller_durable_agent_ack_write_failed")
-            durable_acks[agent] = ack
-            agent_recovery_modes[agent] = recovering_this_agent
-        elif durable_acks.get(agent) != ack or agent_recovery_modes.get(agent) is not recovering_this_agent:
-            raise HoldPreparationBlocked("distributed_agent_ack_changed")
         response_decision = decision
         if action == "release_installed":
             confirmation = decision["confirmation"]
@@ -1446,6 +1782,16 @@ def retain_distributed_agent_sessions(*, transaction_id: str, release_sha256: st
             or (action == initial_action and any(
                     old_session == session_id for _, _, old_session in sessions.values()))):
             raise HoldPreparationBlocked("distributed_agent_session_receipt_invalid")
+        if action == initial_action:
+            if ack_writer is None:
+                if now is None:
+                    raise HoldPreparationBlocked("durable_controller_ack_writer_required")
+            elif ack_writer(agent, ack, recovering_this_agent) is not True:
+                raise HoldPreparationBlocked("controller_durable_agent_ack_write_failed")
+            durable_acks[agent] = ack
+            agent_recovery_modes[agent] = recovering_this_agent
+        elif durable_acks.get(agent) != ack or agent_recovery_modes.get(agent) is not recovering_this_agent:
+            raise HoldPreparationBlocked("distributed_agent_ack_changed")
         sessions[agent] = (read_fd, write_fd, session_id)
     def checkpoint():
         nonlocal active

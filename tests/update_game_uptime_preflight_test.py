@@ -872,5 +872,709 @@ class UpdatePreflightTest(unittest.TestCase):
             self.assertFalse(blocked["live_no_drain_authorized"])
 
 
+
+class RecoveryInspectionTest(unittest.TestCase):
+    """Local historical diagnosis never opens a retained recovery scope."""
+
+    def setUp(self):
+        import copy
+        self.copy = copy.deepcopy
+        spec = importlib.util.spec_from_loader("dsm928_inspection_owner",
+            SourceFileLoader("dsm928_inspection_owner",
+                             str(ROOT / "update-manager/game-uptime-installed-transaction.py")))
+        self.owner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.owner)
+        self.tx, self.digest, self.boot = "a"*32, "b"*64, "11111111-1111-1111-1111-111111111111"
+        self.scope = {"transaction_id": self.tx, "release_sha256": self.digest,
+                      "issued_at": 1000, "expires_at": 1900, "expected_agent_ids": ["hybrid", "vps"]}
+        self.binding = {k: self.scope[k] for k in ("transaction_id", "release_sha256", "issued_at", "expires_at")}
+        self.admission = {"kind": "DSM928InstalledAdmission", "schema_version": 1,
+                          "scope": self.scope, "local_hybrid_agent_id": "hybrid",
+                          "product_identity": [1000, 1000], "product_file_journal_sha256": None,
+                          "planned_paths": ["version"], "restart_required": False,
+                          "live_no_drain_authorized": False}
+        self.distributed = {"kind": "DSM928DistributedTransaction", "schema_version": 1,
+                            **self.binding, "participant_agent_ids": ["hybrid", "vps"],
+                            "local_hybrid_agent_id": "hybrid", "standalone_agent_ids": ["vps"],
+                            "live_no_drain_authorized": False}
+        self.phase = {"kind": "DSM928DistributedPhase", "schema_version": 1,
+                      "transaction_id": self.tx, "release_sha256": self.digest,
+                      "participant_agent_ids": ["hybrid", "vps"], "live_no_drain_authorized": False}
+        self.report = {"kind": "DSM928InstalledUptimeTransaction", "schema_version": 2,
+                       "scope": self.scope, "local_hybrid_agent_id": "hybrid",
+                       "product_identity": [1000, 1000], "product_file_journal_sha256": "c"*64,
+                       "recovery_mode": "product_transaction", "status": "prepared",
+                       "live_no_drain_authorized": False}
+        self.records = {key: None for key in ("admission", "report", "distributed", "prepared",
+                                              "apply", "game_witness", "archive", "pending",
+                                              "hold", "binding", "inventory")}
+        self.records["quiescence_receipts"] = {"hybrid": None, "vps": None}
+        self.put("admission", self.admission)
+
+    def put(self, key, value):
+        import json
+        value = self.copy(value)
+        raw = (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        self.records[key] = (value, hashlib.sha256(raw).hexdigest())
+
+    def prepared(self):
+        self.put("distributed", self.distributed)
+        self.put("prepared", {**self.phase, "phase": "prepared"})
+        self.put("report", self.report)
+        self.put("game_witness", {"kind": "DSM928InstalledGameIdentityWitness", "schema_version": 1,
+                                 "transaction_id": self.tx, "release_sha256": self.digest,
+                                 "agent_id": "hybrid", "snapshot": {"boot_id": self.boot, "units": []},
+                                 "live_no_drain_authorized": False})
+        clock = {k: self.scope[k] for k in ("transaction_id", "issued_at", "expires_at")}
+        self.put("pending", {"kind": "CapivaraDSMNoDrainPendingJournal", "schema_version": 1,
+                             **clock, "state": "prepared_requires_distributed_fence",
+                             "live_no_drain_authorized": False})
+        self.put("hold", {"kind": "CapivaraDSMNoDrainMaintenanceHold", "schema_version": 1, **clock})
+        self.put("binding", {"kind": "CapivaraDSMNoDrainReleaseBinding", "schema_version": 1,
+                             **self.binding, "scope": "root_pinned_release_identity_only",
+                             "live_no_drain_authorized": False})
+        self.put("inventory", {"kind": "DSM928OperatorAgentInventory", "schema_version": 1,
+                               **self.binding, "agent_ids": ["hybrid", "vps"]})
+
+    def inspect(self, now=1500, boot=None):
+        before = self.copy(self.records)
+        result = self.owner._classify_recovery_evidence(self.tx, self.records, now=now, boot_id=boot or self.boot)
+        self.assertEqual(before, self.records)
+        for field in ("recovery_authorized", "live_no_drain_authorized", "lease_renewed",
+                      "hold_release_performed", "remote_release_verified"):
+            self.assertIs(result[field], False)
+        self.assertIn("remote_participant_state_not_verified", result["blockers"])
+        return result
+
+    def test_admission_registered_then_partial_prepare(self):
+        self.assertEqual(self.inspect()["phase"], "admission_registered")
+        self.put("distributed", self.distributed)
+        self.assertEqual(self.inspect()["phase"], "partial_prepare")
+
+    def test_original_window_remains_inspection_only(self):
+        self.prepared()
+        result = self.inspect()
+        self.assertEqual((result["phase"], result["lease_state"], result["boot_state"]),
+                         ("prepared", "original_window_open", "same_boot"))
+        self.assertEqual(result["local_inventory_state"], "matched")
+        self.assertEqual(result["expected_agent_count"], 2)
+        self.assertTrue(self.owner._validate_recovery_report(self.report, self.tx, 1500)["recover_existing"])
+
+    def test_expired_after_reboot_retains_original_binding_without_unlock(self):
+        self.prepared()
+        self.records["hold"] = None
+        self.put("apply", {**self.phase, "phase": "apply_started"})
+        result = self.inspect(now=1900, boot="22222222-2222-2222-2222-222222222222")
+        self.assertEqual((result["lease_state"], result["boot_state"], result["phase"]),
+                         ("expired", "boot_changed", "apply_started"))
+        self.assertEqual(result["local_pending_state"], "matched")
+        self.assertEqual(result["local_hold_state"], "missing")
+        self.assertEqual(result["release_sha256"], self.digest)
+        with self.assertRaises(self.owner.InstalledTransactionBlocked):
+            self.owner._validate_recovery_report(self.report, self.tx, 1900)
+
+    def test_manual_status_and_missing_product_journal_are_reported_not_recovered(self):
+        self.prepared()
+        self.put("apply", {**self.phase, "phase": "apply_started"})
+        self.put("report", {**self.report, "status": "manual_recovery_required"})
+        self.assertIn("product_manual_recovery_required", self.inspect()["blockers"])
+        with self.assertRaises(self.owner.InstalledTransactionBlocked):
+            self.owner._validate_recovery_report(self.records["report"][0], self.tx, 1500)
+        self.records["report"] = None
+        self.assertIn("apply_marker_without_product_journal", self.inspect()["blockers"])
+
+    def test_binding_mismatch_and_apply_without_prepare_rejected(self):
+        self.prepared()
+        self.put("report", {**self.report, "scope": {**self.scope, "release_sha256": "f"*64}})
+        with self.assertRaisesRegex(self.owner.InstalledTransactionBlocked, "product_journal_binding_mismatch"):
+            self.inspect()
+        self.put("report", self.report)
+        self.put("apply", {**self.phase, "phase": "apply_started"})
+        self.records["prepared"] = None
+        with self.assertRaisesRegex(self.owner.InstalledTransactionBlocked, "apply_without_prepare"):
+            self.inspect()
+        self.put("prepared", {**self.phase, "phase": "prepared"})
+        self.put("inventory", {**self.records["inventory"][0], "agent_ids": ["hybrid"]})
+        with self.assertRaisesRegex(self.owner.InstalledTransactionBlocked, "inventory_binding_mismatch"):
+            self.inspect()
+
+    def test_terminal_archive_with_remaining_sentinel_requires_reconciliation(self):
+        self.prepared()
+        self.put("apply", {**self.phase, "phase": "apply_started"})
+        self.put("report", {**self.report, "status": "verified"})
+        import json
+        evidence = {}
+        for filename, key in (("no-drain-maintenance.json", "hold"), ("no-drain-pending.json", "pending"),
+                              ("no-drain-release-binding.json", "binding"), ("no-drain-agent-inventory.json", "inventory")):
+            body, digest = self.records[key]
+            evidence[filename] = {"content": json.dumps(body, sort_keys=True, separators=(",", ":")) + "\n",
+                                  "sha256": digest}
+        self.put("archive", {"kind": "DSM928ArchivedInstalledHold", "schema_version": 1,
+                             "transaction_id": self.tx, "outcome": "verified",
+                             "journal_sha256": self.records["report"][1], "evidence": evidence,
+                             "live_no_drain_authorized": False})
+        result = self.inspect()
+        self.assertEqual(result["phase"], "terminal_journal_recorded")
+        self.assertTrue(result["local_archive_observed"])
+        self.assertIn("local_archive_with_remaining_sentinel", result["blockers"])
+        self.assertIn("terminal_release_requires_participant_reconciliation", result["blockers"])
+        correct_archive = self.copy(self.records["archive"][0])
+        self.put("archive", {**correct_archive, "evidence": {}})
+        with self.assertRaisesRegex(self.owner.InstalledTransactionBlocked, "archive_evidence_incomplete"):
+            self.inspect()
+        self.put("archive", {**correct_archive, "journal_sha256": "e"*64})
+        with self.assertRaisesRegex(self.owner.InstalledTransactionBlocked, "archive_binding_mismatch"):
+            self.inspect()
+
+    def receipt(self, agent, *, recovery=False):
+        import json
+        if agent == "hybrid":
+            body = {"kind": "DSM928ControllerQuiescenceAck", "schema_version": 1,
+                    **self.binding, "local_hybrid_agent_id": agent,
+                    "expected_agent_ids": self.scope["expected_agent_ids"],
+                    "controller_registry_inventory_matched": True,
+                    "controller_worker_flocks_retained": True,
+                    "managed_mutator_coverage_clear": True, "managed_systemd_work_quiescent": True,
+                    "live_no_drain_authorized": False}
+        else:
+            ack = {"kind": "DSM928AgentQuiescenceAck", "schema_version": 1,
+                   **self.binding, "agent_id": agent, "expected_agent_ids": self.scope["expected_agent_ids"],
+                   "cooperating_local_lock_families_retained": 2, "persistent_hold_prepared": True,
+                   "managed_systemd_work_quiescent": True, "managed_cron_inventory_clear": True,
+                   "live_no_drain_authorized": False}
+            digest = hashlib.sha256((json.dumps(ack, sort_keys=True, separators=(",", ":"))+"\n").encode()).hexdigest()
+            body = {"kind": "DSM928ControllerReceivedAgentAck", "schema_version": 1,
+                    **self.binding, "agent_id": agent, "recovery_scope": recovery,
+                    "ack": {**ack, "sha256": digest}, "live_no_drain_authorized": False}
+        return body, hashlib.sha256((json.dumps(body, sort_keys=True, separators=(",", ":"))+"\n").encode()).hexdigest()
+
+    def test_historical_received_ack_is_not_current_remote_evidence(self):
+        self.prepared()
+        self.records["quiescence_receipts"]["hybrid"] = self.receipt("hybrid")
+        result = self.inspect()
+        self.assertEqual(result["historical_quiescence_receipts"], {"hybrid": "historical_match", "vps": "missing"})
+        self.assertIn("historical_quiescence_receipts_incomplete", result["blockers"])
+        self.records["quiescence_receipts"]["vps"] = self.receipt("vps", recovery=True)
+        result = self.inspect(now=1900, boot="22222222-2222-2222-2222-222222222222")
+        self.assertEqual(result["historical_quiescence_receipts"], {"hybrid": "historical_match", "vps": "historical_match"})
+        self.assertNotIn("historical_quiescence_receipts_incomplete", result["blockers"])
+        self.assertIs(result["current_remote_quiescence_verified"], False)
+        self.assertEqual(result["lease_state"], "expired")
+
+    def test_historical_remote_ack_rejects_cross_transaction_and_type_confusion(self):
+        for field, value in (("agent_id", "other"), ("transaction_id", "f"*32),
+                             ("release_sha256", "f"*64), ("recovery_scope", 1),
+                             ("schema_version", True), ("expires_at", 1901)):
+            with self.subTest(field=field):
+                body, digest = self.receipt("vps")
+                body[field] = value
+                self.records["quiescence_receipts"]["vps"] = (body, digest)
+                with self.assertRaisesRegex(self.owner.InstalledTransactionBlocked, "ack_binding_mismatch"):
+                    self.inspect()
+
+    def test_historical_ack_rejects_inner_hash_inventory_and_local_role_mismatch(self):
+        for field, value in (("sha256", "f"*64), ("expected_agent_ids", ["vps"]),
+                             ("cooperating_local_lock_families_retained", True),
+                             ("live_no_drain_authorized", 0)):
+            with self.subTest(field=field):
+                body, digest = self.receipt("vps")
+                body["ack"][field] = value
+                self.records["quiescence_receipts"]["vps"] = (body, digest)
+                with self.assertRaisesRegex(self.owner.InstalledTransactionBlocked, "ack_binding_mismatch"):
+                    self.inspect()
+        self.records["quiescence_receipts"]["vps"] = self.receipt("vps")
+        self.records["quiescence_receipts"]["hybrid"] = self.receipt("vps")
+        with self.assertRaisesRegex(self.owner.InstalledTransactionBlocked, "ack_binding_mismatch"):
+            self.inspect()
+
+    def test_session_persists_ack_only_after_complete_response_validation(self):
+        import sys
+        from contextlib import nullcontext
+        from unittest.mock import patch, Mock
+        with patch.object(sys, "path", [str(ROOT / "agents/linux/runtime"), *sys.path]):
+            import game_uptime_hold_coordinator as coordinator
+        request = {}
+        ack = self.receipt("vps")[0]["ack"]
+
+        def write(fd, message, deadline):
+            request.clear()
+            request.update(message)
+
+        def reply(invalid):
+            action = {"prepare": "prepared", "checkpoint": "retained", "close": "closed"}[request["action"]]
+            return {**self.scope, "protocol": coordinator._SESSION_PROTOCOL,
+                    "action": action, "agent_id": "vps",
+                    "challenge": "f"*32 if invalid else request["challenge"], "session_id": "d"*32,
+                    "persistent_journal_prepared": True, "recovery_scope_only": False,
+                    "cooperating_local_lock_families_retained": 2, "quiescence_ack": ack,
+                    "external_jobs_acked": True, "remote_agents_acked": True,
+                    "live_no_drain_authorized": False}
+
+        for invalid in (True, False):
+            with self.subTest(invalid=invalid):
+                writer = Mock(return_value=True)
+                with patch.object(coordinator, "_session_write", side_effect=write), \
+                     patch.object(coordinator, "_session_read", side_effect=lambda *args: reply(invalid)):
+                    session = coordinator.retain_distributed_agent_sessions(
+                        **self.scope, local_hybrid_agent_id="hybrid",
+                        session_openers={"vps": lambda: nullcontext((101, 102))},
+                        ack_writer=writer, now=lambda: 1500)
+                    if invalid:
+                        with self.assertRaises(coordinator.HoldPreparationBlocked):
+                            with session:
+                                self.fail("invalid session entered")
+                        writer.assert_not_called()
+                    else:
+                        with session as retained:
+                            self.assertTrue(retained["remote_agents_acked"])
+                        writer.assert_called_once_with("vps", ack, False)
+
+    def recovery_coordinator(self):
+        import sys
+        from unittest.mock import patch
+        with patch.object(sys, "path", [str(ROOT / "agents/linux/runtime"), *sys.path]):
+            import game_uptime_hold_coordinator as coordinator
+        return coordinator
+
+    def remote_terminal_fixture(self):
+        c = self.recovery_coordinator()
+        decision = {"outcome": "verified", "journal_sha256": "e"*64}
+        sentinels = c._recovery_expected_sentinels(self.scope)
+        records = {name: None for name in sentinels}
+        terminal = c._agent_terminal_payload(self.scope, "vps", decision)
+        confirmation = c._installed_confirmation(self.scope, "hybrid", self.scope["expected_agent_ids"], **decision)
+        evidence = {name: {"content": c._recovery_bytes(body).decode(),
+                            "sha256": hashlib.sha256(c._recovery_bytes(body)).hexdigest()}
+                    for name, body in sentinels.items()}
+        archive = {"kind": "DSM928ArchivedInstalledHold", "schema_version": 1,
+                   "transaction_id": self.tx, **decision, "evidence": evidence,
+                   "confirmation_sha256": hashlib.sha256(c._recovery_bytes(confirmation)).hexdigest(),
+                   "live_no_drain_authorized": False}
+        records.update(terminal=terminal, confirmation=confirmation, archive=archive)
+        return c, decision, sentinels, records
+
+    def test_remote_terminal_reconciliation_distinguishes_partial_release_and_conflict(self):
+        c, decision, sentinels, records = self.remote_terminal_fixture()
+        def classify():
+            before = self.copy(records)
+            result = c._classify_standalone_recovery(self.scope, "vps", "hybrid", decision, records)
+            self.assertEqual(before, records)
+            return result
+        self.assertEqual(classify()["state"], "archive_matched_sentinels_absent")
+        records["no-drain-pending.json"] = sentinels["no-drain-pending.json"]
+        self.assertEqual(classify()["state"], "archive_matched_sentinels_remaining")
+        records["no-drain-pending.json"] = {**sentinels["no-drain-pending.json"], "transaction_id": "f"*32}
+        self.assertEqual(classify()["state"], "sentinel_conflict")
+        records["no-drain-pending.json"] = None
+        records["archive"] = None
+        self.assertEqual(classify()["state"], "terminal_confirmation_without_archive")
+        records["confirmation"] = None
+        self.assertEqual(classify()["state"], "terminal_recorded_without_confirmation")
+        records["terminal"] = None
+        self.assertEqual(classify()["state"], "no_matching_evidence")
+        records["no-drain-pending.json"] = sentinels["no-drain-pending.json"]
+        self.assertEqual(classify()["state"], "sentinels_without_terminal")
+
+    def test_remote_terminal_reconciliation_rejects_wrong_journal_and_archive(self):
+        c, decision, sentinels, records = self.remote_terminal_fixture()
+        for wrong in (None, {**decision, "journal_sha256": "f"*64}):
+            with self.assertRaisesRegex(c.HoldPreparationBlocked, "terminal_decision_conflict"):
+                c._classify_standalone_recovery(self.scope, "vps", "hybrid", wrong, records)
+        records["archive"]["evidence"]["no-drain-pending.json"]["sha256"] = "f"*64
+        with self.assertRaisesRegex(c.HoldPreparationBlocked, "archive_binding_conflict"):
+            c._classify_standalone_recovery(self.scope, "vps", "hybrid", decision, records)
+
+    def test_expired_remote_inspection_does_not_enter_scope_factory(self):
+        from unittest.mock import patch, Mock
+        c, decision, sentinels, records = self.remote_terminal_fixture()
+        request = {**self.scope, "protocol": c._SESSION_PROTOCOL, "action": "inspect_recovery",
+                   "agent_id": "vps", "challenge": "a"*32, "local_hybrid_agent_id": "hybrid",
+                   "decision": decision}
+        source = Mock(return_value=c._classify_standalone_recovery(self.scope, "vps", "hybrid", decision, records))
+        factory = Mock(side_effect=AssertionError("must not acquire a fence"))
+        with patch.object(c, "_session_read", return_value=request), \
+             patch.object(c, "_session_write") as writer, \
+             patch.object(c, "_inspect_standalone_recovery", source):
+            c.serve_prepared_agent_session(101, 102, local_agent_id="vps", scope_factory=factory, now=lambda: 2000)
+        factory.assert_not_called()
+        source.assert_called_once_with(self.scope, "vps", "hybrid", decision)
+        self.assertIs(writer.call_args.args[1]["maintenance_state_changed"], False)
+        self.assertEqual(writer.call_args.args[1]["observation"]["state"], "archive_matched_sentinels_absent")
+
+    def test_expired_recovery_inspection_over_real_duplex_socket(self):
+        import socket
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch, Mock
+        c, decision, sentinels, records = self.remote_terminal_fixture()
+        observation = c._classify_standalone_recovery(self.scope, "vps", "hybrid", decision, records)
+        factory = Mock(side_effect=AssertionError("must not acquire a fence"))
+        left, right = socket.socketpair()
+        with left, right, ThreadPoolExecutor(max_workers=1) as pool, \
+             patch.object(c, "_inspect_standalone_recovery", return_value=observation):
+            future = pool.submit(c.serve_prepared_agent_session, right.fileno(), right.fileno(),
+                                 local_agent_id="vps", scope_factory=factory, now=lambda: 2000)
+            reply = c.inspect_agent_recovery_session(left.fileno(), left.fileno(), scope=self.scope,
+                                                       agent_id="vps", hybrid="hybrid", decision=decision)
+            future.result(timeout=5)
+        self.assertEqual(reply, observation)
+        factory.assert_not_called()
+
+    def test_remote_inspection_challenge_and_state_must_match(self):
+        from unittest.mock import patch
+        c, decision, sentinels, records = self.remote_terminal_fixture()
+        observation = c._classify_standalone_recovery(self.scope, "vps", "hybrid", decision, records)
+        for mutation in ("none", "challenge", "state", "bool"):
+            with self.subTest(mutation=mutation), patch.object(c, "_session_write") as writer:
+                def response(*args):
+                    request = writer.call_args.args[1]
+                    reply = {**request, "action": "recovery_inspected", "observation": self.copy(observation),
+                             "maintenance_state_changed": False, "live_no_drain_authorized": False}
+                    if mutation == "challenge":
+                        reply["challenge"] = "f"*32
+                    if mutation == "state":
+                        reply["observation"]["state"] = "no_matching_evidence"
+                    if mutation == "bool":
+                        reply["observation"]["archive_matched"] = 1
+                    return reply
+                with patch.object(c, "_session_read", side_effect=response):
+                    if mutation == "none":
+                        self.assertEqual(c.inspect_agent_recovery_session(101, 102, scope=self.scope,
+                                         agent_id="vps", hybrid="hybrid", decision=decision), observation)
+                    else:
+                        with self.assertRaises(c.HoldPreparationBlocked):
+                            c.inspect_agent_recovery_session(101, 102, scope=self.scope,
+                                agent_id="vps", hybrid="hybrid", decision=decision)
+
+    def test_archived_release_resumes_after_each_interrupted_deletion(self):
+        import json
+        c, decision, sentinels, records = self.remote_terminal_fixture()
+        digest = hashlib.sha256(c._recovery_bytes(records["confirmation"])).hexdigest()
+        for crash_after in range(1, 5):
+            with self.subTest(crash_after=crash_after), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                fixture = {**records, **sentinels}
+                for name, body in fixture.items():
+                    (root / name).write_bytes(c._recovery_bytes(body))
+                original_evidence = {name: (root / name).read_bytes() for name in ("terminal", "confirmation", "archive")}
+                removed = []
+                def read():
+                    return {name: json.loads((root / name).read_bytes()) if (root / name).exists()
+                            else None for name in fixture}
+                def remove(name, expected):
+                    self.assertEqual(read()[name], expected)
+                    (root / name).unlink()
+                    removed.append(name)
+                    if len(removed) == crash_after:
+                        raise OSError("simulated process interruption after unlink")
+                kw = {"read": read, "remove": remove, "checkpoint": lambda: None, "now": lambda: 2000}
+                with self.assertRaises(OSError):
+                    c._complete_archived_release(self.tx, "vps", digest, **kw)
+                result = c._complete_archived_release(self.tx, "vps", digest, **kw)
+                self.assertEqual(removed, list(c._ARCHIVED_RELEASE_ORDER))
+                self.assertEqual(result["status"], "archived_release_already_complete" if crash_after == 4 else "archived_release_completed")
+                for name, content in original_evidence.items():
+                    self.assertEqual((root / name).read_bytes(), content)
+                again = c._complete_archived_release(self.tx, "vps", digest, **kw)
+                self.assertEqual(again["status"], "archived_release_already_complete")
+                self.assertEqual(again["removed_sentinels"], [])
+                self.assertIs(again["lease_renewed"], False)
+                self.assertIs(again["original_game_uptime_verified"], False)
+                self.assertIs(again["global_release_verified"], False)
+
+    def test_archived_release_never_removes_unreviewed_or_out_of_order_sentinel(self):
+        from unittest.mock import Mock
+        c, decision, sentinels, terminal = self.remote_terminal_fixture()
+        digest = hashlib.sha256(c._recovery_bytes(terminal["confirmation"])).hexdigest()
+        for change, agent, review, now in (
+                ({"archive": None}, "vps", digest, 2000),
+                ({}, "vps", "f"*64, 2000),
+                ({}, "hybrid", digest, 2000),
+                ({}, "vps", digest, 1500),
+                ({"no-drain-pending.json": None}, "vps", digest, 2000),
+                ({"no-drain-agent-inventory.json": None}, "vps", digest, 2000),
+                ({"no-drain-pending.json": {**sentinels["no-drain-pending.json"], "transaction_id": "f"*32}},
+                 "vps", digest, 2000)):
+            with self.subTest(change=change, agent=agent, now=now):
+                records = {**terminal, **sentinels, **change}
+                remove = Mock()
+                with self.assertRaises(c.HoldPreparationBlocked):
+                    c._complete_archived_release(self.tx, agent, review, read=lambda: records,
+                                                 remove=remove, checkpoint=lambda: None, now=lambda: now)
+                remove.assert_not_called()
+
+    def test_archived_release_stops_with_pending_retained_when_checkpoint_or_evidence_changes(self):
+        from unittest.mock import Mock
+        c, decision, sentinels, terminal = self.remote_terminal_fixture()
+        digest = hashlib.sha256(c._recovery_bytes(terminal["confirmation"])).hexdigest()
+        for change in ("busy", "foreign"):
+            records = {**terminal, **sentinels}
+            removed = []
+            def remove(name, expected):
+                removed.append(name)
+                records[name] = None
+            def checkpoint():
+                if removed:
+                    if change == "busy":
+                        raise c.HoldPreparationBlocked("current_process_changed")
+                    records["no-drain-pending.json"] = {**sentinels["no-drain-pending.json"],
+                                                        "transaction_id": "f"*32}
+            with self.subTest(change=change), self.assertRaises(c.HoldPreparationBlocked):
+                c._complete_archived_release(self.tx, "vps", digest, read=lambda: self.copy(records),
+                                             remove=remove, checkpoint=checkpoint, now=lambda: 2000)
+            self.assertEqual(removed, ["no-drain-maintenance.json"])
+            self.assertIsNotNone(records["no-drain-pending.json"])
+
+    def test_standalone_finalizer_reacquires_existing_locks_and_fsyncs_fixture_paths(self):
+        import json
+        import sys
+        from contextlib import nullcontext, ExitStack
+        from unittest.mock import patch, Mock
+        c, decision, sentinels, terminal = self.remote_terminal_fixture()
+        digest = hashlib.sha256(c._recovery_bytes(terminal["confirmation"])).hexdigest()
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+            root = Path(folder)
+            for name, body in sentinels.items():
+                (root / name).write_bytes(c._recovery_bytes(body))
+            for name, prefix in (("terminal", "terminal-"), ("confirmation", "terminal-confirmation-"),
+                                 ("archive", "released-")):
+                (root / (prefix + self.tx + ".json")).write_bytes(c._recovery_bytes(terminal[name]))
+            for name, kind in (("game-witness-", "DSM928InstalledGameIdentityWitness"),
+                               ("agent-daemon-witness-", "DSM928InstalledStandaloneAgentWitness")):
+                (root / (name + self.tx + ".json")).write_bytes(c._recovery_bytes({
+                    "kind": kind, "schema_version": 1, "transaction_id": self.tx,
+                    "release_sha256": self.digest, "agent_id": "vps", "snapshot": {"old": True},
+                    "live_no_drain_authorized": False}))
+            ack = self.receipt("vps")[0]["ack"].copy()
+            ack.pop("sha256")
+            (root / ("quiescence-ack-" + self.tx + ".json")).write_bytes(c._recovery_bytes(ack))
+            for name in ("admission.lock", "helper.lock", "child.lock"):
+                (root / name).touch()
+            stack.enter_context(patch.object(sys, "path", [str(ROOT / "agents/linux/runtime"), *sys.path]))
+            import game_uptime_privileged_flock as privileged
+            import game_uptime_finalization_flock as finalization
+            admission = Mock(side_effect=lambda **kw: nullcontext())
+            child = Mock(side_effect=lambda: nullcontext())
+            helper = Mock(side_effect=lambda: nullcontext())
+            def read(path, mode):
+                return json.loads(path.read_bytes()) if path.exists() else None
+            for obj, field, value in (
+                    (c, "PENDING_PATH", root / "no-drain-pending.json"),
+                    (c, "HOLD_PATH", root / "no-drain-maintenance.json"),
+                    (privileged, "UPDATE_ADMISSION_LOCK", root / "admission.lock"),
+                    (privileged, "LOCK_PATH", root / "helper.lock"),
+                    (finalization, "LOCK_PATH", root / "child.lock"),
+                    (privileged, "exclusive_update_admission", admission),
+                    (privileged, "exclusive_privileged_helper_lock", helper),
+                    (finalization, "exclusive_finalization_lock", child),
+                    (c, "_recovery_record", read),
+                    (c, "_check_installed_systemd_work", Mock()),
+                    (c, "_installed_game_snapshot", Mock(return_value={"boot_id": "new", "units": []})),
+                    (c, "_installed_agent_daemon_snapshot", Mock(return_value={"pid": 42})),
+                    (c.os, "geteuid", lambda: 0)):
+                stack.enter_context(patch.object(obj, field, value))
+            result = c.finalize_archived_standalone_recovery(self.tx, "vps", digest)
+            admission.assert_called_once_with(provision=False)
+            child.assert_called_once_with()
+            helper.assert_called_once_with()
+            self.assertEqual(result["removed_sentinels"], list(c._ARCHIVED_RELEASE_ORDER))
+            self.assertTrue((root / ("released-" + self.tx + ".json")).exists())
+            self.assertTrue((root / ("quiescence-ack-" + self.tx + ".json")).exists())
+            self.assertFalse((root / "no-drain-pending.json").exists())
+
+    def test_archived_release_accepts_volatile_marker_loss_without_renewing_lease(self):
+        c, decision, sentinels, terminal = self.remote_terminal_fixture()
+        digest = hashlib.sha256(c._recovery_bytes(terminal["confirmation"])).hexdigest()
+        records = {**terminal, **sentinels, "no-drain-maintenance.json": None}
+        def remove(name, expected):
+            self.assertEqual(records[name], expected)
+            records[name] = None
+        result = c._complete_archived_release(self.tx, "vps", digest, read=lambda: self.copy(records),
+                                             remove=remove, checkpoint=lambda: None, now=lambda: 2000)
+        self.assertEqual(result["removed_sentinels"], list(c._ARCHIVED_RELEASE_ORDER[1:]))
+        self.assertIs(result["lease_renewed"], False)
+
+    def archived_controller_fixture(self):
+        import json
+        self.prepared()
+        self.put("apply", {**self.phase, "phase": "apply_started"})
+        self.put("report", {**self.report, "status": "verified"})
+        self.records["quiescence_receipts"] = {"hybrid": self.receipt("hybrid"), "vps": self.receipt("vps")}
+        evidence = {}
+        for filename, key in (("no-drain-maintenance.json", "hold"), ("no-drain-pending.json", "pending"),
+                              ("no-drain-release-binding.json", "binding"), ("no-drain-agent-inventory.json", "inventory")):
+            body, digest = self.records[key]
+            evidence[filename] = {"content": json.dumps(body, sort_keys=True, separators=(",", ":")) + "\n",
+                                  "sha256": digest}
+        self.put("archive", {"kind": "DSM928ArchivedInstalledHold", "schema_version": 1,
+                             "transaction_id": self.tx, "outcome": "verified",
+                             "journal_sha256": self.records["report"][1], "evidence": evidence,
+                             "live_no_drain_authorized": False})
+        return self.records["archive"][1]
+
+    def test_controller_archived_release_retries_each_interrupted_step(self):
+        digest = self.archived_controller_fixture()
+        historical = {key: self.copy(value) for key, value in self.records.items()
+                      if key not in self.owner._CONTROLLER_ARCHIVED_RELEASE_ORDER}
+        removed, remote = [], []
+        def remove(name, expected):
+            self.assertEqual(self.records[name], expected)
+            self.records[name] = None
+            removed.append(name)
+            raise OSError("simulated interruption")
+        kw = {"read": lambda: self.copy(self.records), "remove": remove, "checkpoint": lambda: None,
+              "remote_check": lambda: remote.append("checked"), "now": lambda: 2000, "boot_id": "22222222-2222-2222-2222-222222222222"}
+        for name in self.owner._CONTROLLER_ARCHIVED_RELEASE_ORDER:
+            with self.assertRaises(OSError):
+                self.owner._complete_archived_controller_release(self.tx, digest, **kw)
+            self.assertIsNone(self.records[name])
+        result = self.owner._complete_archived_controller_release(self.tx, digest, **kw)
+        self.assertEqual(removed, list(self.owner._CONTROLLER_ARCHIVED_RELEASE_ORDER))
+        self.assertEqual(result["status"], "archived_controller_release_already_complete")
+        self.assertEqual(result["removed_sentinels"], [])
+        for key, value in historical.items():
+            self.assertEqual(self.records[key], value)
+        for key in ("lease_renewed", "product_changed", "original_game_uptime_verified",
+                    "global_release_verified", "live_no_drain_authorized"):
+            self.assertIs(result[key], False)
+        self.assertGreaterEqual(len(remote), 5)
+
+    def test_controller_archived_release_blocks_incomplete_or_wrong_evidence(self):
+        from unittest.mock import Mock
+        digest = self.archived_controller_fixture()
+        original = self.copy(self.records)
+        for case in ("digest", "unexpired", "missing-archive", "missing-ack", "missing-pending", "other-tx"):
+            self.records = self.copy(original)
+            review, now = digest, 2000
+            if case == "digest":
+                review = "f"*64
+            elif case == "unexpired":
+                now = 1500
+            elif case == "missing-archive":
+                self.records["archive"] = None
+            elif case == "missing-ack":
+                self.records["quiescence_receipts"]["vps"] = None
+            elif case == "missing-pending":
+                self.records["pending"] = None
+            elif case == "other-tx":
+                self.put("pending", {**self.records["pending"][0], "transaction_id": "f"*32})
+            remove = Mock()
+            with self.subTest(case=case), self.assertRaises(self.owner.InstalledTransactionBlocked):
+                self.owner._complete_archived_controller_release(self.tx, review,
+                    read=lambda: self.copy(self.records), remove=remove, checkpoint=lambda: None,
+                    remote_check=lambda: None, now=lambda: now, boot_id=self.boot)
+            remove.assert_not_called()
+
+    def test_controller_archived_release_rechecks_remote_before_persistent_barrier(self):
+        digest = self.archived_controller_fixture()
+        remote_calls, removed = [], []
+        def remote():
+            remote_calls.append(True)
+            if len(remote_calls) == 2:
+                raise self.owner.InstalledTransactionBlocked("remote lost")
+        def remove(name, expected):
+            self.assertEqual(self.records[name], expected)
+            self.records[name] = None
+            removed.append(name)
+        with self.assertRaisesRegex(self.owner.InstalledTransactionBlocked, "remote lost"):
+            self.owner._complete_archived_controller_release(self.tx, digest,
+                    read=lambda: self.copy(self.records), remove=remove, checkpoint=lambda: None,
+                    remote_check=remote, now=lambda: 2000, boot_id=self.boot)
+        self.assertEqual(removed, list(self.owner._CONTROLLER_ARCHIVED_RELEASE_ORDER[:3]))
+        self.assertIsNotNone(self.records["pending"])
+
+    def test_archived_controller_remote_completion_requires_every_matched_archive(self):
+        c, decision, sentinels, records = self.remote_terminal_fixture()
+        matched = c._classify_standalone_recovery(self.scope, "vps", "hybrid", decision, records)
+        self.owner._require_archived_remote_completion({"vps": matched}, self.scope["expected_agent_ids"], "hybrid")
+        self.owner._require_archived_remote_completion({}, ["hybrid"], "hybrid")
+        for obs in ({}, {"vps": {"state": "blocked_or_unreachable"}},
+                    {"vps": {**matched, "terminal_matched": False}},
+                    {"vps": {**matched, "state": "archive_matched_sentinels_remaining"}},
+                    {"vps": {**matched, "sentinels": {**matched["sentinels"], "no-drain-pending.json": "matched"}}}):
+            with self.subTest(obs=obs), self.assertRaises(self.owner.InstalledTransactionBlocked):
+                self.owner._require_archived_remote_completion(obs, self.scope["expected_agent_ids"], "hybrid")
+
+    def test_archived_controller_lock_contention_releases_acquired_controller_locks(self):
+        import fcntl, os, sys
+        from contextlib import ExitStack, nullcontext
+        from unittest.mock import patch, Mock
+        path = ROOT / "update-manager/game-uptime-local-scope-lease.py"
+        loader = SourceFileLoader("archived_controller_lock_fixture", str(path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        lease = importlib.util.module_from_spec(spec)
+        loader.exec_module(lease)
+        runtime = ROOT / "agents/linux/runtime"
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+            root = Path(folder)
+            uid = os.geteuid() or 1000
+            worker = root / "workers"
+            worker.mkdir()
+            controller, admission, update = (root / name for name in ("http.lock", "http-admission.lock", "updater.lock"))
+            paths = [admission, controller, *(worker / (name + ".lock") for name in lease.WORKERS)]
+            for lock in (update, *paths):
+                lock.touch()
+                lock.chmod(0o600)
+                if os.geteuid() == 0:
+                    os.chown(lock, uid, -1)
+            stack.enter_context(patch.object(sys, "path", [str(runtime), *sys.path]))
+            import game_uptime_privileged_flock as privileged
+            acquire = Mock(side_effect=lambda **kw: nullcontext())
+            for obj, field, value in (
+                    (lease, "_runtime_dir", lambda installed: runtime),
+                    (lease, "_directory_chain", lambda *args, **kwargs: None),
+                    (lease, "CONTROLLER_LOCK", controller),
+                    (lease, "CONTROLLER_ADMISSION_LOCK", admission),
+                    (lease, "WORKER_LOCK_DIR", worker),
+                    (lease, "PENDING_PATH", root / "pending.json"),
+                    (lease, "_retain_agent_operations", lambda *args, **kw: lambda: None),
+                    (privileged, "UPDATE_ADMISSION_LOCK", update),
+                    (privileged, "exclusive_update_admission", acquire),
+                    (os, "geteuid", lambda: 0)):
+                stack.enter_context(patch.object(obj, field, value))
+            for busy in (admission, controller, paths[-1]):
+                fd = os.open(busy, os.O_RDWR)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    with self.assertRaisesRegex(lease.LocalScopeLeaseBlocked, "operation_in_flight"):
+                        with lease.retain_archived_controller_locks(uid):
+                            self.fail("busy lock accepted")
+                finally:
+                    os.close(fd)
+                for lock in paths:
+                    probe = os.open(lock, os.O_RDWR)
+                    try:
+                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    finally:
+                        os.close(probe)
+            with lease.retain_archived_controller_locks(uid) as checkpoint:
+                checkpoint()
+                for lock in paths:
+                    probe = os.open(lock, os.O_RDWR)
+                    try:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    finally:
+                        os.close(probe)
+            self.assertTrue(all(call.kwargs == {"provision": False} for call in acquire.call_args_list))
+
+    def test_evidence_reader_rejects_untrusted_noncanonical_or_linked_inputs(self):
+        import os
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "evidence.json"
+            raw = b'{"kind":"fixture"}\n'
+            path.write_bytes(raw);path.chmod(0o600)
+            value = self.owner._read_inspection_json(path, owner=os.geteuid())
+            self.assertEqual(value, ({"kind": "fixture"}, hashlib.sha256(raw).hexdigest()))
+            self.assertEqual(path.read_bytes(), raw)
+            path.chmod(0o644)
+            with self.assertRaises(self.owner.InstalledTransactionBlocked):
+                self.owner._read_inspection_json(path, owner=os.geteuid())
+            path.chmod(0o600);path.write_text('{"kind": "fixture"}\n')
+            with self.assertRaisesRegex(self.owner.InstalledTransactionBlocked, "not_canonical"):
+                self.owner._read_inspection_json(path, owner=os.geteuid())
+            path.unlink();path.symlink_to("/etc/passwd")
+            with self.assertRaises((OSError, self.owner.InstalledTransactionBlocked)):
+                self.owner._read_inspection_json(path, owner=os.geteuid())
+
 if __name__ == "__main__":
     unittest.main()
