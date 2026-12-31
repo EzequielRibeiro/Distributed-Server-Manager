@@ -450,8 +450,9 @@ Não usar como aprovação de `--recover`, não renovar lease, não executar
 novo PREPARE/APPLY, não recriar o marcador de /run e não excluir sentinelas.
 O fluxo de recuperação executável continua aceitando exclusivamente a
 janela original válida e suas proteções preexistentes. A reconciliação
-operacional **mutável** após expiração/reboot continua pendente de implementação
-e homologação em réplicas isoladas.
+operacional **mutável** após expiração/reboot permanece bloqueada de forma geral.
+A única continuação implementada a seguir é a conclusão de uma liberação
+standalone já confirmada e arquivada, sujeita a homologação isolada.
 
 Para inspecionar também os recibos terminais dos Agents standalone, usando
 o inventário imutável, as identidades SSH pinadas e o comando autorizado
@@ -472,3 +473,38 @@ a correspondência dos artefatos e ausência observada das sentinelas.
 Nenhum estado comprova fencing atual, integridade do produto, PIDs,
 liberação global ou autorização de recuperação. Não usa a consulta para
 limpar sentinelas, reemitir decisões ou renovar o lease.
+
+
+### Continuação local de liberação já arquivada (standalone, após expiração)
+
+O operador root deve obter a inspeção distribuída do Controller e revisar
+o campo `expected_terminal_confirmation_sha256` para a decisão original.
+Não é uma autorização automática. O novo comando é local ao Agent standalone,
+não disponível na sessão SSH remota `--serve`, e não deve ser utilizado em
+produção sem homologação e autorização operacional independente:
+
+```bash
+python3 -I -S -B -X pycache_prefix=/dev/null /usr/local/libexec/capivara-dsm-928-agent/game_uptime_ssh_transport.py --finalize-archived-recovery <id> <confirmation-sha256>
+```
+
+Só aceita lease expirado, identidade local pinada, decisão/confirmação/arquivo
+íntegros e exatamente correspondentes à transação, inventário e digest
+revisados, além dos ACK e testemunhos originais. Exige a disponibilidade dos
+três locks **já provisionados** (admissão de update, finalização Agent e helpers)
+e verifica inventário de trabalhos systemd/cron e identidade atual dos jogos
+e daemon enquanto os retém. Não provisiona locks, não recria a sentinela
+volátil e não altera a janela de lease. Os testemunhos originais permanecem
+intactos; após reboot, a identidade atual jamais comprova continuidade dos PIDs
+originais.
+
+Apenas continua a ordem original de remoção, com fsync do diretório a cada
+passo: marcador volátil, binding, inventário, sentinela pendente por último.
+Uma ordem impossível, arquivo ausente, conflito ou evidência alterada bloqueia.
+Uma interrupção pode ser retomada com o mesmo ID e digest; se nada resta,
+o resultado é `archived_release_already_complete` sem novas exclusões.
+A decisão, confirmação, arquivo terminal e testemunhos não são apagados.
+Falha após uma exclusão não recria sentinelas; reexecute somente após revisão
+dos recibos e nova inspeção. Não autoriza atualizar ou reiniciar jogos,
+recuperar produto, liberar Controller/Hybrid, criar decisão, liberar Agent
+sem arquivo terminal, ou declarar liberação global. O fluxo normal de
+recuperação e as proteções de produção continuam inalterados.

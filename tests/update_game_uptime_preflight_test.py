@@ -1245,6 +1245,154 @@ class RecoveryInspectionTest(unittest.TestCase):
                             c.inspect_agent_recovery_session(101, 102, scope=self.scope,
                                 agent_id="vps", hybrid="hybrid", decision=decision)
 
+    def test_archived_release_resumes_after_each_interrupted_deletion(self):
+        import json
+        c, decision, sentinels, records = self.remote_terminal_fixture()
+        digest = hashlib.sha256(c._recovery_bytes(records["confirmation"])).hexdigest()
+        for crash_after in range(1, 5):
+            with self.subTest(crash_after=crash_after), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                fixture = {**records, **sentinels}
+                for name, body in fixture.items():
+                    (root / name).write_bytes(c._recovery_bytes(body))
+                original_evidence = {name: (root / name).read_bytes() for name in ("terminal", "confirmation", "archive")}
+                removed = []
+                def read():
+                    return {name: json.loads((root / name).read_bytes()) if (root / name).exists()
+                            else None for name in fixture}
+                def remove(name, expected):
+                    self.assertEqual(read()[name], expected)
+                    (root / name).unlink()
+                    removed.append(name)
+                    if len(removed) == crash_after:
+                        raise OSError("simulated process interruption after unlink")
+                kw = {"read": read, "remove": remove, "checkpoint": lambda: None, "now": lambda: 2000}
+                with self.assertRaises(OSError):
+                    c._complete_archived_release(self.tx, "vps", digest, **kw)
+                result = c._complete_archived_release(self.tx, "vps", digest, **kw)
+                self.assertEqual(removed, list(c._ARCHIVED_RELEASE_ORDER))
+                self.assertEqual(result["status"], "archived_release_already_complete" if crash_after == 4 else "archived_release_completed")
+                for name, content in original_evidence.items():
+                    self.assertEqual((root / name).read_bytes(), content)
+                again = c._complete_archived_release(self.tx, "vps", digest, **kw)
+                self.assertEqual(again["status"], "archived_release_already_complete")
+                self.assertEqual(again["removed_sentinels"], [])
+                self.assertIs(again["lease_renewed"], False)
+                self.assertIs(again["original_game_uptime_verified"], False)
+                self.assertIs(again["global_release_verified"], False)
+
+    def test_archived_release_never_removes_unreviewed_or_out_of_order_sentinel(self):
+        from unittest.mock import Mock
+        c, decision, sentinels, terminal = self.remote_terminal_fixture()
+        digest = hashlib.sha256(c._recovery_bytes(terminal["confirmation"])).hexdigest()
+        for change, agent, review, now in (
+                ({"archive": None}, "vps", digest, 2000),
+                ({}, "vps", "f"*64, 2000),
+                ({}, "hybrid", digest, 2000),
+                ({}, "vps", digest, 1500),
+                ({"no-drain-pending.json": None}, "vps", digest, 2000),
+                ({"no-drain-agent-inventory.json": None}, "vps", digest, 2000),
+                ({"no-drain-pending.json": {**sentinels["no-drain-pending.json"], "transaction_id": "f"*32}},
+                 "vps", digest, 2000)):
+            with self.subTest(change=change, agent=agent, now=now):
+                records = {**terminal, **sentinels, **change}
+                remove = Mock()
+                with self.assertRaises(c.HoldPreparationBlocked):
+                    c._complete_archived_release(self.tx, agent, review, read=lambda: records,
+                                                 remove=remove, checkpoint=lambda: None, now=lambda: now)
+                remove.assert_not_called()
+
+    def test_archived_release_stops_with_pending_retained_when_checkpoint_or_evidence_changes(self):
+        from unittest.mock import Mock
+        c, decision, sentinels, terminal = self.remote_terminal_fixture()
+        digest = hashlib.sha256(c._recovery_bytes(terminal["confirmation"])).hexdigest()
+        for change in ("busy", "foreign"):
+            records = {**terminal, **sentinels}
+            removed = []
+            def remove(name, expected):
+                removed.append(name)
+                records[name] = None
+            def checkpoint():
+                if removed:
+                    if change == "busy":
+                        raise c.HoldPreparationBlocked("current_process_changed")
+                    records["no-drain-pending.json"] = {**sentinels["no-drain-pending.json"],
+                                                        "transaction_id": "f"*32}
+            with self.subTest(change=change), self.assertRaises(c.HoldPreparationBlocked):
+                c._complete_archived_release(self.tx, "vps", digest, read=lambda: self.copy(records),
+                                             remove=remove, checkpoint=checkpoint, now=lambda: 2000)
+            self.assertEqual(removed, ["no-drain-maintenance.json"])
+            self.assertIsNotNone(records["no-drain-pending.json"])
+
+    def test_standalone_finalizer_reacquires_existing_locks_and_fsyncs_fixture_paths(self):
+        import json
+        import sys
+        from contextlib import nullcontext, ExitStack
+        from unittest.mock import patch, Mock
+        c, decision, sentinels, terminal = self.remote_terminal_fixture()
+        digest = hashlib.sha256(c._recovery_bytes(terminal["confirmation"])).hexdigest()
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+            root = Path(folder)
+            for name, body in sentinels.items():
+                (root / name).write_bytes(c._recovery_bytes(body))
+            for name, prefix in (("terminal", "terminal-"), ("confirmation", "terminal-confirmation-"),
+                                 ("archive", "released-")):
+                (root / (prefix + self.tx + ".json")).write_bytes(c._recovery_bytes(terminal[name]))
+            for name, kind in (("game-witness-", "DSM928InstalledGameIdentityWitness"),
+                               ("agent-daemon-witness-", "DSM928InstalledStandaloneAgentWitness")):
+                (root / (name + self.tx + ".json")).write_bytes(c._recovery_bytes({
+                    "kind": kind, "schema_version": 1, "transaction_id": self.tx,
+                    "release_sha256": self.digest, "agent_id": "vps", "snapshot": {"old": True},
+                    "live_no_drain_authorized": False}))
+            ack = self.receipt("vps")[0]["ack"].copy()
+            ack.pop("sha256")
+            (root / ("quiescence-ack-" + self.tx + ".json")).write_bytes(c._recovery_bytes(ack))
+            for name in ("admission.lock", "helper.lock", "child.lock"):
+                (root / name).touch()
+            stack.enter_context(patch.object(sys, "path", [str(ROOT / "agents/linux/runtime"), *sys.path]))
+            import game_uptime_privileged_flock as privileged
+            import game_uptime_finalization_flock as finalization
+            admission = Mock(side_effect=lambda **kw: nullcontext())
+            child = Mock(side_effect=lambda: nullcontext())
+            helper = Mock(side_effect=lambda: nullcontext())
+            def read(path, mode):
+                return json.loads(path.read_bytes()) if path.exists() else None
+            for obj, field, value in (
+                    (c, "PENDING_PATH", root / "no-drain-pending.json"),
+                    (c, "HOLD_PATH", root / "no-drain-maintenance.json"),
+                    (privileged, "UPDATE_ADMISSION_LOCK", root / "admission.lock"),
+                    (privileged, "LOCK_PATH", root / "helper.lock"),
+                    (finalization, "LOCK_PATH", root / "child.lock"),
+                    (privileged, "exclusive_update_admission", admission),
+                    (privileged, "exclusive_privileged_helper_lock", helper),
+                    (finalization, "exclusive_finalization_lock", child),
+                    (c, "_recovery_record", read),
+                    (c, "_check_installed_systemd_work", Mock()),
+                    (c, "_installed_game_snapshot", Mock(return_value={"boot_id": "new", "units": []})),
+                    (c, "_installed_agent_daemon_snapshot", Mock(return_value={"pid": 42})),
+                    (c.os, "geteuid", lambda: 0)):
+                stack.enter_context(patch.object(obj, field, value))
+            result = c.finalize_archived_standalone_recovery(self.tx, "vps", digest)
+            admission.assert_called_once_with(provision=False)
+            child.assert_called_once_with()
+            helper.assert_called_once_with()
+            self.assertEqual(result["removed_sentinels"], list(c._ARCHIVED_RELEASE_ORDER))
+            self.assertTrue((root / ("released-" + self.tx + ".json")).exists())
+            self.assertTrue((root / ("quiescence-ack-" + self.tx + ".json")).exists())
+            self.assertFalse((root / "no-drain-pending.json").exists())
+
+    def test_archived_release_accepts_volatile_marker_loss_without_renewing_lease(self):
+        c, decision, sentinels, terminal = self.remote_terminal_fixture()
+        digest = hashlib.sha256(c._recovery_bytes(terminal["confirmation"])).hexdigest()
+        records = {**terminal, **sentinels, "no-drain-maintenance.json": None}
+        def remove(name, expected):
+            self.assertEqual(records[name], expected)
+            records[name] = None
+        result = c._complete_archived_release(self.tx, "vps", digest, read=lambda: self.copy(records),
+                                             remove=remove, checkpoint=lambda: None, now=lambda: 2000)
+        self.assertEqual(result["removed_sentinels"], list(c._ARCHIVED_RELEASE_ORDER[1:]))
+        self.assertIs(result["lease_renewed"], False)
+
     def test_evidence_reader_rejects_untrusted_noncanonical_or_linked_inputs(self):
         import os
         with tempfile.TemporaryDirectory() as folder:

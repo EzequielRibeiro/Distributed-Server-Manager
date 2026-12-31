@@ -1348,6 +1348,12 @@ def inspect_recovery(tx, *, distributed=False):
                         "journal_sha256": records["report"][1]}
         with _installed_runtime_imports():
             from game_uptime_ssh_transport import inspect_ssh_agent_recovery
+            if decision is not None:
+                from game_uptime_hold_coordinator import _installed_confirmation, _recovery_bytes
+                confirmation = _installed_confirmation(scope, manifest["local_hybrid_agent_id"],
+                                                        scope["expected_agent_ids"], **decision)
+                result["expected_terminal_confirmation_sha256"] = hashlib.sha256(
+                    _recovery_bytes(confirmation)).hexdigest()
             observations = inspect_ssh_agent_recovery(
                 scope=scope, local_hybrid_agent_id=manifest["local_hybrid_agent_id"], decision=decision)
         expected = set(scope["expected_agent_ids"]) - {manifest["local_hybrid_agent_id"]}

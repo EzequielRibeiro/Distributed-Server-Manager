@@ -314,6 +314,22 @@ def probe_ssh_agent_sessions(expected_agent_ids):
             "remote_agents_acked": False, "live_no_drain_authorized": False}
 
 
+def _finalize_archived_recovery(tx, confirmation_sha256):
+    """Local root operator entrypoint, deliberately not reachable through --serve."""
+    _snapshot_trusted()
+    for directory in (Path("/etc"), TRUST_DIR):
+        _root_directory(directory)
+    raw = _root_file(LOCAL_ID, 192)
+    agent = raw.decode("ascii").removesuffix("\n")
+    if not _ID.fullmatch(agent) or raw != (agent + "\n").encode("ascii"):
+        raise SSHTransportBlocked("invalid_pinned_agent_identity")
+    sys.pycache_prefix = "/dev/null"
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(LIBEXEC))
+    from game_uptime_hold_coordinator import finalize_archived_standalone_recovery
+    return finalize_archived_standalone_recovery(tx, agent, confirmation_sha256)
+
+
 def _serve():
     _snapshot_trusted()
     for directory in (Path("/etc"), TRUST_DIR):
@@ -335,6 +351,10 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["--serve"]:
             _serve()
+        elif len(sys.argv) == 4 and sys.argv[1] == "--finalize-archived-recovery":
+            report = _finalize_archived_recovery(sys.argv[2], sys.argv[3])
+            print(json.dumps(report, sort_keys=True))
+            raise SystemExit(0 if report["status"] in ("archived_release_completed", "archived_release_already_complete") else 2)
         elif len(sys.argv) >= 3 and sys.argv[1] == "--probe":
             _snapshot_trusted()
             sys.path.insert(0, str(LIBEXEC))

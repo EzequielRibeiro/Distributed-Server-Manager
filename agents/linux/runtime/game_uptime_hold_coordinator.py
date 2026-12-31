@@ -1230,12 +1230,11 @@ def _classify_standalone_recovery(scope, agent_id, hybrid, decision, records):
             "archive_matched": archive is not None}
 
 
-def _inspect_standalone_recovery(scope, agent_id, hybrid, decision):
-    if os.geteuid() != 0:
-        raise HoldPreparationBlocked("root_recovery_inspection_required")
+def _standalone_recovery_paths(tx):
+    if type(tx) is not str or not _ID.fullmatch(tx):
+        raise HoldPreparationBlocked("invalid_recovery_transaction")
     state = PENDING_PATH.parent
-    tx = scope["transaction_id"]
-    paths = {
+    return {
         "no-drain-maintenance.json": (HOLD_PATH, 0o644),
         "no-drain-pending.json": (PENDING_PATH, 0o600),
         "no-drain-release-binding.json": (state / "no-drain-release-binding.json", 0o644),
@@ -1244,6 +1243,12 @@ def _inspect_standalone_recovery(scope, agent_id, hybrid, decision):
         "confirmation": (state / ("terminal-confirmation-" + tx + ".json"), 0o600),
         "archive": (state / ("released-" + tx + ".json"), 0o600),
     }
+
+
+def _inspect_standalone_recovery(scope, agent_id, hybrid, decision):
+    if os.geteuid() != 0:
+        raise HoldPreparationBlocked("root_recovery_inspection_required")
+    paths = _standalone_recovery_paths(scope["transaction_id"])
     def read():
         return {name: _recovery_record(path, mode) for name, (path, mode) in paths.items()}
     records = read()
@@ -1251,6 +1256,156 @@ def _inspect_standalone_recovery(scope, agent_id, hybrid, decision):
     if _recovery_bytes(read()) != _recovery_bytes(records):
         raise HoldPreparationBlocked("recovery_evidence_changed")
     return result
+
+
+_ARCHIVED_RELEASE_ORDER = ("no-drain-maintenance.json", "no-drain-release-binding.json",
+                           "no-drain-agent-inventory.json", "no-drain-pending.json")
+
+
+def _review_archived_recovery(tx, agent_id, confirmation_sha256, records, *, now):
+    """Only finish an already-started, archived standalone terminal release."""
+    confirmation = records["confirmation"]
+    if (type(confirmation_sha256) is not str or not re.fullmatch(r"[0-9a-f]{64}", confirmation_sha256)
+            or type(confirmation) is not dict
+            or hashlib.sha256(_recovery_bytes(confirmation)).hexdigest() != confirmation_sha256
+            or confirmation.get("transaction_id") != tx):
+        raise HoldPreparationBlocked("reviewed_terminal_confirmation_digest_required")
+    scope = _session_scope(tx, confirmation.get("release_sha256"), confirmation.get("issued_at"),
+                           confirmation.get("expires_at"), confirmation.get("recorded_agent_ids"))
+    hybrid = confirmation.get("local_hybrid_agent_id")
+    if (type(agent_id) is not str or agent_id not in scope["expected_agent_ids"]
+            or type(hybrid) is not str or hybrid not in scope["expected_agent_ids"] or agent_id == hybrid
+            or now < scope["expires_at"]):
+        raise HoldPreparationBlocked("expired_standalone_terminal_scope_required")
+    decision = _terminal_decision(confirmation.get("outcome"), confirmation.get("journal_sha256"))
+    result = _classify_standalone_recovery(scope, agent_id, hybrid, decision, records)
+    if result["state"] not in ("archive_matched_sentinels_remaining", "archive_matched_sentinels_absent"):
+        raise HoldPreparationBlocked("complete_archived_terminal_evidence_required")
+    # Every deletion in the original release is durable before the next.
+    # A reboot can remove the volatile first marker but not reorder the rest.
+    states = [result["sentinels"][name] for name in _ARCHIVED_RELEASE_ORDER]
+    remaining = [state == "matched" for state in states]
+    if remaining != sorted(remaining):
+        raise HoldPreparationBlocked("archived_release_order_conflict")
+    return scope, remaining
+
+
+def _complete_archived_release(tx, agent_id, confirmation_sha256, *, read, remove, checkpoint, now):
+    """Internal idempotent continuation. No new evidence, no new decision."""
+    original = read()
+    _, remaining = _review_archived_recovery(tx, agent_id, confirmation_sha256, original, now=now())
+    expected = dict(original)
+    removed = []
+    for name, present in zip(_ARCHIVED_RELEASE_ORDER, remaining):
+        if not present:
+            continue
+        checkpoint()
+        if _recovery_bytes(read()) != _recovery_bytes(expected):
+            raise HoldPreparationBlocked("archived_release_evidence_changed")
+        remove(name, expected[name])
+        expected[name] = None
+        removed.append(name)
+    checkpoint()
+    if _recovery_bytes(read()) != _recovery_bytes(expected):
+        raise HoldPreparationBlocked("archived_release_evidence_changed")
+    return {"status": "archived_release_completed" if removed else "archived_release_already_complete",
+            "transaction_id": tx, "agent_id": agent_id,
+            "removed_sentinels": removed, "lease_renewed": False,
+            "product_changed": False, "live_no_drain_authorized": False,
+            "original_game_uptime_verified": False, "global_release_verified": False}
+
+
+def finalize_archived_standalone_recovery(tx, agent_id, confirmation_sha256):
+    """Explicit root-local continuation after expiry; never called by SSH serve."""
+    if os.geteuid() != 0:
+        raise HoldPreparationBlocked("root_archived_release_required")
+    paths = _standalone_recovery_paths(tx)
+    from game_uptime_privileged_flock import (
+        LOCK_PATH as HELPER, UPDATE_ADMISSION_LOCK, exclusive_privileged_helper_lock,
+        exclusive_update_admission,
+    )
+    from game_uptime_finalization_flock import LOCK_PATH as CHILD, exclusive_finalization_lock
+
+    def identity(path):
+        info = path.lstat()
+        return (info.st_dev, info.st_ino, info.st_uid, info.st_gid, info.st_mode,
+                info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    # No provisioning, no replacement of absent locks, no reopening old lease.
+    lock_paths = (UPDATE_ADMISSION_LOCK, HELPER, CHILD)
+    pins = tuple(identity(path) for path in lock_paths)
+    with exclusive_update_admission(provision=False), exclusive_finalization_lock(), exclusive_privileged_helper_lock():
+        if tuple(identity(path) for path in lock_paths) != pins:
+            raise HoldPreparationBlocked("archived_release_lock_changed")
+
+        def read():
+            return {name: _recovery_record(path, mode) for name, (path, mode) in paths.items()}
+
+        observed = read()
+        scope, _ = _review_archived_recovery(tx, agent_id, confirmation_sha256, observed, now=int(time.time()))
+        # The exact historical root records must survive; they are not
+        # rewritten to pretend that original PIDs survived a reboot.
+        state = PENDING_PATH.parent
+        witness_files = {
+            "game_witness": state / ("game-witness-" + tx + ".json"),
+            "daemon_witness": state / ("agent-daemon-witness-" + tx + ".json"),
+            "ack": state / ("quiescence-ack-" + tx + ".json"),
+        }
+        def read_witnesses():
+            return {name: _recovery_record(path, 0o600) for name, path in witness_files.items()}
+        witnesses = read_witnesses()
+        for name, kind in (("game_witness", "DSM928InstalledGameIdentityWitness"),
+                           ("daemon_witness", "DSM928InstalledStandaloneAgentWitness")):
+            body = witnesses[name]
+            if type(body) is not dict or type(body.get("snapshot")) is not dict or _recovery_bytes(body) != _recovery_bytes({
+                    "kind": kind, "schema_version": 1, "transaction_id": tx,
+                    "release_sha256": scope["release_sha256"], "agent_id": agent_id,
+                    "snapshot": body["snapshot"], "live_no_drain_authorized": False}):
+                raise HoldPreparationBlocked("archived_release_original_witness_missing_or_conflicting")
+        expected_ack = {"kind": "DSM928AgentQuiescenceAck", "schema_version": 1,
+                        **scope, "agent_id": agent_id, "cooperating_local_lock_families_retained": 2,
+                        "persistent_hold_prepared": True, "managed_systemd_work_quiescent": True,
+                        "managed_cron_inventory_clear": True, "live_no_drain_authorized": False}
+        if _recovery_bytes(witnesses["ack"]) != _recovery_bytes(expected_ack):
+            raise HoldPreparationBlocked("archived_release_original_ack_missing_or_conflicting")
+        _check_installed_systemd_work()
+        games, daemon = _installed_game_snapshot(), _installed_agent_daemon_snapshot()
+
+        def checkpoint():
+            if tuple(identity(path) for path in lock_paths) != pins:
+                raise HoldPreparationBlocked("archived_release_lock_changed")
+            if _recovery_bytes(read_witnesses()) != _recovery_bytes(witnesses):
+                raise HoldPreparationBlocked("archived_release_original_witness_changed")
+            _check_installed_systemd_work()
+            if _installed_game_snapshot() != games or _installed_agent_daemon_snapshot() != daemon:
+                raise HoldPreparationBlocked("archived_release_current_process_identity_changed")
+
+        def remove(name, expected):
+            path, mode = paths[name]
+            if name not in _ARCHIVED_RELEASE_ORDER:
+                raise HoldPreparationBlocked("archived_release_unexpected_path")
+            before = identity(path)
+            if _recovery_bytes(_recovery_record(path, mode)) != _recovery_bytes(expected):
+                raise HoldPreparationBlocked("archived_release_sentinel_changed")
+            folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                named = os.stat(path.name, dir_fd=folder, follow_symlinks=False)
+                found = (named.st_dev, named.st_ino, named.st_uid, named.st_gid, named.st_mode,
+                         named.st_nlink, named.st_size, named.st_mtime_ns, named.st_ctime_ns)
+                if found != before or identity(path) != before:
+                    raise HoldPreparationBlocked("archived_release_sentinel_changed")
+                os.unlink(path.name, dir_fd=folder)
+                os.fsync(folder)
+            finally:
+                os.close(folder)
+
+        # Recheck against the exact observation made under the exclusive locks.
+        checkpoint()
+        if _recovery_bytes(read()) != _recovery_bytes(observed):
+            raise HoldPreparationBlocked("archived_release_evidence_changed")
+        return _complete_archived_release(tx, agent_id, confirmation_sha256,
+                                          read=read, remove=remove, checkpoint=checkpoint,
+                                          now=lambda: int(time.time()))
 
 
 def _recovery_inspection_request(request, local_agent_id):
