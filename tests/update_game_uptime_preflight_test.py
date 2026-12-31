@@ -1129,6 +1129,122 @@ class RecoveryInspectionTest(unittest.TestCase):
                             self.assertTrue(retained["remote_agents_acked"])
                         writer.assert_called_once_with("vps", ack, False)
 
+    def recovery_coordinator(self):
+        import sys
+        from unittest.mock import patch
+        with patch.object(sys, "path", [str(ROOT / "agents/linux/runtime"), *sys.path]):
+            import game_uptime_hold_coordinator as coordinator
+        return coordinator
+
+    def remote_terminal_fixture(self):
+        c = self.recovery_coordinator()
+        decision = {"outcome": "verified", "journal_sha256": "e"*64}
+        sentinels = c._recovery_expected_sentinels(self.scope)
+        records = {name: None for name in sentinels}
+        terminal = c._agent_terminal_payload(self.scope, "vps", decision)
+        confirmation = c._installed_confirmation(self.scope, "hybrid", self.scope["expected_agent_ids"], **decision)
+        evidence = {name: {"content": c._recovery_bytes(body).decode(),
+                            "sha256": hashlib.sha256(c._recovery_bytes(body)).hexdigest()}
+                    for name, body in sentinels.items()}
+        archive = {"kind": "DSM928ArchivedInstalledHold", "schema_version": 1,
+                   "transaction_id": self.tx, **decision, "evidence": evidence,
+                   "confirmation_sha256": hashlib.sha256(c._recovery_bytes(confirmation)).hexdigest(),
+                   "live_no_drain_authorized": False}
+        records.update(terminal=terminal, confirmation=confirmation, archive=archive)
+        return c, decision, sentinels, records
+
+    def test_remote_terminal_reconciliation_distinguishes_partial_release_and_conflict(self):
+        c, decision, sentinels, records = self.remote_terminal_fixture()
+        def classify():
+            before = self.copy(records)
+            result = c._classify_standalone_recovery(self.scope, "vps", "hybrid", decision, records)
+            self.assertEqual(before, records)
+            return result
+        self.assertEqual(classify()["state"], "archive_matched_sentinels_absent")
+        records["no-drain-pending.json"] = sentinels["no-drain-pending.json"]
+        self.assertEqual(classify()["state"], "archive_matched_sentinels_remaining")
+        records["no-drain-pending.json"] = {**sentinels["no-drain-pending.json"], "transaction_id": "f"*32}
+        self.assertEqual(classify()["state"], "sentinel_conflict")
+        records["no-drain-pending.json"] = None
+        records["archive"] = None
+        self.assertEqual(classify()["state"], "terminal_confirmation_without_archive")
+        records["confirmation"] = None
+        self.assertEqual(classify()["state"], "terminal_recorded_without_confirmation")
+        records["terminal"] = None
+        self.assertEqual(classify()["state"], "no_matching_evidence")
+        records["no-drain-pending.json"] = sentinels["no-drain-pending.json"]
+        self.assertEqual(classify()["state"], "sentinels_without_terminal")
+
+    def test_remote_terminal_reconciliation_rejects_wrong_journal_and_archive(self):
+        c, decision, sentinels, records = self.remote_terminal_fixture()
+        for wrong in (None, {**decision, "journal_sha256": "f"*64}):
+            with self.assertRaisesRegex(c.HoldPreparationBlocked, "terminal_decision_conflict"):
+                c._classify_standalone_recovery(self.scope, "vps", "hybrid", wrong, records)
+        records["archive"]["evidence"]["no-drain-pending.json"]["sha256"] = "f"*64
+        with self.assertRaisesRegex(c.HoldPreparationBlocked, "archive_binding_conflict"):
+            c._classify_standalone_recovery(self.scope, "vps", "hybrid", decision, records)
+
+    def test_expired_remote_inspection_does_not_enter_scope_factory(self):
+        from unittest.mock import patch, Mock
+        c, decision, sentinels, records = self.remote_terminal_fixture()
+        request = {**self.scope, "protocol": c._SESSION_PROTOCOL, "action": "inspect_recovery",
+                   "agent_id": "vps", "challenge": "a"*32, "local_hybrid_agent_id": "hybrid",
+                   "decision": decision}
+        source = Mock(return_value=c._classify_standalone_recovery(self.scope, "vps", "hybrid", decision, records))
+        factory = Mock(side_effect=AssertionError("must not acquire a fence"))
+        with patch.object(c, "_session_read", return_value=request), \
+             patch.object(c, "_session_write") as writer, \
+             patch.object(c, "_inspect_standalone_recovery", source):
+            c.serve_prepared_agent_session(101, 102, local_agent_id="vps", scope_factory=factory, now=lambda: 2000)
+        factory.assert_not_called()
+        source.assert_called_once_with(self.scope, "vps", "hybrid", decision)
+        self.assertIs(writer.call_args.args[1]["maintenance_state_changed"], False)
+        self.assertEqual(writer.call_args.args[1]["observation"]["state"], "archive_matched_sentinels_absent")
+
+    def test_expired_recovery_inspection_over_real_duplex_socket(self):
+        import socket
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch, Mock
+        c, decision, sentinels, records = self.remote_terminal_fixture()
+        observation = c._classify_standalone_recovery(self.scope, "vps", "hybrid", decision, records)
+        factory = Mock(side_effect=AssertionError("must not acquire a fence"))
+        left, right = socket.socketpair()
+        with left, right, ThreadPoolExecutor(max_workers=1) as pool, \
+             patch.object(c, "_inspect_standalone_recovery", return_value=observation):
+            future = pool.submit(c.serve_prepared_agent_session, right.fileno(), right.fileno(),
+                                 local_agent_id="vps", scope_factory=factory, now=lambda: 2000)
+            reply = c.inspect_agent_recovery_session(left.fileno(), left.fileno(), scope=self.scope,
+                                                       agent_id="vps", hybrid="hybrid", decision=decision)
+            future.result(timeout=5)
+        self.assertEqual(reply, observation)
+        factory.assert_not_called()
+
+    def test_remote_inspection_challenge_and_state_must_match(self):
+        from unittest.mock import patch
+        c, decision, sentinels, records = self.remote_terminal_fixture()
+        observation = c._classify_standalone_recovery(self.scope, "vps", "hybrid", decision, records)
+        for mutation in ("none", "challenge", "state", "bool"):
+            with self.subTest(mutation=mutation), patch.object(c, "_session_write") as writer:
+                def response(*args):
+                    request = writer.call_args.args[1]
+                    reply = {**request, "action": "recovery_inspected", "observation": self.copy(observation),
+                             "maintenance_state_changed": False, "live_no_drain_authorized": False}
+                    if mutation == "challenge":
+                        reply["challenge"] = "f"*32
+                    if mutation == "state":
+                        reply["observation"]["state"] = "no_matching_evidence"
+                    if mutation == "bool":
+                        reply["observation"]["archive_matched"] = 1
+                    return reply
+                with patch.object(c, "_session_read", side_effect=response):
+                    if mutation == "none":
+                        self.assertEqual(c.inspect_agent_recovery_session(101, 102, scope=self.scope,
+                                         agent_id="vps", hybrid="hybrid", decision=decision), observation)
+                    else:
+                        with self.assertRaises(c.HoldPreparationBlocked):
+                            c.inspect_agent_recovery_session(101, 102, scope=self.scope,
+                                agent_id="vps", hybrid="hybrid", decision=decision)
+
     def test_evidence_reader_rejects_untrusted_noncanonical_or_linked_inputs(self):
         import os
         with tempfile.TemporaryDirectory() as folder:

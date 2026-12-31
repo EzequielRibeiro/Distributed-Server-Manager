@@ -1295,7 +1295,7 @@ def _classify_recovery_evidence(tx, records, *, now, boot_id):
             "lease_renewed": False, "remote_release_verified": False}
 
 
-def inspect_recovery(tx):
+def inspect_recovery(tx, *, distributed=False):
     """Read historical facts after expiry/reboot; never acquire or release a fence."""
     _require_trusted_snapshot_code()
     if type(tx) is not str or not re.fullmatch(r"[0-9a-f]{32}", tx):
@@ -1339,6 +1339,30 @@ def inspect_recovery(tx):
         return boot
     boot, records = read_boot(), read_all()
     result = _classify_recovery_evidence(tx, records, now=int(time.time()), boot_id=boot)
+    if distributed:
+        manifest = records["admission"][0]
+        scope = manifest["scope"]
+        decision = None
+        if result["journal_status"] in ("verified", "rolled_back", "recovered_rollback"):
+            decision = {"outcome": result["journal_status"],
+                        "journal_sha256": records["report"][1]}
+        with _installed_runtime_imports():
+            from game_uptime_ssh_transport import inspect_ssh_agent_recovery
+            observations = inspect_ssh_agent_recovery(
+                scope=scope, local_hybrid_agent_id=manifest["local_hybrid_agent_id"], decision=decision)
+        expected = set(scope["expected_agent_ids"]) - {manifest["local_hybrid_agent_id"]}
+        if set(observations) != expected:
+            raise InstalledTransactionBlocked("inspection_remote_inventory_incomplete")
+        result["remote_terminal_observations"] = observations
+        if any(value["state"] == "blocked_or_unreachable" for value in observations.values()):
+            result["blockers"].append("remote_terminal_inspection_incomplete")
+        if any(value["state"] == "archive_matched_sentinels_remaining" for value in observations.values()):
+            result["blockers"].append("remote_partial_release_observed")
+        if any(value["state"] == "sentinel_conflict" for value in observations.values()):
+            result["blockers"].append("remote_sentinel_conflict")
+        result["blockers"].sort()
+        # These are sequential observations, not a distributed retained fence.
+        # They never remove the original recovery blockers or authorize release.
     if read_all() != records or read_boot() != boot:
         raise InstalledTransactionBlocked("inspection_evidence_changed_during_observation")
     return result
@@ -1346,8 +1370,8 @@ def inspect_recovery(tx):
 
 def main():
     try:
-        if len(sys.argv) == 3 and sys.argv[1] == "--inspect-recovery":
-            result = inspect_recovery(sys.argv[2])
+        if len(sys.argv) == 3 and sys.argv[1] in ("--inspect-recovery", "--inspect-distributed-recovery"):
+            result = inspect_recovery(sys.argv[2], distributed=sys.argv[1] == "--inspect-distributed-recovery")
         elif len(sys.argv) == 3 and sys.argv[1] == "--recover":
             result = recover(sys.argv[2])
         elif sys.argv[1:] == ["--provision-operational-inputs"]:

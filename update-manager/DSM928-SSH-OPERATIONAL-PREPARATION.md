@@ -450,5 +450,25 @@ Não usar como aprovação de `--recover`, não renovar lease, não executar
 novo PREPARE/APPLY, não recriar o marcador de /run e não excluir sentinelas.
 O fluxo de recuperação executável continua aceitando exclusivamente a
 janela original válida e suas proteções preexistentes. A reconciliação
-operacional após expiração/reboot e a confirmação de liberação parcial
-continuam pendentes de implementação e homologação em réplicas isoladas.
+operacional **mutável** após expiração/reboot continua pendente de implementação
+e homologação em réplicas isoladas.
+
+Para inspecionar também os recibos terminais dos Agents standalone, usando
+o inventário imutável, as identidades SSH pinadas e o comando autorizado
+já existente:
+
+```bash
+python3 -I -S -B "$owner/game-uptime-installed-transaction.py" --inspect-distributed-recovery <id>
+```
+
+A consulta exige o snapshot atualizado e compatível em todos os hosts.
+Utiliza challenge independente por sessão, não requer lease válido e não
+abre PREPARE, RECOVER ou RELEASE. Compara a decisão terminal do Controller
+com terminal, confirmação global, arquivo e sentinelas no Agent. Um Agent
+inacessível ou incompatível aparece como `blocked_or_unreachable`; não é
+excluído do inventário. `archive_matched_sentinels_remaining` evidencia
+uma liberação incompleta, e `archive_matched_sentinels_absent` indica somente
+a correspondência dos artefatos e ausência observada das sentinelas.
+Nenhum estado comprova fencing atual, integridade do produto, PIDs,
+liberação global ou autorização de recuperação. Não usa a consulta para
+limpar sentinelas, reemitir decisões ou renovar o lease.

@@ -259,6 +259,37 @@ def retain_ssh_agent_sessions(*, transaction_id, release_sha256, issued_at,
                    "live_no_drain_authorized": False}
 
 
+def inspect_ssh_agent_recovery(*, scope, local_hybrid_agent_id, decision):
+    """Read historical terminal evidence from every pinned standalone endpoint."""
+    _snapshot_trusted()
+    if str(LIBEXEC) not in sys.path:
+        raise SSHTransportBlocked("audited_snapshot_import_path_required")
+    from game_uptime_hold_coordinator import inspect_agent_recovery_session, _session_scope
+    validated = _session_scope(scope["transaction_id"], scope["release_sha256"], scope["issued_at"],
+                               scope["expires_at"], scope["expected_agent_ids"])
+    if scope != validated or type(local_hybrid_agent_id) is not str or local_hybrid_agent_id not in scope["expected_agent_ids"]:
+        raise SSHTransportBlocked("invalid_recovery_inspection_scope")
+    for directory in (Path("/etc"), TRUST_DIR):
+        _root_directory(directory)
+    if _root_file(LOCAL_ID, 192) != (local_hybrid_agent_id + "\n").encode("ascii"):
+        raise SSHTransportBlocked("pinned_local_hybrid_identity_mismatch")
+    ids = [agent for agent in scope["expected_agent_ids"] if agent != local_hybrid_agent_id]
+    if not ids:
+        return {}
+    results = {}
+    with _pinned_ssh_openers(ids) as openers:
+        for agent, opener in sorted(openers.items()):
+            try:
+                with opener() as (read_fd, write_fd):
+                    results[agent] = inspect_agent_recovery_session(
+                        read_fd, write_fd, scope=scope, agent_id=agent,
+                        hybrid=local_hybrid_agent_id, decision=decision)
+            except (OSError, RuntimeError, ValueError):
+                # Never omit an unreachable or incompatible participant.
+                results[agent] = {"state": "blocked_or_unreachable"}
+    return results
+
+
 def probe_ssh_agent_sessions(expected_agent_ids):
     """Read-only operational preflight, one authenticated probe per pinned host.
 
