@@ -508,3 +508,25 @@ dos recibos e nova inspeção. Não autoriza atualizar ou reiniciar jogos,
 recuperar produto, liberar Controller/Hybrid, criar decisão, liberar Agent
 sem arquivo terminal, ou declarar liberação global. O fluxo normal de
 recuperação e as proteções de produção continuam inalterados.
+
+
+#### Homologação automatizada isolada
+
+O ensaio opt-in `tests/update_game_uptime_archived_release_rehearsal_test.py`
+executa a rotina instalada de finalização em um chroot privado e temporário;
+mantém as implementações reais de flock, validação de arquivos de root,
+unlink e fsync. Exercita bloqueio independente dos três locks, finalização
+após perda do marcador volátil, integridade de binding, permissão e symlink,
+lock ausente sem provisionamento, e interrupção abrupta após cada fsync com
+retomada e idempotência. Os registros terminais e os inodes dos locks intactos
+são conferidos. As observações de systemd/daemon/jogos são simuladas, sem
+inspecionar serviços do host; isso não constitui prova de uptime de jogos
+ou homologação SSH em hosts reais.
+
+O workflow de diagnóstico executa o ensaio no runner descartável. Em um
+laboratório Linux com user namespaces habilitados, também pode ser executado
+sem elevar privilégios no host:
+
+```bash
+CAPIVARA_DSM928_ARCHIVED_RELEASE_E2E=1 unshare -Ur python3 -B tests/update_game_uptime_archived_release_rehearsal_test.py
+```

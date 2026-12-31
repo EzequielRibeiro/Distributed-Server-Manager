@@ -204,3 +204,10 @@ jobs:
               echo "Documentation-only PR: no systemd service execution needed"
               ;;
           esac
+      - name: Rehearse archived standalone release with real locks in a disposable chroot
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e /opt/dsm/runtime/hybrid-instance-storage
+          sudo env CAPIVARA_DSM928_ARCHIVED_RELEASE_E2E=1 \
+            timeout 120s python3 -B tests/update_game_uptime_archived_release_rehearsal_test.py
