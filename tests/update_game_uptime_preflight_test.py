@@ -908,6 +908,7 @@ class RecoveryInspectionTest(unittest.TestCase):
         self.records = {key: None for key in ("admission", "report", "distributed", "prepared",
                                               "apply", "game_witness", "archive", "pending",
                                               "hold", "binding", "inventory")}
+        self.records["quiescence_receipts"] = {"hybrid": None, "vps": None}
         self.put("admission", self.admission)
 
     def put(self, key, value):
@@ -1024,6 +1025,109 @@ class RecoveryInspectionTest(unittest.TestCase):
         self.put("archive", {**correct_archive, "journal_sha256": "e"*64})
         with self.assertRaisesRegex(self.owner.InstalledTransactionBlocked, "archive_binding_mismatch"):
             self.inspect()
+
+    def receipt(self, agent, *, recovery=False):
+        import json
+        if agent == "hybrid":
+            body = {"kind": "DSM928ControllerQuiescenceAck", "schema_version": 1,
+                    **self.binding, "local_hybrid_agent_id": agent,
+                    "expected_agent_ids": self.scope["expected_agent_ids"],
+                    "controller_registry_inventory_matched": True,
+                    "controller_worker_flocks_retained": True,
+                    "managed_mutator_coverage_clear": True, "managed_systemd_work_quiescent": True,
+                    "live_no_drain_authorized": False}
+        else:
+            ack = {"kind": "DSM928AgentQuiescenceAck", "schema_version": 1,
+                   **self.binding, "agent_id": agent, "expected_agent_ids": self.scope["expected_agent_ids"],
+                   "cooperating_local_lock_families_retained": 2, "persistent_hold_prepared": True,
+                   "managed_systemd_work_quiescent": True, "managed_cron_inventory_clear": True,
+                   "live_no_drain_authorized": False}
+            digest = hashlib.sha256((json.dumps(ack, sort_keys=True, separators=(",", ":"))+"\n").encode()).hexdigest()
+            body = {"kind": "DSM928ControllerReceivedAgentAck", "schema_version": 1,
+                    **self.binding, "agent_id": agent, "recovery_scope": recovery,
+                    "ack": {**ack, "sha256": digest}, "live_no_drain_authorized": False}
+        return body, hashlib.sha256((json.dumps(body, sort_keys=True, separators=(",", ":"))+"\n").encode()).hexdigest()
+
+    def test_historical_received_ack_is_not_current_remote_evidence(self):
+        self.prepared()
+        self.records["quiescence_receipts"]["hybrid"] = self.receipt("hybrid")
+        result = self.inspect()
+        self.assertEqual(result["historical_quiescence_receipts"], {"hybrid": "historical_match", "vps": "missing"})
+        self.assertIn("historical_quiescence_receipts_incomplete", result["blockers"])
+        self.records["quiescence_receipts"]["vps"] = self.receipt("vps", recovery=True)
+        result = self.inspect(now=1900, boot="22222222-2222-2222-2222-222222222222")
+        self.assertEqual(result["historical_quiescence_receipts"], {"hybrid": "historical_match", "vps": "historical_match"})
+        self.assertNotIn("historical_quiescence_receipts_incomplete", result["blockers"])
+        self.assertIs(result["current_remote_quiescence_verified"], False)
+        self.assertEqual(result["lease_state"], "expired")
+
+    def test_historical_remote_ack_rejects_cross_transaction_and_type_confusion(self):
+        for field, value in (("agent_id", "other"), ("transaction_id", "f"*32),
+                             ("release_sha256", "f"*64), ("recovery_scope", 1),
+                             ("schema_version", True), ("expires_at", 1901)):
+            with self.subTest(field=field):
+                body, digest = self.receipt("vps")
+                body[field] = value
+                self.records["quiescence_receipts"]["vps"] = (body, digest)
+                with self.assertRaisesRegex(self.owner.InstalledTransactionBlocked, "ack_binding_mismatch"):
+                    self.inspect()
+
+    def test_historical_ack_rejects_inner_hash_inventory_and_local_role_mismatch(self):
+        for field, value in (("sha256", "f"*64), ("expected_agent_ids", ["vps"]),
+                             ("cooperating_local_lock_families_retained", True),
+                             ("live_no_drain_authorized", 0)):
+            with self.subTest(field=field):
+                body, digest = self.receipt("vps")
+                body["ack"][field] = value
+                self.records["quiescence_receipts"]["vps"] = (body, digest)
+                with self.assertRaisesRegex(self.owner.InstalledTransactionBlocked, "ack_binding_mismatch"):
+                    self.inspect()
+        self.records["quiescence_receipts"]["vps"] = self.receipt("vps")
+        self.records["quiescence_receipts"]["hybrid"] = self.receipt("vps")
+        with self.assertRaisesRegex(self.owner.InstalledTransactionBlocked, "ack_binding_mismatch"):
+            self.inspect()
+
+    def test_session_persists_ack_only_after_complete_response_validation(self):
+        import sys
+        from contextlib import nullcontext
+        from unittest.mock import patch, Mock
+        with patch.object(sys, "path", [str(ROOT / "agents/linux/runtime"), *sys.path]):
+            import game_uptime_hold_coordinator as coordinator
+        request = {}
+        ack = self.receipt("vps")[0]["ack"]
+
+        def write(fd, message, deadline):
+            request.clear()
+            request.update(message)
+
+        def reply(invalid):
+            action = {"prepare": "prepared", "checkpoint": "retained", "close": "closed"}[request["action"]]
+            return {**self.scope, "protocol": coordinator._SESSION_PROTOCOL,
+                    "action": action, "agent_id": "vps",
+                    "challenge": "f"*32 if invalid else request["challenge"], "session_id": "d"*32,
+                    "persistent_journal_prepared": True, "recovery_scope_only": False,
+                    "cooperating_local_lock_families_retained": 2, "quiescence_ack": ack,
+                    "external_jobs_acked": True, "remote_agents_acked": True,
+                    "live_no_drain_authorized": False}
+
+        for invalid in (True, False):
+            with self.subTest(invalid=invalid):
+                writer = Mock(return_value=True)
+                with patch.object(coordinator, "_session_write", side_effect=write), \
+                     patch.object(coordinator, "_session_read", side_effect=lambda *args: reply(invalid)):
+                    session = coordinator.retain_distributed_agent_sessions(
+                        **self.scope, local_hybrid_agent_id="hybrid",
+                        session_openers={"vps": lambda: nullcontext((101, 102))},
+                        ack_writer=writer, now=lambda: 1500)
+                    if invalid:
+                        with self.assertRaises(coordinator.HoldPreparationBlocked):
+                            with session:
+                                self.fail("invalid session entered")
+                        writer.assert_not_called()
+                    else:
+                        with session as retained:
+                            self.assertTrue(retained["remote_agents_acked"])
+                        writer.assert_called_once_with("vps", ack, False)
 
     def test_evidence_reader_rejects_untrusted_noncanonical_or_linked_inputs(self):
         import os

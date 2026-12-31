@@ -436,6 +436,16 @@ snapshot distribuído atômico, não verifica o estado atual dos produtos,
 daemons, jogos nem dos participantes remotos e não prova que os holds
 foram liberados. Arquivo terminal local não substitui recibos remotos.
 
+O campo `historical_quiescence_receipts` correlaciona o ACK local e os ACKs
+remotos gravados pelo Controller com o inventário imutável de admissão,
+ID de transação, digest da release, janela original e hash do ACK interno.
+`historical_match` significa somente correspondência histórica; `missing`
+indica ausência de recibo. Divergência de conteúdo bloqueia a inspeção.
+`current_remote_quiescence_verified` permanece falso, mesmo se todos os
+recibos históricos coincidirem. O protocolo de sessão só persiste novos
+ACKs recebidos após validar a resposta integral da sessão; recibos antigos
+não demonstram que essa validação foi concluída.
+
 Não usar como aprovação de `--recover`, não renovar lease, não executar
 novo PREPARE/APPLY, não recriar o marcador de /run e não excluir sentinelas.
 O fluxo de recuperação executável continua aceitando exclusivamente a

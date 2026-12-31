@@ -1408,16 +1408,6 @@ def retain_distributed_agent_sessions(*, transaction_id: str, release_sha256: st
         if (ack != {**ack_payload, "sha256": ack_digest}
                 or type(recovering_this_agent) is not bool):
             raise HoldPreparationBlocked("distributed_quiescence_ack_invalid")
-        if action == initial_action:
-            if ack_writer is None:
-                if now is None:
-                    raise HoldPreparationBlocked("durable_controller_ack_writer_required")
-            elif ack_writer(agent, ack, recovering_this_agent) is not True:
-                raise HoldPreparationBlocked("controller_durable_agent_ack_write_failed")
-            durable_acks[agent] = ack
-            agent_recovery_modes[agent] = recovering_this_agent
-        elif durable_acks.get(agent) != ack or agent_recovery_modes.get(agent) is not recovering_this_agent:
-            raise HoldPreparationBlocked("distributed_agent_ack_changed")
         response_decision = decision
         if action == "release_installed":
             confirmation = decision["confirmation"]
@@ -1446,6 +1436,16 @@ def retain_distributed_agent_sessions(*, transaction_id: str, release_sha256: st
             or (action == initial_action and any(
                     old_session == session_id for _, _, old_session in sessions.values()))):
             raise HoldPreparationBlocked("distributed_agent_session_receipt_invalid")
+        if action == initial_action:
+            if ack_writer is None:
+                if now is None:
+                    raise HoldPreparationBlocked("durable_controller_ack_writer_required")
+            elif ack_writer(agent, ack, recovering_this_agent) is not True:
+                raise HoldPreparationBlocked("controller_durable_agent_ack_write_failed")
+            durable_acks[agent] = ack
+            agent_recovery_modes[agent] = recovering_this_agent
+        elif durable_acks.get(agent) != ack or agent_recovery_modes.get(agent) is not recovering_this_agent:
+            raise HoldPreparationBlocked("distributed_agent_ack_changed")
         sessions[agent] = (read_fd, write_fd, session_id)
     def checkpoint():
         nonlocal active

@@ -1061,6 +1061,56 @@ def _read_inspection_json(path, *, mode=0o600, owner=0, maximum=65536):
     return value, hashlib.sha256(raw).hexdigest()
 
 
+def _historical_quiescence_receipts(scope, hybrid, receipts):
+    """Match only Controller-persisted evidence, not present remote state."""
+    ids = scope["expected_agent_ids"]
+    binding = {key: scope[key] for key in ("transaction_id", "release_sha256",
+                                           "issued_at", "expires_at")}
+    if set(receipts) != set(ids):
+        raise InstalledTransactionBlocked("inspection_receipt_inventory_mismatch")
+
+    def canonical(value):
+        return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+    states = {}
+    for agent in ids:
+        record = receipts[agent]
+        if record is None:
+            states[agent] = "missing"
+            continue
+        body = record[0]
+        if agent == hybrid:
+            expected = {
+                "kind": "DSM928ControllerQuiescenceAck", "schema_version": 1,
+                **binding, "local_hybrid_agent_id": hybrid, "expected_agent_ids": ids,
+                "controller_registry_inventory_matched": True,
+                "controller_worker_flocks_retained": True,
+                "managed_mutator_coverage_clear": True, "managed_systemd_work_quiescent": True,
+                "live_no_drain_authorized": False,
+            }
+        else:
+            recovery = body.get("recovery_scope")
+            if type(recovery) is not bool:
+                raise InstalledTransactionBlocked("inspection_remote_ack_binding_mismatch")
+            ack = {
+                "kind": "DSM928AgentQuiescenceAck", "schema_version": 1,
+                **binding, "agent_id": agent, "expected_agent_ids": ids,
+                "cooperating_local_lock_families_retained": 2,
+                "persistent_hold_prepared": True, "managed_systemd_work_quiescent": True,
+                "managed_cron_inventory_clear": True, "live_no_drain_authorized": False,
+            }
+            expected = {
+                "kind": "DSM928ControllerReceivedAgentAck", "schema_version": 1,
+                **binding, "agent_id": agent, "recovery_scope": recovery,
+                "ack": {**ack, "sha256": hashlib.sha256(canonical(ack)).hexdigest()},
+                "live_no_drain_authorized": False,
+            }
+        if canonical(body) != canonical(expected):
+            raise InstalledTransactionBlocked("inspection_quiescence_ack_binding_mismatch")
+        states[agent] = "historical_match"
+    return states
+
+
 def _classify_recovery_evidence(tx, records, *, now, boot_id):
     """Classify local records only. A positive match never authorizes recovery."""
     if type(tx) is not str or not re.fullmatch(r"[0-9a-f]{32}", tx):
@@ -1080,6 +1130,7 @@ def _classify_recovery_evidence(tx, records, *, now, boot_id):
                             "local_hybrid_agent_id": hybrid,
                             "standalone_agent_ids": sorted(set(ids) - {hybrid}),
                             "live_no_drain_authorized": False}
+    receipt_states = _historical_quiescence_receipts(scope, hybrid, records["quiescence_receipts"])
     distributed = records["distributed"]
     if distributed is not None and distributed[0] != expected_distributed:
         raise InstalledTransactionBlocked("inspection_distributed_binding_mismatch")
@@ -1224,11 +1275,15 @@ def _classify_recovery_evidence(tx, records, *, now, boot_id):
             blockers.append("local_" + name + "_" + state)
     if archive is not None and "matched" in local_states.values():
         blockers.append("local_archive_with_remaining_sentinel")
+    if any(state == "missing" for state in receipt_states.values()):
+        blockers.append("historical_quiescence_receipts_incomplete")
     if terminal:
         blockers.append("terminal_release_requires_participant_reconciliation")
     return {"status": "inspection_only", "transaction_id": tx,
             "release_sha256": digest, "expected_agent_count": len(ids),
             "phase": phase, "journal_status": report_status,
+            "historical_quiescence_receipts": receipt_states,
+            "current_remote_quiescence_verified": False,
             "lease_state": lease, "boot_state": boot_state,
             "local_pending_state": local_states["pending"],
             "local_hold_state": local_states["hold"],
@@ -1264,8 +1319,19 @@ def inspect_recovery(tx):
         "hold": (_INSPECT_HOLD, 0o644),
     }
     def read_all():
-        return {name: _read_inspection_json(path, mode=mode)
-                for name, (path, mode) in paths.items()}
+        records = {name: _read_inspection_json(path, mode=mode)
+                   for name, (path, mode) in paths.items()}
+        if records["admission"] is None:
+            raise InstalledTransactionBlocked("immutable_admission_evidence_missing")
+        manifest = records["admission"][0]
+        _validate_admission_evidence(manifest, tx)
+        hybrid = manifest["local_hybrid_agent_id"]
+        records["quiescence_receipts"] = {
+            agent: _read_inspection_json(
+                STATE / (("distributed-local-ack-" + tx + ".json") if agent == hybrid
+                         else ("distributed-ack-" + tx + "-" + agent + ".json")))
+            for agent in manifest["scope"]["expected_agent_ids"]}
+        return records
     def read_boot():
         boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
         if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", boot):
