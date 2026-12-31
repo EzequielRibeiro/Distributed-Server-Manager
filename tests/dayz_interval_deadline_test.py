@@ -2,6 +2,8 @@
 """Contract regression for DayZ startup countdown; no live process or DB."""
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import os
+from tempfile import TemporaryDirectory
 import sys
 import unittest
 from xml.etree import ElementTree as ET
@@ -9,7 +11,7 @@ from xml.etree import ElementTree as ET
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agents" / "common"))
 from dayz_messages import (
     DayZMessagesError, DayZShutdownMessage, deadline_minutes_for_command,
-    render_shutdown_messages_xml,
+    render_shutdown_messages_xml, materialize_shutdown_messages_xml,
 )
 
 
@@ -34,6 +36,35 @@ class DayZIntervalDeadlineTest(unittest.TestCase):
         root = ET.fromstring(xml)
         self.assertEqual(root.findall("message")[0].findtext("text"), "Welcome")
         self.assertEqual(root.findall("message")[1].findtext("deadline"), "480")
+
+    def test_materialize_customer_interval_replaces_stale_shutdown(self):
+        payload = {"schedule_mode": "interval", "interval_seconds": 28800,
+                   "policy_revision": 7}
+        for previous in (125, 479):
+            with self.subTest(previous=previous), TemporaryDirectory() as directory:
+                target = Path(directory) / "messages.xml"
+                target.write_text(
+                    f"<messages><message><onconnect>1</onconnect>"
+                    f"<text>Welcome</text></message><message><deadline>{previous}</deadline>"
+                    f"<shutdown>1</shutdown><text>Old shutdown</text></message></messages>",
+                    encoding="utf-8")
+                if os.name == "posix":
+                    target.chmod(0o640)
+                before = target.stat()
+                for remaining in (previous, 1):
+                    deadline = deadline_minutes_for_command(
+                        self.command(payload, remaining), now=self.now)
+                    materialize_shutdown_messages_xml(target, DayZShutdownMessage(deadline))
+                    messages = ET.parse(target).getroot().findall("message")
+                    shutdown = [node for node in messages if node.findtext("shutdown") == "1"]
+                    self.assertEqual(len(shutdown), 1)
+                    self.assertEqual(shutdown[0].findtext("deadline"), "480")
+                    self.assertEqual(messages[0].findtext("text"), "Welcome")
+                    self.assertEqual(len(messages), 2)
+                    after = target.stat()
+                    if os.name == "posix":
+                        self.assertEqual((after.st_mode & 0o777, after.st_uid, after.st_gid),
+                                         (before.st_mode & 0o777, before.st_uid, before.st_gid))
 
     def test_fixed_and_legacy_remain_dynamic(self):
         for payload in (None, {"schema_version": 1}, {"schedule_mode": "fixed"}):
