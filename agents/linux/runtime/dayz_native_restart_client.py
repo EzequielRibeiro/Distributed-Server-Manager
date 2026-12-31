@@ -124,8 +124,15 @@ def handle_command(
         # Native XML is startup configuration, not a live countdown. Use the
         # same lock as lifecycle:start and require real adapter stopped state.
         with runtime_operation(config, instance_id, "maintenance:dayz-native-restart"):
+            record = get_instance(instance_id)
+            if (record is None or record.get("agent_id") != local_agent
+                    or str(record.get("game_id") or "").lower() != "dayz"):
+                raise PermissionError("DayZ instance ownership changed before preparation")
             require_stopped_instance(instance_status(config, instance_id))
             plan = native_restart_plan(record, deadline_minutes)
+            if interval_policy is not None:
+                from dayz_interval_reconcile_fence import hold
+                hold(STATE_DIR, record, command_id, interval_policy)
             path = materialize_shutdown_messages_xml(
                 Path(plan.messages_path), plan.message,
             )

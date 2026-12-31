@@ -179,6 +179,10 @@ def lifecycle(config: dict[str, Any], instance_id: str, action: str, *, native_b
             if native_bootstrap.get("interval_policy") is not None:
                 from dayz_native_preparation_guard import require_stopped_instance
                 require_stopped_instance(status(config, instance_id))
+                # Durable before adapter.start: reconciliation must not race
+                # the prepared window, including across Agent crashes.
+                from dayz_interval_reconcile_fence import hold
+                hold(STATE_DIR,record,native_bootstrap["command_id"],native_bootstrap["interval_policy"],authorized=True)
         if action in {"start","restart"} and isinstance(record.get("catalog_runtime_policy"),dict):
             from privileged_firewall import reconcile as reconcile_firewall
             firewall=reconcile_firewall(record)
@@ -207,6 +211,9 @@ def lifecycle(config: dict[str, Any], instance_id: str, action: str, *, native_b
                 interval_start_requested=time.monotonic_ns()//1000
             result=getattr(adapter,action)(record)
         state=result.get("state") if isinstance(result,dict) else None;observed_state=_observed_state(state if isinstance(state,dict) else None,record.get("observed_state"));updated=dict(record);updated["desired_state"]="stopped" if action=="stop" else "running";updated["observed_state"]=observed_state;register_instance(updated)
+        if action in {"start","restart"} and observed_state=="running" and interval_start_requested is None:
+            from dayz_interval_reconcile_fence import release_after_explicit_start
+            release_after_explicit_start(STATE_DIR,record)
         if action=="stop" and isinstance(record.get("catalog_runtime_policy"),dict):
             from privileged_firewall import remove as remove_firewall
             firewall=remove_firewall(record)

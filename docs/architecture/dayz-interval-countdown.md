@@ -210,3 +210,33 @@ No ticket directory, hook, or service change is installed by this increment.
 fixture; CI now explicitly discovers all interval tests. The trusted
 pre-start producer, package/unit integration and reconciliation arbitration
 remain outstanding. Validate with real systemd/DayZ before enabling production.
+
+## Reconciliation arbitration and durable authorized pre-start input
+
+CI for caf6a37: 36/38 completed successfully (DayZ Native Restart included);
+the two publication readiness gates remain failed under the release hold.
+An Agent-local, fsynced per-instance interval fence now precedes XML
+materialization and survives crashes and native process exit. The explicit
+typed start updates the fence to authorized only after validating the
+preparation receipt and stopped state. Neither elapsed wall time, a forced
+reconcile, missing runtime materialization, nor a failed/malformed preparation
+can implicitly release an existing fence. Normal reconciliation checks it
+before migration/rematerialization and again immediately before adapter
+start; direct materialization reconcile also observes the fence. An
+observable stopped interval is reported as held, not retry failure.
+An explicit successfully running non-interval start/restart clears it;
+ordinary non-DayZ instances and requested stops are unaffected.
+
+The authorized fence and matching completed receipt now form the local input
+for a pre-start ticket. The helper rejects merely prepared or superseded
+commands and delegates to exact digest/mission/XML verification. It must be
+called in a trusted real pre-start execution context; it does not itself
+install a privileged hook or write the root-owned heartbeat ticket.
+The privileged producer/install path and physical systemd/DayZ reboot test
+remain outstanding. A genuine unexpected crash of a fenced game intentionally
+requires Controller-authorized startup; an uncontrolled auto-start would
+invalidate the countdown. No VPS modification, restart or release.
+
+Local: 47 focused tests and 5 static parity tests passed; 2 additional
+runtime reconciliation cases are wired into the existing full-repository
+CI suite (cannot execute them locally with the partial fixture).
