@@ -36,11 +36,12 @@ class ArchivedReleaseChrootRehearsal(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.assertEqual(self.root.stat().st_uid, 0)
         self.assertEqual(self.root.stat().st_mode & 0o777, 0o700)
+        self.agent_id = getattr(self, "AGENT_ID", "standalone")
         self.tx = "a" * 32
         self.scope = {"transaction_id": self.tx, "release_sha256": "b" * 64,
                       "issued_at": 1000, "expires_at": 1900,
-                      "expected_agent_ids": ["hybrid", "standalone"]}
-        self.decision = {"outcome": "verified", "journal_sha256": "c" * 64}
+                      "expected_agent_ids": list(getattr(self, "AGENT_IDS", ["hybrid", "standalone"]))}
+        self.decision = getattr(self, "DECISION", {"outcome": "verified", "journal_sha256": "c" * 64})
         self.confirmation = self.c._installed_confirmation(
             self.scope, "hybrid", self.scope["expected_agent_ids"], **self.decision)
         self.digest = hashlib.sha256(self.c._recovery_bytes(self.confirmation)).hexdigest()
@@ -63,7 +64,7 @@ class ArchivedReleaseChrootRehearsal(unittest.TestCase):
         for name, body in self.sentinels.items():
             self.write(self.sentinel_paths[name], body,
                        0o644 if name in ("no-drain-maintenance.json", "no-drain-release-binding.json") else 0o600)
-        terminal = self.c._agent_terminal_payload(self.scope, "standalone", self.decision)
+        terminal = self.c._agent_terminal_payload(self.scope, self.agent_id, self.decision)
         evidence = {}
         for name, body in self.sentinels.items():
             raw = self.c._recovery_bytes(body)
@@ -79,11 +80,11 @@ class ArchivedReleaseChrootRehearsal(unittest.TestCase):
                              ("agent-daemon-witness-", "DSM928InstalledStandaloneAgentWitness")):
             self.write(self.state + "/" + prefix + self.tx + ".json",
                        {"kind": kind, "schema_version": 1, "transaction_id": self.tx,
-                        "release_sha256": self.scope["release_sha256"], "agent_id": "standalone",
+                        "release_sha256": self.scope["release_sha256"], "agent_id": self.agent_id,
                         "snapshot": {"original_boot": "fixture"}, "live_no_drain_authorized": False}, 0o600)
         self.write(self.state + "/quiescence-ack-" + self.tx + ".json",
                    {"kind": "DSM928AgentQuiescenceAck", "schema_version": 1, **self.scope,
-                    "agent_id": "standalone", "cooperating_local_lock_families_retained": 2,
+                    "agent_id": self.agent_id, "cooperating_local_lock_families_retained": 2,
                     "persistent_hold_prepared": True, "managed_systemd_work_quiescent": True,
                     "managed_cron_inventory_clear": True, "live_no_drain_authorized": False}, 0o600)
         self.immutable = self.immutable_bytes()
@@ -133,7 +134,7 @@ class ArchivedReleaseChrootRehearsal(unittest.TestCase):
                         if calls == crash_after:
                             os._exit(97)
                     os.fsync = interrupt
-                result = self.c.finalize_archived_standalone_recovery(self.tx, "standalone", self.digest)
+                result = self.c.finalize_archived_standalone_recovery(self.tx, self.agent_id, self.digest)
                 os.write(writer, json.dumps(result).encode())
                 os._exit(0)
             except (OSError, RuntimeError, ValueError) as exc:
@@ -318,7 +319,7 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
         self.write(self.state + "/distributed-transaction-" + self.tx + ".json",
                    {"kind": "DSM928DistributedTransaction", "schema_version": 1, **binding,
                     "participant_agent_ids": self.scope["expected_agent_ids"], "local_hybrid_agent_id": "hybrid",
-                    "standalone_agent_ids": ["standalone"], "live_no_drain_authorized": False}, 0o600)
+                    "standalone_agent_ids": self.scope["expected_agent_ids"][1:], "live_no_drain_authorized": False}, 0o600)
         for phase, prefix in (("prepared", "distributed-prepared-"), ("apply_started", "distributed-apply-started-")):
             self.write(self.state + "/" + prefix + self.tx + ".json",
                        {"kind": "DSM928DistributedPhase", "schema_version": 1,
@@ -334,15 +335,16 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
                    {"kind": "DSM928InstalledDaemonInventoryWitness", "schema_version": 1, **self.scope,
                     "local_hybrid_agent_id": "hybrid", "controller_uid": self.uid,
                     "inventory_sha256": "c"*64, "live_no_drain_authorized": False}, 0o600)
-        ack = {"kind": "DSM928AgentQuiescenceAck", "schema_version": 1,
-               **self.scope, "agent_id": "standalone", "cooperating_local_lock_families_retained": 2,
-               "persistent_hold_prepared": True, "managed_systemd_work_quiescent": True,
-               "managed_cron_inventory_clear": True, "live_no_drain_authorized": False}
-        self.write(self.state + "/distributed-ack-" + self.tx + "-standalone.json",
-                   {"kind": "DSM928ControllerReceivedAgentAck", "schema_version": 1, **binding,
-                    "agent_id": "standalone", "recovery_scope": True,
-                    "ack": {**ack, "sha256": hashlib.sha256(self.c._recovery_bytes(ack)).hexdigest()},
-                    "live_no_drain_authorized": False}, 0o600)
+        for agent_id in self.scope["expected_agent_ids"][1:]:
+            ack = {"kind": "DSM928AgentQuiescenceAck", "schema_version": 1,
+                   **self.scope, "agent_id": agent_id, "cooperating_local_lock_families_retained": 2,
+                   "persistent_hold_prepared": True, "managed_systemd_work_quiescent": True,
+                   "managed_cron_inventory_clear": True, "live_no_drain_authorized": False}
+            self.write(self.state + "/distributed-ack-" + self.tx + "-" + agent_id + ".json",
+                       {"kind": "DSM928ControllerReceivedAgentAck", "schema_version": 1, **binding,
+                        "agent_id": agent_id, "recovery_scope": True,
+                        "ack": {**ack, "sha256": hashlib.sha256(self.c._recovery_bytes(ack)).hexdigest()},
+                        "live_no_drain_authorized": False}, 0o600)
         self.write(self.state + "/distributed-local-ack-" + self.tx + ".json",
                    {"kind": "DSM928ControllerQuiescenceAck", "schema_version": 1, **binding,
                     "local_hybrid_agent_id": "hybrid", "expected_agent_ids": self.scope["expected_agent_ids"],
@@ -371,8 +373,9 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
     def remaining(self):
         return [name for name in self.c._ARCHIVED_RELEASE_ORDER if self.path(self.sentinel_paths[name]).exists()]
 
-    def invoke(self, *, crash_after=None, close_fd=None, remote_lost=False, signature_bad=False):
-        from contextlib import nullcontext
+    def invoke(self, *, crash_after=None, close_fd=None, remote_lost=False, signature_bad=False, protocol_channels=None):
+        from contextlib import nullcontext, contextmanager
+        import time
         from types import SimpleNamespace
         import game_uptime_ssh_transport as transport
         reader, writer = os.pipe()
@@ -425,9 +428,30 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
                     nonlocal remote_calls
                     remote_calls += 1
                     if remote_lost and remote_calls == 2:
-                        return {"standalone": {"state": "blocked_or_unreachable"}}
-                    return {"standalone": observation}
-                transport.inspect_ssh_agent_recovery = remote
+                        return {a: {"state": "blocked_or_unreachable"} for a in self.scope["expected_agent_ids"][1:]}
+                    return {a: observation for a in self.scope["expected_agent_ids"][1:]}
+                if protocol_channels is None:
+                    transport.inspect_ssh_agent_recovery = remote
+                else:
+                    transport.__file__ = str(transport.REMOTE_SCRIPT)
+                    @contextmanager
+                    def socket_session(agent, endpoint, known_hosts, identity, *, bootstrap=False):
+                        if not protocol_channels[agent]:
+                            raise OSError("fixture link unavailable")
+                        channel = protocol_channels[agent].pop(0)
+                        fd = channel.fileno()
+                        try:
+                            hello = self.c._session_read(fd, time.monotonic() + 10)
+                            if self.c._session_bytes(hello) != self.c._session_bytes({
+                                "protocol": "dsm928-ssh-agent-session-v1",
+                                "status": "authenticated_endpoint_ready", "agent_id": agent,
+                                "live_no_drain_authorized": False}):
+                                raise transport.SSHTransportBlocked("ssh_agent_identity_mismatch")
+                            os.set_blocking(fd, False)
+                            yield fd, fd
+                        finally:
+                            channel.close()
+                    transport._open_ssh_session = socket_session
                 if crash_after is not None:
                     real_fsync = os.fsync
                     calls = 0
@@ -509,6 +533,123 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
         self.assertEqual(result["removed_sentinels"], ["pending"])
         self.assert_preserved()
 
+
+
+@unittest.skipUnless(ENABLED, "opt-in distributed chroot rehearsal")
+class ArchivedDistributedChrootRehearsal(unittest.TestCase):
+    """Actual recovery frames over independent sockets; SSH itself is not run."""
+    AGENT_IDS = ["hybrid", "standalone", "standalone-b"]
+    path = ArchivedControllerChrootRehearsal.path
+    write = ArchivedControllerChrootRehearsal.write
+    immutable_bytes = ArchivedControllerChrootRehearsal.immutable_bytes
+    immutable_controller = ArchivedControllerChrootRehearsal.immutable_controller
+    assert_preserved = ArchivedControllerChrootRehearsal.assert_preserved
+    remaining = ArchivedControllerChrootRehearsal.remaining
+    invoke = ArchivedControllerChrootRehearsal.invoke
+
+    def setUp(self):
+        import base64
+        ArchivedControllerChrootRehearsal.setUp(self)
+        import game_uptime_ssh_transport as transport
+        self.agents = {}
+        for agent_id in self.AGENT_IDS[1:]:
+            agent = ArchivedReleaseChrootRehearsal("test_crash_after_first_fsync_then_resume_with_pending_last")
+            agent.AGENT_ID = agent_id
+            agent.AGENT_IDS = self.AGENT_IDS
+            agent.DECISION = self.decision
+            self.addCleanup(agent.doCleanups)
+            agent.setUp()
+            self.agents[agent_id] = agent
+        self.path("/tmp").mkdir(mode=0o700)
+        self.path("/etc/capivara-dsm").mkdir(mode=0o700)
+        for path, data in ((transport.LOCAL_ID, b"hybrid\n"), (transport.IDENTITY_KEY, b"fixture-only\n")):
+            target = self.path(str(path))
+            target.write_bytes(data)
+            target.chmod(0o600)
+        inventory = {}
+        for idx, agent_id in enumerate(self.AGENT_IDS[1:], 1):
+            key = base64.b64encode(bytes.fromhex("0000000b") + b"ssh-ed25519" + bytes.fromhex("00000020") + bytes([idx])*32).decode("ascii")
+            inventory[agent_id] = {"host": "127.0.0.1", "port": 2200+idx, "host_key": "ssh-ed25519 "+key}
+        self.write(str(transport.ENDPOINTS), inventory, 0o600)
+        for filename in transport.MODULES:
+            target = self.path(str(transport.LIBEXEC / filename))
+            target.write_bytes((ROOT / "agents/linux/runtime" / filename).read_bytes())
+            target.chmod(0o644)
+        self.immutable = self.immutable_controller()
+
+    def distributed(self, counts, **options):
+        import socket
+        import time
+        pairs = [(agent_id, *socket.socketpair()) for agent_id, count in counts.items() for _ in range(count)]
+        children = []
+        channels = {agent_id: [] for agent_id in self.agents}
+        try:
+            for agent_id, client, server in pairs:
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        for _, other_client, other_server in pairs:
+                            other_client.close()
+                            if other_server is not server:
+                                other_server.close()
+                        agent = self.agents[agent_id]
+                        os.chroot(agent.root)
+                        os.chdir("/")
+                        fd = server.fileno()
+                        self.c._session_write(fd, {"protocol": "dsm928-ssh-agent-session-v1",
+                            "status": "authenticated_endpoint_ready", "agent_id": agent_id,
+                            "live_no_drain_authorized": False}, time.monotonic() + 10)
+                        self.c.serve_prepared_agent_session(fd, fd, local_agent_id=agent_id)
+                        os._exit(0)
+                    except (OSError, RuntimeError, ValueError):
+                        os._exit(2)
+                    except BaseException:
+                        os._exit(3)
+                children.append(pid)
+                channels[agent_id].append(client)
+            for _, _, server in pairs:
+                server.close()
+            return self.invoke(protocol_channels=channels, **options)
+        finally:
+            for _, client, server in pairs:
+                client.close()
+                server.close()
+            for pid in children:
+                _, status = os.waitpid(pid, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status), 0, "recovery peer did not complete its protocol")
+
+    def test_distributed_partial_release_reboot_marker_loss_remote_loss_and_retry(self):
+        a, b = self.agents.values()
+        for fixture in (self, a, b):
+            fixture.path(fixture.sentinel_paths["no-drain-maintenance.json"]).unlink()
+            self.assertEqual(fixture.remaining(), list(self.c._ARCHIVED_RELEASE_ORDER[1:]))
+        code, result = self.distributed({"standalone": 1, "standalone-b": 1})
+        self.assertEqual(code, 2, result)
+        self.assertIn("remote_completion_unverified", result["blocked"])
+        self.assertEqual(self.remaining(), list(self.c._ARCHIVED_RELEASE_ORDER[1:]))
+        self.assertEqual(a.invoke(crash_after=1), (97, None))
+        self.assertEqual(a.invoke()[0], 0)
+        self.assertEqual(b.invoke(crash_after=2), (97, None))
+        self.assertEqual(b.remaining(), ["no-drain-pending.json"])
+        code, result = self.distributed({"standalone": 1, "standalone-b": 0})
+        self.assertEqual(code, 2, result)
+        self.assertIn("remote_completion_unverified", result["blocked"])
+        self.assertEqual(self.remaining(), list(self.c._ARCHIVED_RELEASE_ORDER[1:]))
+        self.assertEqual(b.invoke()[0], 0)
+        code, result = self.distributed({"standalone": 2, "standalone-b": 1})
+        self.assertEqual(code, 2, result)
+        self.assertIn("remote_completion_unverified", result["blocked"])
+        self.assertEqual(self.remaining(), ["no-drain-pending.json"])
+        self.assertEqual(self.distributed({"standalone": 2, "standalone-b": 2}, crash_after=1), (97, None))
+        code, result = self.distributed({"standalone": 1, "standalone-b": 1})
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["status"], "archived_controller_release_already_complete")
+        for flag in ("lease_renewed", "product_changed", "original_game_uptime_verified",
+                     "global_release_verified", "live_no_drain_authorized"):
+            self.assertFalse(result[flag])
+        for fixture in (self, a, b):
+            self.assertEqual(fixture.remaining(), [])
+            fixture.assert_preserved()
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

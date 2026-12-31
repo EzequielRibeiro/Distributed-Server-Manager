@@ -589,6 +589,20 @@ CAPIVARA_DSM928_ARCHIVED_RELEASE_E2E=1 CAPIVARA_DSM928_MAPPED_ROOT_FIXTURE=1 uns
 ```
 
 Essa opção é restrita ao ensaio, exige mapeamento unitário, não é habilitada
-pela CI e não modifica o código de produção. A homologação distribuída e a
-validação após falhas/reboot dos participantes serão consolidadas em um
-único ensaio integrado; não há autorização de produção.
+pela CI e não modifica o código de produção. A homologação distribuída consolida Controller/Hybrid e dois Agents
+standalone, cada um com arquivos, locks e processo em chroot independente.
+O protocolo real de inspeção (inventário e pins de fixture, identidade,
+challenge, escopo, decisão e resposta correlacionada) trafega por sockets
+duplex independentes; somente o estabelecimento SSH é substituído. O ensaio
+simula perda do marcador volátil de reboot, interrupções abruptas após
+fsync, indisponibilidade de participante antes da primeira verificação e
+antes da remoção de pending, e retomada idempotente. Verifica preservação
+das evidências e dos inodes de lock nos três participantes. Nenhum lease
+é renovado, nenhum produto é alterado e nenhuma capacidade de no-drain
+é autorizada.
+
+Limites: não executa autenticação SSH real, reboot do SO, assinatura
+criptográfica real, nem serviços PostgreSQL/systemd reais. A recuperação
+aqui exige arquivo terminal preexistente e não cobre recuperação de
+transações não terminais ou atualização de Agents. Não é autorização de
+produção; a #1096 permanece HOLD.
