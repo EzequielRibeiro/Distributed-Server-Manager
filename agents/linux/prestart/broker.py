@@ -24,8 +24,11 @@ _ROOT_UID=0
 def _rejection_diagnostic(exc):
     """Log code location only; never request data, paths, XML or raw stderr."""
     tb=exc.__traceback__
-    while tb is not None and tb.tb_next is not None:tb=tb.tb_next
-    location=f"{tb.tb_frame.f_code.co_name}:{tb.tb_lineno}" if tb is not None else "unknown"
+    frames=[]
+    while tb is not None:
+        frames.append(f"{tb.tb_frame.f_code.co_name}:{tb.tb_lineno}")
+        tb=tb.tb_next
+    location=" > ".join(frames[-8:]) if frames else "unknown"
     detail=f"pre-start rejected: {type(exc).__name__} at {location}"
     if isinstance(exc,subprocess.CalledProcessError):
         detail+=f" (exit={exc.returncode})"
@@ -37,6 +40,14 @@ def _rejection_diagnostic(exc):
                 detail+="; "+child
     elif isinstance(exc,OSError) and exc.errno is not None:
         detail+=f" (errno={exc.errno})"
+        if exc.errno==1:
+            # Report only the capabilities needed to switch to a lesser UID;
+            # never the process environment or the raw contents of /proc.
+            try:
+                status=dict(line.split(":",1) for line in Path("/proc/self/status").read_text().splitlines() if ":" in line)
+                effective=int(status["CapEff"].strip(),16)
+                detail+=f" (setuid={bool(effective & (1<<7))},setgid={bool(effective & (1<<6))},no_new_privs={status['NoNewPrivs'].strip()=='1'})"
+            except (OSError,KeyError,ValueError):pass
     return detail
 
 
