@@ -1,0 +1,15 @@
+[Unit]
+Description=Capivara DayZ pre-start attestation socket
+
+[Socket]
+ListenStream=/run/capivara-dayz-prestart.sock
+Accept=yes
+SocketUser=root
+SocketGroup=root
+SocketMode=0666
+Backlog=32
+MaxConnections=16
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

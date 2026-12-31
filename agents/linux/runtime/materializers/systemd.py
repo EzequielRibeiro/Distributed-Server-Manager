@@ -202,6 +202,10 @@ def render_unit(spec, *, pinned_supervisor_preview=None):
  native_console=(game_id=="minecraft" and environment_id.startswith("minecraft.java."))
  if pinned_supervisor_preview is not None and not native_console:
   raise MaterializerError("supervisor preview is only for Minecraft Java")
+ dayz_prestart=None
+ if game_id=="dayz":
+  from dayz_prestart_installation import installed_client
+  dayz_prestart=installed_client()
  if native_console:
   supervisor=(_validated_preview_supervisor_path(pinned_supervisor_preview, service_user=str(spec["user"]))
               if pinned_supervisor_preview is not None else
@@ -211,6 +215,9 @@ def render_unit(spec, *, pinned_supervisor_preview=None):
   console_socket=f"/run/{console_runtime}/console.sock"
   argv=["/usr/bin/python3",str(supervisor),"--socket",console_socket,"--",*argv]
  lines=["[Unit]",f"Description=Capivara instance {instance_id}","After=network-online.target","Wants=network-online.target",f"X-Capivara-GeneratedBy={_GENERATED_BY}",f"X-Capivara-Instance={instance_id}",f"X-Capivara-Agent={agent_id}",f"X-Capivara-Runtime={runtime_id}","","[Service]","Type=simple",f"User={spec['user']}","IPAccounting=yes"]
+ if dayz_prestart is not None:
+  # Socket activation is independent of the game service's environment.
+  lines[2:2]=["Wants=capivara-dayz-prestart.socket","After=capivara-dayz-prestart.socket"]
  if bool(spec.get("private_shared_memory")):lines.append("TemporaryFileSystem=/dev/shm:rw,nosuid,nodev,mode=1777")
  # The Agent needs group traversal for managed content; do not grant listing or writing.
  if private_state_path==default_state_path:lines.extend([f"StateDirectory={state_directory}","StateDirectoryMode=0710"])
@@ -252,6 +259,9 @@ def render_unit(spec, *, pinned_supervisor_preview=None):
  lines.extend(_credential_lines(spec));lines.append("LimitCORE=0");lines.extend(_resource_lines(spec))
  for item in spec.get("pre_start",[]):
   pre_argv=[str(item["executable"]),*[str(x) for x in item.get("arguments",[])]];lines.append("ExecStartPre="+" ".join(_quote(x) for x in pre_argv))
+ if dayz_prestart is not None:
+  # Run under the normal game User; failure yields no attestation, not downtime.
+  lines.append("ExecStartPre=-"+" ".join(_quote(x) for x in ("/usr/bin/python3","-I",str(dayz_prestart),instance_id)))
  lines.append("ExecStart="+" ".join(_quote(x) for x in argv));lines.extend(_success_exit_status_lines(spec));lines.extend(["Restart=no",f"KillSignal={_stop_signal(spec)}",f"TimeoutStopSec={_stop_timeout(spec)}"])
  for key,value in sorted(dict(spec.get("environment",{})).items()):lines.append(f"Environment={_quote(f'{key}={value}')}")
  lines.extend(["","[Install]","WantedBy=multi-user.target",""]);return "\n".join(lines)

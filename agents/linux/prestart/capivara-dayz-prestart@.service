@@ -1,0 +1,21 @@
+[Unit]
+Description=Capivara DayZ pre-start attestation broker
+
+[Service]
+Type=exec
+User=root
+Group=root
+WorkingDirectory=/
+ExecStart=/usr/bin/python3 -I /usr/lib/capivara-agent/dayz-prestart/broker.py capivara-agent
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=25
+TimeoutStopSec=3
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/capivara-dayz-prestart
+RestrictAddressFamilies=AF_UNIX

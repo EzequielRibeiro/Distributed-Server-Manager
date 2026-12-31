@@ -290,3 +290,46 @@ identity configuration still need integration. In particular do not attach
 a root ExecStartPre command to a game unit with an environment controlled
 by its runtime. Installation, actual PID/InvocationID admission and
 physical startup/reboot remain unverified. No service or game changed.
+
+## Blocking pre-start broker (isolated opt-in staging)
+
+CI for 621b7b1: 46/48 workflows successful, including DayZ Native Restart
+and the full CI workflow. Both release gates remained failed.
+
+The optional systemd integration now renders an unprivileged Python
+ExecStartPre client after normal preparation commands, using the canonical
+DayZ game identity and an explicitly staged root-owned enable marker. It
+orders the game unit after a dedicated Unix socket, not a privileged command
+in the game unit. Only the instance ID is accepted over that socket. The
+snapshot must identify the peer's exact kernel SO_PEERCRED PID as ControlPID,
+with the actual runtime UID, activating/start-pre, no MainPID and valid
+InvocationID. The broker's fixed validator runs as the configured nonroot
+Agent identity, with a clean environment, bounded request/result and timeout.
+It validates the Agent-owned fence, history and game configuration; the
+privileged publisher checks the same systemd context and unit fragment again
+before atomic root-owned publication. The root snapshot does not import
+Agent-writable Python modules. No path, command, username, ticket or digest
+is accepted from the game socket peer.
+
+The socket has 0666 connection access because instances use isolated runtime
+UIDs; this grants no Agent file/group access and never authorizes a ticket.
+Systemd bounds concurrent clients to 16, the request is <=512 bytes, and
+the broker service has a 25-second lifetime. An unavailable or invalid
+broker does not prevent legacy game starts (the hook is advisory and failed
+proof means no rearming). A game user could still attempt socket denial of
+service; this is a remaining operational hardening/availability consideration.
+
+The root-only, explicit stage.py copies fixed files from an already verified
+root-owned release source, creates the root ticket directory, and refuses
+to overwrite an enabled integration. It does not create the enable marker,
+reload systemd, start a service, or modify a game unit. The default service
+uses capivara-agent; Hybrid must verify/configure the real nonroot control
+identity and filesystem access before enabling. Packaging/updater, uninstall,
+and operator activation are not yet wired to the signed release workflow.
+Do not activate in production until isolated real systemd socket/peer,
+permission, boot recovery and DayZ native-shutdown tests pass.
+
+Local: 55 interval tests + 5 parity tests, syntax compilation, and
+systemd-analyze verify of both socket/service units and ExecStartPre syntax
+passed. The added materializer regression is pending complete CI.
+No deployment or restart.

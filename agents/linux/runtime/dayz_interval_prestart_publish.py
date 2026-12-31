@@ -18,7 +18,8 @@ import stat
 import subprocess
 import time
 
-from dayz_interval_boot_observation import MAX_TICKET_BYTES, TICKET_DIR
+MAX_TICKET_BYTES = 8192
+TICKET_DIR = Path("/var/lib/capivara-dayz-prestart")
 
 _TOKEN = re.compile(r"[A-Za-z0-9._-]{1,191}")
 _ID = re.compile(r"[0-9a-f]{32}")
@@ -151,7 +152,7 @@ def _atomic_write(ticket, *, directory, owner):
 
 
 def _snapshot(unit):
-    properties = ("Id", "LoadState", "ActiveState", "SubState", "MainPID", "ControlPID", "InvocationID", "FragmentPath")
+    properties = ("Id", "LoadState", "ActiveState", "SubState", "MainPID", "ControlPID", "InvocationID", "FragmentPath", "User")
     result = subprocess.run(
         ["/usr/bin/systemctl", "--system", "--no-pager", "show", unit,
          *[f"--property={name}" for name in properties]],
@@ -168,7 +169,7 @@ def _snapshot(unit):
     return values
 
 
-def publish_prestart_ticket(ticket):
+def publish_prestart_ticket(ticket, *, expected_control_pid=None):
     """Publish only while the owned unit is in the matching real pre-start.
 
     Requires a root-owned installed code path and a ticket obtained from the
@@ -182,6 +183,8 @@ def publish_prestart_ticket(ticket):
     unit = _unit_name(ticket.get("instance_id"))
     boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip().lower().replace("-", "")
     snapshot = _snapshot(unit)
+    if expected_control_pid is not None and snapshot.get("ControlPID") != str(expected_control_pid):
+        raise PermissionError("pre-start caller changed")
     _check_context(ticket, snapshot, boot_id=boot_id, monotonic_us=time.monotonic_ns()//1000,
                    now=datetime.now(timezone.utc))
     _check_unit_file(ticket, snapshot)
