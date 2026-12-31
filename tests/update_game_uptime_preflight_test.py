@@ -1393,6 +1393,170 @@ class RecoveryInspectionTest(unittest.TestCase):
         self.assertEqual(result["removed_sentinels"], list(c._ARCHIVED_RELEASE_ORDER[1:]))
         self.assertIs(result["lease_renewed"], False)
 
+    def archived_controller_fixture(self):
+        import json
+        self.prepared()
+        self.put("apply", {**self.phase, "phase": "apply_started"})
+        self.put("report", {**self.report, "status": "verified"})
+        self.records["quiescence_receipts"] = {"hybrid": self.receipt("hybrid"), "vps": self.receipt("vps")}
+        evidence = {}
+        for filename, key in (("no-drain-maintenance.json", "hold"), ("no-drain-pending.json", "pending"),
+                              ("no-drain-release-binding.json", "binding"), ("no-drain-agent-inventory.json", "inventory")):
+            body, digest = self.records[key]
+            evidence[filename] = {"content": json.dumps(body, sort_keys=True, separators=(",", ":")) + "\n",
+                                  "sha256": digest}
+        self.put("archive", {"kind": "DSM928ArchivedInstalledHold", "schema_version": 1,
+                             "transaction_id": self.tx, "outcome": "verified",
+                             "journal_sha256": self.records["report"][1], "evidence": evidence,
+                             "live_no_drain_authorized": False})
+        return self.records["archive"][1]
+
+    def test_controller_archived_release_retries_each_interrupted_step(self):
+        digest = self.archived_controller_fixture()
+        historical = {key: self.copy(value) for key, value in self.records.items()
+                      if key not in self.owner._CONTROLLER_ARCHIVED_RELEASE_ORDER}
+        removed, remote = [], []
+        def remove(name, expected):
+            self.assertEqual(self.records[name], expected)
+            self.records[name] = None
+            removed.append(name)
+            raise OSError("simulated interruption")
+        kw = {"read": lambda: self.copy(self.records), "remove": remove, "checkpoint": lambda: None,
+              "remote_check": lambda: remote.append("checked"), "now": lambda: 2000, "boot_id": "22222222-2222-2222-2222-222222222222"}
+        for name in self.owner._CONTROLLER_ARCHIVED_RELEASE_ORDER:
+            with self.assertRaises(OSError):
+                self.owner._complete_archived_controller_release(self.tx, digest, **kw)
+            self.assertIsNone(self.records[name])
+        result = self.owner._complete_archived_controller_release(self.tx, digest, **kw)
+        self.assertEqual(removed, list(self.owner._CONTROLLER_ARCHIVED_RELEASE_ORDER))
+        self.assertEqual(result["status"], "archived_controller_release_already_complete")
+        self.assertEqual(result["removed_sentinels"], [])
+        for key, value in historical.items():
+            self.assertEqual(self.records[key], value)
+        for key in ("lease_renewed", "product_changed", "original_game_uptime_verified",
+                    "global_release_verified", "live_no_drain_authorized"):
+            self.assertIs(result[key], False)
+        self.assertGreaterEqual(len(remote), 5)
+
+    def test_controller_archived_release_blocks_incomplete_or_wrong_evidence(self):
+        from unittest.mock import Mock
+        digest = self.archived_controller_fixture()
+        original = self.copy(self.records)
+        for case in ("digest", "unexpired", "missing-archive", "missing-ack", "missing-pending", "other-tx"):
+            self.records = self.copy(original)
+            review, now = digest, 2000
+            if case == "digest":
+                review = "f"*64
+            elif case == "unexpired":
+                now = 1500
+            elif case == "missing-archive":
+                self.records["archive"] = None
+            elif case == "missing-ack":
+                self.records["quiescence_receipts"]["vps"] = None
+            elif case == "missing-pending":
+                self.records["pending"] = None
+            elif case == "other-tx":
+                self.put("pending", {**self.records["pending"][0], "transaction_id": "f"*32})
+            remove = Mock()
+            with self.subTest(case=case), self.assertRaises(self.owner.InstalledTransactionBlocked):
+                self.owner._complete_archived_controller_release(self.tx, review,
+                    read=lambda: self.copy(self.records), remove=remove, checkpoint=lambda: None,
+                    remote_check=lambda: None, now=lambda: now, boot_id=self.boot)
+            remove.assert_not_called()
+
+    def test_controller_archived_release_rechecks_remote_before_persistent_barrier(self):
+        digest = self.archived_controller_fixture()
+        remote_calls, removed = [], []
+        def remote():
+            remote_calls.append(True)
+            if len(remote_calls) == 2:
+                raise self.owner.InstalledTransactionBlocked("remote lost")
+        def remove(name, expected):
+            self.assertEqual(self.records[name], expected)
+            self.records[name] = None
+            removed.append(name)
+        with self.assertRaisesRegex(self.owner.InstalledTransactionBlocked, "remote lost"):
+            self.owner._complete_archived_controller_release(self.tx, digest,
+                    read=lambda: self.copy(self.records), remove=remove, checkpoint=lambda: None,
+                    remote_check=remote, now=lambda: 2000, boot_id=self.boot)
+        self.assertEqual(removed, list(self.owner._CONTROLLER_ARCHIVED_RELEASE_ORDER[:3]))
+        self.assertIsNotNone(self.records["pending"])
+
+    def test_archived_controller_remote_completion_requires_every_matched_archive(self):
+        c, decision, sentinels, records = self.remote_terminal_fixture()
+        matched = c._classify_standalone_recovery(self.scope, "vps", "hybrid", decision, records)
+        self.owner._require_archived_remote_completion({"vps": matched}, self.scope["expected_agent_ids"], "hybrid")
+        self.owner._require_archived_remote_completion({}, ["hybrid"], "hybrid")
+        for obs in ({}, {"vps": {"state": "blocked_or_unreachable"}},
+                    {"vps": {**matched, "terminal_matched": False}},
+                    {"vps": {**matched, "state": "archive_matched_sentinels_remaining"}},
+                    {"vps": {**matched, "sentinels": {**matched["sentinels"], "no-drain-pending.json": "matched"}}}):
+            with self.subTest(obs=obs), self.assertRaises(self.owner.InstalledTransactionBlocked):
+                self.owner._require_archived_remote_completion(obs, self.scope["expected_agent_ids"], "hybrid")
+
+    def test_archived_controller_lock_contention_releases_acquired_controller_locks(self):
+        import fcntl, os, sys
+        from contextlib import ExitStack, nullcontext
+        from unittest.mock import patch, Mock
+        path = ROOT / "update-manager/game-uptime-local-scope-lease.py"
+        loader = SourceFileLoader("archived_controller_lock_fixture", str(path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        lease = importlib.util.module_from_spec(spec)
+        loader.exec_module(lease)
+        runtime = ROOT / "agents/linux/runtime"
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+            root = Path(folder)
+            uid = os.geteuid() or 1000
+            worker = root / "workers"
+            worker.mkdir()
+            controller, admission, update = (root / name for name in ("http.lock", "http-admission.lock", "updater.lock"))
+            paths = [admission, controller, *(worker / (name + ".lock") for name in lease.WORKERS)]
+            for lock in (update, *paths):
+                lock.touch()
+                lock.chmod(0o600)
+                if os.geteuid() == 0:
+                    os.chown(lock, uid, -1)
+            stack.enter_context(patch.object(sys, "path", [str(runtime), *sys.path]))
+            import game_uptime_privileged_flock as privileged
+            acquire = Mock(side_effect=lambda **kw: nullcontext())
+            for obj, field, value in (
+                    (lease, "_runtime_dir", lambda installed: runtime),
+                    (lease, "_directory_chain", lambda *args, **kwargs: None),
+                    (lease, "CONTROLLER_LOCK", controller),
+                    (lease, "CONTROLLER_ADMISSION_LOCK", admission),
+                    (lease, "WORKER_LOCK_DIR", worker),
+                    (lease, "PENDING_PATH", root / "pending.json"),
+                    (lease, "_retain_agent_operations", lambda *args, **kw: lambda: None),
+                    (privileged, "UPDATE_ADMISSION_LOCK", update),
+                    (privileged, "exclusive_update_admission", acquire),
+                    (os, "geteuid", lambda: 0)):
+                stack.enter_context(patch.object(obj, field, value))
+            for busy in (admission, controller, paths[-1]):
+                fd = os.open(busy, os.O_RDWR)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    with self.assertRaisesRegex(lease.LocalScopeLeaseBlocked, "operation_in_flight"):
+                        with lease.retain_archived_controller_locks(uid):
+                            self.fail("busy lock accepted")
+                finally:
+                    os.close(fd)
+                for lock in paths:
+                    probe = os.open(lock, os.O_RDWR)
+                    try:
+                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    finally:
+                        os.close(probe)
+            with lease.retain_archived_controller_locks(uid) as checkpoint:
+                checkpoint()
+                for lock in paths:
+                    probe = os.open(lock, os.O_RDWR)
+                    try:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    finally:
+                        os.close(probe)
+            self.assertTrue(all(call.kwargs == {"provision": False} for call in acquire.call_args_list))
+
     def test_evidence_reader_rejects_untrusted_noncanonical_or_linked_inputs(self):
         import os
         with tempfile.TemporaryDirectory() as folder:

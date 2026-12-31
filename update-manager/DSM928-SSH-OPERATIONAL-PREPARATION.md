@@ -451,8 +451,10 @@ novo PREPARE/APPLY, não recriar o marcador de /run e não excluir sentinelas.
 O fluxo de recuperação executável continua aceitando exclusivamente a
 janela original válida e suas proteções preexistentes. A reconciliação
 operacional **mutável** após expiração/reboot permanece bloqueada de forma geral.
-A única continuação implementada a seguir é a conclusão de uma liberação
-standalone já confirmada e arquivada, sujeita a homologação isolada.
+As continuações implementadas a seguir concluem somente liberações já
+confirmadas e arquivadas, standalone ou Controller/Hybrid. A recuperação
+de produto/decisão não terminal e a criação de novo arquivo após expiração
+permanecem bloqueadas.
 
 Para inspecionar também os recibos terminais dos Agents standalone, usando
 o inventário imutável, as identidades SSH pinadas e o comando autorizado
@@ -530,3 +532,39 @@ sem elevar privilégios no host:
 ```bash
 CAPIVARA_DSM928_ARCHIVED_RELEASE_E2E=1 unshare -Ur python3 -B tests/update_game_uptime_archived_release_rehearsal_test.py
 ```
+
+
+### Continuação local de liberação já arquivada (Controller/Hybrid)
+
+O root do Controller deve revisar a inspeção distribuída e utilizar o
+`local_archive_sha256` original (não o digest de confirmação do standalone).
+Não é uma autorização automática:
+
+```bash
+python3 -I -S -B -X pycache_prefix=/dev/null "$owner/game-uptime-installed-transaction.py" --finalize-archived-controller-recovery <id> <local-archive-sha256>
+```
+
+O novo caminho não usa `--recover`, não cria arquivo terminal e não modifica
+o produto. Exige lease expirado, admissão e journal terminais íntegros,
+arquivo local exato, ACKs históricos completos e testemunhos originais,
+incluindo sequência válida de intent/receipt de restart quando aplicável.
+Retém os locks preexistentes de admissão do updater, admissão HTTP, HTTP,
+nove Workers e as duas famílias Hybrid. Não provisiona locks. Verifica
+identidade corrente dos processos, inventário PostgreSQL e filas,
+topologia, cobertura dos callers gerenciados, systemd/cron, política de
+cache quando aplicável, digest do journal de produto e reconciliação com
+baseline assinado (para outcome verified, também exige o digest da release).
+O testemunho dos PIDs antigos não é substituído.
+
+Todos os Agents standalone do inventário original precisam responder via
+SSH pinado com terminal, confirmação e arquivo exatos e sentinelas ausentes.
+A consulta é repetida antes de remover a sentinela persistente; falha ou
+conflito mantém o bloqueio. Essa confirmação é uma observação sequencial
+adicional, não fencing remoto simultâneo nem renovação de lease.
+Conclui apenas a sequência de liberação já iniciada, fsync a cada remoção,
+pending sempre por último. Uma reexecução com o mesmo digest não remove
+novamente sentinelas já ausentes. Se falhar após uma remoção, não recria
+sentinelas nem modifica evidência terminal. Sem arquivo local anterior,
+sem confirmação remota completa, com outro transaction ID ou com drift do
+produto, não permite mutação. Não autoriza implantação ou alterações em
+produção; homologação operacional equivalente permanece obrigatória.
