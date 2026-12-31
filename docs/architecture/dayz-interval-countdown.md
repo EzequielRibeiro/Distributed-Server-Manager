@@ -262,3 +262,31 @@ is required before rearming. No schema migration or new service is required.
 Other failure codes retain their existing behavior; a timeout without a
 verified boot change is not treated as a recovery ticket. Trusted pre-start
 installation and actual systemd/DayZ validation remain separate gates.
+
+
+## Profile-owned start hold and privileged ticket publication boundary
+
+The automatic-start hold is now a runtime-profile hook dispatched by the
+canonical game identity. Both generic materialization and reconciliation
+consume a reason and a generic held result, not a DayZ module directly.
+Unrelated runtimes and environment aliases do not inherit or bypass the
+DayZ fence. The existing static game-agnostic materializer contract remains
+unchanged.
+
+The root-side ticket publisher independently samples the real systemd unit,
+requires the exact activating/start-pre invocation with a live ControlPID
+and no MainPID, checks boot and clock freshness, verifies the root-owned
+Capivara fragment and Agent/instance owner, then rechecks systemd identity
+before atomic directory-relative publication. The ticket is bounded, fsynced,
+root-owned and readable by the existing authenticated heartbeat reader;
+links and writable/untrusted directories are refused. The publisher is
+not an entry point for game users and does not read game-controlled XML as
+root. Its input must come from the trusted Agent-side fence/history and
+configuration validator in a blocking pre-start protocol.
+
+NOT INSTALLED: the dedicated blocking systemd helper, its root-owned
+code snapshot, narrowly scoped activation authorization and Agent/Hybrid
+identity configuration still need integration. In particular do not attach
+a root ExecStartPre command to a game unit with an environment controlled
+by its runtime. Installation, actual PID/InvocationID admission and
+physical startup/reboot remain unverified. No service or game changed.
