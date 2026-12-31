@@ -872,5 +872,177 @@ class UpdatePreflightTest(unittest.TestCase):
             self.assertFalse(blocked["live_no_drain_authorized"])
 
 
+
+class RecoveryInspectionTest(unittest.TestCase):
+    """Local historical diagnosis never opens a retained recovery scope."""
+
+    def setUp(self):
+        import copy
+        self.copy = copy.deepcopy
+        spec = importlib.util.spec_from_loader("dsm928_inspection_owner",
+            SourceFileLoader("dsm928_inspection_owner",
+                             str(ROOT / "update-manager/game-uptime-installed-transaction.py")))
+        self.owner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.owner)
+        self.tx, self.digest, self.boot = "a"*32, "b"*64, "11111111-1111-1111-1111-111111111111"
+        self.scope = {"transaction_id": self.tx, "release_sha256": self.digest,
+                      "issued_at": 1000, "expires_at": 1900, "expected_agent_ids": ["hybrid", "vps"]}
+        self.binding = {k: self.scope[k] for k in ("transaction_id", "release_sha256", "issued_at", "expires_at")}
+        self.admission = {"kind": "DSM928InstalledAdmission", "schema_version": 1,
+                          "scope": self.scope, "local_hybrid_agent_id": "hybrid",
+                          "product_identity": [1000, 1000], "product_file_journal_sha256": None,
+                          "planned_paths": ["version"], "restart_required": False,
+                          "live_no_drain_authorized": False}
+        self.distributed = {"kind": "DSM928DistributedTransaction", "schema_version": 1,
+                            **self.binding, "participant_agent_ids": ["hybrid", "vps"],
+                            "local_hybrid_agent_id": "hybrid", "standalone_agent_ids": ["vps"],
+                            "live_no_drain_authorized": False}
+        self.phase = {"kind": "DSM928DistributedPhase", "schema_version": 1,
+                      "transaction_id": self.tx, "release_sha256": self.digest,
+                      "participant_agent_ids": ["hybrid", "vps"], "live_no_drain_authorized": False}
+        self.report = {"kind": "DSM928InstalledUptimeTransaction", "schema_version": 2,
+                       "scope": self.scope, "local_hybrid_agent_id": "hybrid",
+                       "product_identity": [1000, 1000], "product_file_journal_sha256": "c"*64,
+                       "recovery_mode": "product_transaction", "status": "prepared",
+                       "live_no_drain_authorized": False}
+        self.records = {key: None for key in ("admission", "report", "distributed", "prepared",
+                                              "apply", "game_witness", "archive", "pending",
+                                              "hold", "binding", "inventory")}
+        self.put("admission", self.admission)
+
+    def put(self, key, value):
+        import json
+        value = self.copy(value)
+        raw = (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        self.records[key] = (value, hashlib.sha256(raw).hexdigest())
+
+    def prepared(self):
+        self.put("distributed", self.distributed)
+        self.put("prepared", {**self.phase, "phase": "prepared"})
+        self.put("report", self.report)
+        self.put("game_witness", {"kind": "DSM928InstalledGameIdentityWitness", "schema_version": 1,
+                                 "transaction_id": self.tx, "release_sha256": self.digest,
+                                 "agent_id": "hybrid", "snapshot": {"boot_id": self.boot, "units": []},
+                                 "live_no_drain_authorized": False})
+        clock = {k: self.scope[k] for k in ("transaction_id", "issued_at", "expires_at")}
+        self.put("pending", {"kind": "CapivaraDSMNoDrainPendingJournal", "schema_version": 1,
+                             **clock, "state": "prepared_requires_distributed_fence",
+                             "live_no_drain_authorized": False})
+        self.put("hold", {"kind": "CapivaraDSMNoDrainMaintenanceHold", "schema_version": 1, **clock})
+        self.put("binding", {"kind": "CapivaraDSMNoDrainReleaseBinding", "schema_version": 1,
+                             **self.binding, "scope": "root_pinned_release_identity_only",
+                             "live_no_drain_authorized": False})
+        self.put("inventory", {"kind": "DSM928OperatorAgentInventory", "schema_version": 1,
+                               **self.binding, "agent_ids": ["hybrid", "vps"]})
+
+    def inspect(self, now=1500, boot=None):
+        before = self.copy(self.records)
+        result = self.owner._classify_recovery_evidence(self.tx, self.records, now=now, boot_id=boot or self.boot)
+        self.assertEqual(before, self.records)
+        for field in ("recovery_authorized", "live_no_drain_authorized", "lease_renewed",
+                      "hold_release_performed", "remote_release_verified"):
+            self.assertIs(result[field], False)
+        self.assertIn("remote_participant_state_not_verified", result["blockers"])
+        return result
+
+    def test_admission_registered_then_partial_prepare(self):
+        self.assertEqual(self.inspect()["phase"], "admission_registered")
+        self.put("distributed", self.distributed)
+        self.assertEqual(self.inspect()["phase"], "partial_prepare")
+
+    def test_original_window_remains_inspection_only(self):
+        self.prepared()
+        result = self.inspect()
+        self.assertEqual((result["phase"], result["lease_state"], result["boot_state"]),
+                         ("prepared", "original_window_open", "same_boot"))
+        self.assertEqual(result["local_inventory_state"], "matched")
+        self.assertEqual(result["expected_agent_count"], 2)
+        self.assertTrue(self.owner._validate_recovery_report(self.report, self.tx, 1500)["recover_existing"])
+
+    def test_expired_after_reboot_retains_original_binding_without_unlock(self):
+        self.prepared()
+        self.records["hold"] = None
+        self.put("apply", {**self.phase, "phase": "apply_started"})
+        result = self.inspect(now=1900, boot="22222222-2222-2222-2222-222222222222")
+        self.assertEqual((result["lease_state"], result["boot_state"], result["phase"]),
+                         ("expired", "boot_changed", "apply_started"))
+        self.assertEqual(result["local_pending_state"], "matched")
+        self.assertEqual(result["local_hold_state"], "missing")
+        self.assertEqual(result["release_sha256"], self.digest)
+        with self.assertRaises(self.owner.InstalledTransactionBlocked):
+            self.owner._validate_recovery_report(self.report, self.tx, 1900)
+
+    def test_manual_status_and_missing_product_journal_are_reported_not_recovered(self):
+        self.prepared()
+        self.put("apply", {**self.phase, "phase": "apply_started"})
+        self.put("report", {**self.report, "status": "manual_recovery_required"})
+        self.assertIn("product_manual_recovery_required", self.inspect()["blockers"])
+        with self.assertRaises(self.owner.InstalledTransactionBlocked):
+            self.owner._validate_recovery_report(self.records["report"][0], self.tx, 1500)
+        self.records["report"] = None
+        self.assertIn("apply_marker_without_product_journal", self.inspect()["blockers"])
+
+    def test_binding_mismatch_and_apply_without_prepare_rejected(self):
+        self.prepared()
+        self.put("report", {**self.report, "scope": {**self.scope, "release_sha256": "f"*64}})
+        with self.assertRaisesRegex(self.owner.InstalledTransactionBlocked, "product_journal_binding_mismatch"):
+            self.inspect()
+        self.put("report", self.report)
+        self.put("apply", {**self.phase, "phase": "apply_started"})
+        self.records["prepared"] = None
+        with self.assertRaisesRegex(self.owner.InstalledTransactionBlocked, "apply_without_prepare"):
+            self.inspect()
+        self.put("prepared", {**self.phase, "phase": "prepared"})
+        self.put("inventory", {**self.records["inventory"][0], "agent_ids": ["hybrid"]})
+        with self.assertRaisesRegex(self.owner.InstalledTransactionBlocked, "inventory_binding_mismatch"):
+            self.inspect()
+
+    def test_terminal_archive_with_remaining_sentinel_requires_reconciliation(self):
+        self.prepared()
+        self.put("apply", {**self.phase, "phase": "apply_started"})
+        self.put("report", {**self.report, "status": "verified"})
+        import json
+        evidence = {}
+        for filename, key in (("no-drain-maintenance.json", "hold"), ("no-drain-pending.json", "pending"),
+                              ("no-drain-release-binding.json", "binding"), ("no-drain-agent-inventory.json", "inventory")):
+            body, digest = self.records[key]
+            evidence[filename] = {"content": json.dumps(body, sort_keys=True, separators=(",", ":")) + "\n",
+                                  "sha256": digest}
+        self.put("archive", {"kind": "DSM928ArchivedInstalledHold", "schema_version": 1,
+                             "transaction_id": self.tx, "outcome": "verified",
+                             "journal_sha256": self.records["report"][1], "evidence": evidence,
+                             "live_no_drain_authorized": False})
+        result = self.inspect()
+        self.assertEqual(result["phase"], "terminal_journal_recorded")
+        self.assertTrue(result["local_archive_observed"])
+        self.assertIn("local_archive_with_remaining_sentinel", result["blockers"])
+        self.assertIn("terminal_release_requires_participant_reconciliation", result["blockers"])
+        correct_archive = self.copy(self.records["archive"][0])
+        self.put("archive", {**correct_archive, "evidence": {}})
+        with self.assertRaisesRegex(self.owner.InstalledTransactionBlocked, "archive_evidence_incomplete"):
+            self.inspect()
+        self.put("archive", {**correct_archive, "journal_sha256": "e"*64})
+        with self.assertRaisesRegex(self.owner.InstalledTransactionBlocked, "archive_binding_mismatch"):
+            self.inspect()
+
+    def test_evidence_reader_rejects_untrusted_noncanonical_or_linked_inputs(self):
+        import os
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "evidence.json"
+            raw = b'{"kind":"fixture"}\n'
+            path.write_bytes(raw);path.chmod(0o600)
+            value = self.owner._read_inspection_json(path, owner=os.geteuid())
+            self.assertEqual(value, ({"kind": "fixture"}, hashlib.sha256(raw).hexdigest()))
+            self.assertEqual(path.read_bytes(), raw)
+            path.chmod(0o644)
+            with self.assertRaises(self.owner.InstalledTransactionBlocked):
+                self.owner._read_inspection_json(path, owner=os.geteuid())
+            path.chmod(0o600);path.write_text('{"kind": "fixture"}\n')
+            with self.assertRaisesRegex(self.owner.InstalledTransactionBlocked, "not_canonical"):
+                self.owner._read_inspection_json(path, owner=os.geteuid())
+            path.unlink();path.symlink_to("/etc/passwd")
+            with self.assertRaises((OSError, self.owner.InstalledTransactionBlocked)):
+                self.owner._read_inspection_json(path, owner=os.geteuid())
+
 if __name__ == "__main__":
     unittest.main()

@@ -415,3 +415,30 @@ Registre o estado terminal, os recibos distribuídos, os hashes finais, a
 liberação dos marcadores e a comparação dos processos de jogo nos dois
 hosts. A CI valida o código em ambiente descartável. O aceite distribuído
 depende dessa evidência das réplicas.
+
+## #1162 — diagnóstico histórico de uma transação interrompida
+
+Após a futura instalação autorizada do snapshot que contém este diagnóstico,
+o operador pode apontar ao ID original da transação (32 hexadecimais):
+
+```bash
+owner=/usr/local/libexec/capivara-dsm-928-updater/update-manager
+python3 -I -S -B "$owner/game-uptime-installed-transaction.py" --inspect-recovery <id>
+```
+
+A inspeção é somente leitura; funciona mesmo quando a janela original
+expirou ou o boot do Controller mudou, sem exigir que o payload revisado
+ainda exista. Compara admissão, manifesto de participantes, marcadores de
+fase, journal de produto, evidência de boot, sentinelas e arquivo terminal
+local quando presentes. Retorna `inspection_only` (código 2 deliberado),
+incluindo bloqueios, sem publicar autorização. A leitura não constitui
+snapshot distribuído atômico, não verifica o estado atual dos produtos,
+daemons, jogos nem dos participantes remotos e não prova que os holds
+foram liberados. Arquivo terminal local não substitui recibos remotos.
+
+Não usar como aprovação de `--recover`, não renovar lease, não executar
+novo PREPARE/APPLY, não recriar o marcador de /run e não excluir sentinelas.
+O fluxo de recuperação executável continua aceitando exclusivamente a
+janela original válida e suas proteções preexistentes. A reconciliação
+operacional após expiração/reboot e a confirmação de liberação parcial
+continuam pendentes de implementação e homologação em réplicas isoladas.
