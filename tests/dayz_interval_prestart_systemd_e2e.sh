@@ -6,7 +6,7 @@ set -euo pipefail
 }
 [[ $(ps -p 1 -o comm=) == systemd ]] || { echo "Real systemd required" >&2; exit 2; }
 REPO=$(realpath -- "${GITHUB_WORKSPACE:?}")
-SRC=/opt/capivara-dayz-prestart-ci
+SRC=/var/lib/capivara-dayz-prestart-ci-source
 STATE=/var/lib/capivara-dayz-prestart-ci
 SNAP=/usr/lib/capivara-agent/dayz-prestart
 TICKETS=/var/lib/capivara-dayz-prestart
@@ -20,6 +20,17 @@ GAME=capivara-ci-pre-game
 for path in "$SRC" "$STATE" "$SNAP" "$TICKETS" /opt/dsm /opt/capivara-agent /var/lib/capivara-agent /run/capivara-dayz-prestart.sock \
     "/etc/systemd/system/$SOCKET" "/etc/systemd/system/$TEMPLATE" "/etc/systemd/system/$U1" "/etc/systemd/system/$U2"; do
   [[ ! -e "$path" && ! -L "$path" ]] || { echo "Refusing populated host: $path" >&2; exit 2; }
+done
+# Hosted images may make /opt runner-writable. Never relax the production
+# trust predicate or chmod a shared host directory to accommodate the fixture.
+for path in / /var /var/lib /usr /usr/lib /etc /etc/systemd /etc/systemd/system; do
+  [[ -d "$path" && ! -L "$path" && $(stat -c '%u' -- "$path") == 0 ]] || {
+    echo "Untrusted fixture ancestor: $path" >&2; exit 2;
+  }
+  mode=$(stat -c '%a' -- "$path")
+  (( (8#$mode & 022) == 0 )) || {
+    echo "Writable fixture ancestor: $path (mode $mode)" >&2; exit 2;
+  }
 done
 for user in "$A1" "$A2" "$GAME"; do
   ! getent passwd "$user" >/dev/null || { echo "Fixture account already exists" >&2; exit 2; }
@@ -47,15 +58,15 @@ trap cleanup EXIT
 for user in "$A1" "$A2" "$GAME"; do
   useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$user"
 done
-install -d -m 0755 "$SRC/prestart" "$SRC/runtime" "$SRC/common" "$STATE"
+install -d -o root -g root -m 0755 "$SRC" "$SRC/prestart" "$SRC/runtime" "$SRC/common" "$STATE"
 for name in stage.py broker.py client.py validate.py "$SOCKET" "$TEMPLATE"; do
-  install -m 0644 "$REPO/agents/linux/prestart/$name" "$SRC/prestart/$name"
+  install -o root -g root -m 0644 "$REPO/agents/linux/prestart/$name" "$SRC/prestart/$name"
 done
 for name in dayz_interval_prestart_publish.py dayz_interval_reconcile_fence.py dayz_interval_boot_observation.py; do
-  install -m 0644 "$REPO/agents/linux/runtime/$name" "$SRC/runtime/$name"
+  install -o root -g root -m 0644 "$REPO/agents/linux/runtime/$name" "$SRC/runtime/$name"
 done
 for name in dayz_interval_prestart.py dayz_messages.py; do
-  install -m 0644 "$REPO/agents/common/$name" "$SRC/common/$name"
+  install -o root -g root -m 0644 "$REPO/agents/common/$name" "$SRC/common/$name"
 done
 # Construct only fixture records, XML, and an authorized fence with the real modules.
 cat > "$SRC/fixture.py" <<'PY'
@@ -92,6 +103,8 @@ for role in standalone hybrid; do
   runuser -u "$user" -- /usr/bin/python3 -I -B "$SRC/fixture.py" "$STATE/$role" "ci-prestart-$role" "$agent"
 done
 stage() { /usr/bin/python3 -I -B "$SRC/prestart/stage.py" "$@"; }
+echo "=== Stage protected standalone/Hybrid fixtures ==="
+namei -l "$SRC/prestart/stage.py"
 stage --role standalone --state-dir "$STATE/standalone" --config-path "$STATE/standalone/agent.json" --control-user "$A1"
 stage --role hybrid --state-dir "$STATE/hybrid" --config-path "$STATE/hybrid/agent.json" --control-user "$A2"
 [[ ! -e "$SNAP/enabled" && ! -S /run/capivara-dayz-prestart.sock ]]
@@ -158,6 +171,7 @@ assert ticket["interval_policy"]=={"schedule_mode":"interval","interval_seconds"
 print("PASS: trusted ticket matches actual startup identity and unchanged XML ("+role+")")
 PY
 }
+echo "=== Activate socket and attest standalone startup ==="
 stage --action activate
 [[ -f "$SNAP/enabled" ]]
 systemctl is-active --quiet "$SOCKET"
@@ -170,6 +184,7 @@ if runuser -u "$GAME" -- /usr/bin/python3 -I -B "$SNAP/client.py" ci-prestart-st
   echo "Forged peer was accepted" >&2; exit 1
 fi
 [[ $(ticket_hash standalone) == "$old" ]]
+echo "=== Deactivate and challenge stale game unit ==="
 stage --action deactivate
 [[ ! -e "$SNAP/enabled" ]]
 if systemctl is-active --quiet "$SOCKET"; then echo "Socket remained active" >&2; exit 1; fi
@@ -184,6 +199,7 @@ echo "PASS: forged peer and stale unit rejected; deactivation preserves running 
 systemctl stop "$U1"
 stage --action deactivate
 stage --action activate
+echo "=== Retire standalone and attest Hybrid startup ==="
 stage --action retire --role standalone
 [[ ! -e "$SNAP/standalone.json" && -f "$SNAP/hybrid.json" && -f "$SNAP/enabled" ]]
 systemctl start "$U2"
@@ -198,6 +214,7 @@ systemctl start "$U2"
 systemctl is-active --quiet "$U2"
 [[ $(identity "$U2") != "$before_hybrid" && $(ticket_hash hybrid) == "$old_hybrid" ]]
 before_hybrid=$(identity "$U2")
+echo "=== Retire last scope without stopping game ==="
 stage --action retire --role hybrid
 [[ ! -e "$SNAP/hybrid.json" && ! -e "$SNAP/enabled" ]]
 if systemctl is-active --quiet "$SOCKET"; then echo "Socket remained active" >&2; exit 1; fi
