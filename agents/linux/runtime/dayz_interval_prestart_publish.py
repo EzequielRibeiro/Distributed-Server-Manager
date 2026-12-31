@@ -88,9 +88,9 @@ def _trusted_file(info, owner):
     return info.st_uid == owner and not info.st_mode & 0o022
 
 
-def _check_unit_file(ticket, snapshot, *, directory=_SYSTEMD_DIR, owner=0):
-    """Require the actual fragment to be a root-owned Capivara instance unit."""
-    unit = _unit_name(ticket["instance_id"])
+def _owned_unit_agent(instance_id, snapshot, *, directory=_SYSTEMD_DIR, owner=0):
+    """Read only the actual root-owned fragment and return its canonical Agent."""
+    unit = _unit_name(instance_id)
     expected = directory / unit
     if snapshot.get("FragmentPath") != str(expected):
         raise ValueError("unexpected systemd unit fragment")
@@ -107,14 +107,21 @@ def _check_unit_file(ticket, snapshot, *, directory=_SYSTEMD_DIR, owner=0):
             if len(raw) > 262144:
                 raise ValueError("oversized systemd unit fragment")
             lines = set(raw.decode("utf-8").splitlines())
-        if not {
+        agents = [line.partition("=")[2] for line in lines if line.startswith("X-Capivara-Agent=")]
+        if (not {
             "X-Capivara-GeneratedBy=capivara-instance-runtime-v1",
-            f"X-Capivara-Instance={ticket['instance_id']}",
-            f"X-Capivara-Agent={ticket['agent_id']}",
-        }.issubset(lines) or not any(line == "X-Capivara-Runtime=dayz" or line.startswith("X-Capivara-Runtime=dayz.") for line in lines):
-            raise PermissionError("systemd fragment does not match ticket owner")
+            f"X-Capivara-Instance={instance_id}",
+        }.issubset(lines) or len(agents)!=1 or not _valid_token(agents[0])
+          or not any(line == "X-Capivara-Runtime=dayz" or line.startswith("X-Capivara-Runtime=dayz.") for line in lines)):
+            raise PermissionError("systemd fragment does not match DayZ instance")
+        return agents[0]
     finally:
         os.close(dfd)
+
+
+def _check_unit_file(ticket, snapshot, *, directory=_SYSTEMD_DIR, owner=0):
+    if _owned_unit_agent(ticket["instance_id"], snapshot, directory=directory, owner=owner) != ticket["agent_id"]:
+        raise PermissionError("systemd fragment does not match ticket owner")
 
 
 def _atomic_write(ticket, *, directory, owner):

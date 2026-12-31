@@ -183,6 +183,9 @@ def lifecycle(config: dict[str, Any], instance_id: str, action: str, *, native_b
                 # the prepared window, including across Agent crashes.
                 from dayz_interval_reconcile_fence import hold
                 hold(STATE_DIR,record,native_bootstrap["command_id"],native_bootstrap["interval_policy"],authorized=True)
+        if action in {"start","restart"} and not (action=="start" and isinstance(native_bootstrap,dict) and native_bootstrap.get("interval_policy") is not None):
+            from dayz_interval_reconcile_fence import revoke_prestart_authorization
+            revoke_prestart_authorization(STATE_DIR,record)
         if action in {"start","restart"} and isinstance(record.get("catalog_runtime_policy"),dict):
             from privileged_firewall import reconcile as reconcile_firewall
             firewall=reconcile_firewall(record)

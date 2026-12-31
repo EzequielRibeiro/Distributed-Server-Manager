@@ -322,10 +322,24 @@ service; this is a remaining operational hardening/availability consideration.
 The root-only, explicit stage.py copies fixed files from an already verified
 root-owned release source, creates the root ticket directory, and refuses
 to overwrite an enabled integration. It does not create the enable marker,
-reload systemd, start a service, or modify a game unit. The default service
-uses capivara-agent; Hybrid must verify/configure the real nonroot control
-identity and filesystem access before enabling. Packaging/updater, uninstall,
-and operator activation are not yet wired to the signed release workflow.
+reload systemd, start a service, or modify a game unit. The broker now selects exactly one configured standalone/Hybrid scope using
+the canonical Agent from the root-owned unit fragment. Each configured
+validator runs separately under its fixed nonroot control UID and group,
+distinct from the peer game UID. Missing, duplicate or malformed ownership
+proof cannot authorize rearming. Explicit noninterval start/restart revokes
+any existing interval authorization before invoking the adapter.
+
+The standalone Agent release package, installer and updater now carry
+the fixed staging assets without activating the privileged snapshot. An
+older installed updater may require staging directly from the verified
+release artifact on its first upgrade. Stage from the protected installed
+Agent tree or a verified, root-owned full release tree outside writable
+ancestors. For Hybrid supply --role hybrid, --state-dir, --config-path and
+--control-user explicitly for the actual local Hybrid identity. Stage both
+scopes before activation if they coexist. The installation gate requires
+the immutable snapshot and at least one trusted scope descriptor. Operator
+activation, uninstall and active-snapshot upgrade/rollback are still
+separate, unvalidated lifecycle operations.
 Do not activate in production until isolated real systemd socket/peer,
 permission, boot recovery and DayZ native-shutdown tests pass.
 

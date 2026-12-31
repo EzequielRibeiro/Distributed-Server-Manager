@@ -59,6 +59,25 @@ def is_held(state_dir, record):
     except (OSError,ValueError,KeyError):return True
 
 
+
+def revoke_prestart_authorization(state_dir, record):
+    """An explicit non-interval start cannot reuse the old interval ticket.
+
+    Keep the durable hold until that explicit start actually reaches running.
+    A corrupt fence stays held and cannot produce evidence.
+    """
+    if str(record.get("game_id") or "").lower()!="dayz":
+        return
+    path=_path(state_dir,record["instance_id"])
+    try:
+        value=json.loads(path.read_text(encoding="utf-8"))
+    except (OSError,ValueError):
+        return
+    if (isinstance(value,dict) and value.get("kind")=="CapivaraDayZIntervalStartFence"
+        and value.get("instance_id")==record["instance_id"]
+        and value.get("agent_id")==record["agent_id"] and value.get("authorized") is True):
+        hold(state_dir,record,value.get("preparation_command_id"),value.get("interval_policy"),authorized=False)
+
 def release_after_explicit_start(state_dir, record):
     if str(record.get("game_id") or "").lower()!="dayz":
         return

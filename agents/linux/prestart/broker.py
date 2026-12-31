@@ -55,45 +55,80 @@ def check_peer(snapshot, *, unit, pid, uid, user_lookup=pwd.getpwnam):
     return invocation
 
 
-def agent_ticket(instance_id,invocation,agent_user):
+def _scope(name):
+    path=ROOT/name
+    try:trusted_code(path)
+    except FileNotFoundError:return None
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,"rb") as stream:
+        info=os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022 or info.st_size>8192:
+            raise PermissionError("unsafe installed validator scope")
+        raw=stream.read(8193)
+    if len(raw)>8192:raise ValueError("oversized installed validator scope")
+    scope=json.loads(raw)
+    if not isinstance(scope,dict) or set(scope)!={"control_user","state_dir","config_path"}:
+        raise ValueError("invalid installed validator scope")
+    return scope
+
+
+def agent_ticket(instance_id,invocation,agent_user,*,agent_id=None,state_dir=None,config_path=None,peer_uid=None):
     account=pwd.getpwnam(agent_user)
     groups=os.getgrouplist(account.pw_name,account.pw_gid)
-    if account.pw_uid<=0 or account.pw_gid<=0 or 0 in groups:
-        raise PermissionError("validator requires nonroot Agent identity")
+    if account.pw_uid<=0 or account.pw_gid<=0 or 0 in groups or account.pw_uid==peer_uid:
+        raise PermissionError("validator requires distinct nonroot Agent identity")
+    for path in (state_dir,config_path):
+        if not isinstance(path,str) or not path.startswith("/") or ".." in Path(path).parts or any(c in path for c in ("\x00","\r","\n")):
+            raise ValueError("invalid installed validator path")
     script=ROOT/"validate.py"
     trusted_code(script)
-    result=subprocess.run(["/usr/bin/python3","-I",str(script),instance_id,invocation],
-        stdin=subprocess.DEVNULL,capture_output=True,timeout=15,check=True,
+    for name in ("dayz_interval_reconcile_fence.py","dayz_interval_prestart.py","dayz_messages.py"):
+        trusted_code(ROOT/name)
+    result=subprocess.run(["/usr/bin/python3","-I","-B",str(script),instance_id,invocation,
+        agent_id,state_dir,config_path],stdin=subprocess.DEVNULL,capture_output=True,timeout=8,check=True,
         user=account.pw_uid,group=account.pw_gid,extra_groups=groups,
         cwd="/",env=CLEAN_ENV)
     if len(result.stdout)>8192:raise ValueError("oversized ticket")
-    return json.loads(result.stdout)
+    value=json.loads(result.stdout)
+    if not isinstance(value,dict) or value.get("status") not in {"not-owner","no-ticket","ticket"}:
+        raise ValueError("invalid validator result")
+    return value
 
 
-def handle(connection,agent_user):
+def handle(connection):
     publisher=ROOT/"dayz_interval_prestart_publish.py"
     trusted_code(publisher)
     sys.path.insert(0,str(ROOT))
-    from dayz_interval_prestart_publish import _unit_name,_snapshot,publish_prestart_ticket
+    from dayz_interval_prestart_publish import _unit_name,_snapshot,_owned_unit_agent,publish_prestart_ticket
     pid,uid,_=struct.unpack("3i",connection.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,struct.calcsize("3i")))
     instance_id=request_id(connection)
     unit=_unit_name(instance_id)
     first=_snapshot(unit)
     invocation=check_peer(first,unit=unit,pid=pid,uid=uid)
-    ticket=agent_ticket(instance_id,invocation,agent_user)
+    agent_id=_owned_unit_agent(instance_id,first)
+    owned=[]
+    for name in ("standalone.json","hybrid.json"):
+        scope=_scope(name)
+        if scope is None:continue
+        result=agent_ticket(instance_id,invocation,scope["control_user"],agent_id=agent_id,
+            state_dir=scope["state_dir"],config_path=scope["config_path"],peer_uid=uid)
+        if result["status"]!="not-owner":owned.append(result)
+    if len(owned)!=1:raise PermissionError("no unique installed Agent/Hybrid owner")
     if _snapshot(unit)!=first:raise PermissionError("pre-start peer changed")
-    if ticket is not None:
-        if ticket.get("instance_id")!=instance_id or ticket.get("invocation_id")!=invocation:
+    if owned[0]["status"]=="ticket":
+        ticket=owned[0].get("ticket")
+        if (not isinstance(ticket,dict) or ticket.get("instance_id")!=instance_id
+            or ticket.get("agent_id")!=agent_id or ticket.get("invocation_id")!=invocation):
             raise ValueError("validator ticket mismatch")
         publish_prestart_ticket(ticket,expected_control_pid=pid)
 
 
 def main():
-    if os.geteuid()!=0 or len(sys.argv)!=2:return 1
+    if os.geteuid()!=0 or len(sys.argv)!=1:return 1
     trusted_code(ROOT/"broker.py")
     with socket.socket(fileno=os.dup(0)) as connection:
         try:
-            handle(connection,sys.argv[1])
+            handle(connection)
             connection.sendall(b"ok\n")
             return 0
         except Exception:

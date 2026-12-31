@@ -23,8 +23,10 @@ def _trusted(path, *, directory=False):
 
 def installed_client():
     """Only a root-staged activation marker enables the optional game hook."""
-    for name in ("enabled","client.py","broker.py","validate.py","dayz_interval_prestart_publish.py"):
+    for name in ("enabled","client.py","broker.py","validate.py","dayz_interval_prestart_publish.py",
+                 "dayz_interval_reconcile_fence.py","dayz_interval_prestart.py","dayz_messages.py"):
         if not _trusted(ROOT/name):return None
+    if not any(_trusted(ROOT/name) for name in ("standalone.json","hybrid.json")):return None
     for name in (SOCKET_UNIT,"capivara-dayz-prestart@.service"):
         if not _trusted(SYSTEMD/name):return None
     if not _trusted(TICKETS,directory=True):return None
