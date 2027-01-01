@@ -307,7 +307,7 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
         product = {"kind": "DSM928ProductFileTransaction", "schema_version": 1,
                    "transaction_id": self.tx, "release_sha256": self.scope["release_sha256"],
                    "product_identity": identity, "installed_execution": True,
-                   "entries": [{"path": "version"}], "live_no_drain_authorized": False}
+                   "entries": [{"path": "version", "before": {}, "after": {}}], "live_no_drain_authorized": False}
         self.write(workspace + "/dsm928-product-files.json", product, 0o600)
         report = {"kind": "DSM928InstalledUptimeTransaction", "schema_version": 2, "scope": self.scope,
                   "local_hybrid_agent_id": "hybrid", "product_identity": identity,
@@ -373,7 +373,7 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
     def remaining(self):
         return [name for name in self.c._ARCHIVED_RELEASE_ORDER if self.path(self.sentinel_paths[name]).exists()]
 
-    def invoke(self, *, crash_after=None, close_fd=None, remote_lost=False, signature_bad=False, protocol_channels=None):
+    def invoke(self, *, crash_after=None, close_fd=None, remote_lost=False, signature_bad=False, protocol_channels=None, archive_only=False):
         from contextlib import nullcontext, contextmanager
         import time
         from types import SimpleNamespace
@@ -427,7 +427,7 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
                 def remote(**kw):
                     nonlocal remote_calls
                     remote_calls += 1
-                    if remote_lost and remote_calls == 2:
+                    if remote_lost and remote_calls == (1 if archive_only else 2):
                         return {a: {"state": "blocked_or_unreachable"} for a in self.scope["expected_agent_ids"][1:]}
                     return {a: observation for a in self.scope["expected_agent_ids"][1:]}
                 if protocol_channels is None:
@@ -462,7 +462,9 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
                         if calls == crash_after:
                             os._exit(97)
                     os.fsync = interrupt
-                result = self.owner.finalize_archived_controller_recovery(self.tx, self.digest)
+                result = self.owner.finalize_archived_controller_recovery(
+                    self.tx, self.decision["journal_sha256"] if archive_only else self.digest,
+                    archive_only=archive_only)
                 os.write(writer, json.dumps(result).encode())
                 os._exit(0)
             except (OSError, RuntimeError, ValueError) as exc:
@@ -476,6 +478,37 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
             raw = pipe.read()
         _, status = os.waitpid(pid, 0)
         return os.waitstatus_to_exitcode(status), json.loads(raw) if raw else None
+
+    def test_missing_controller_archive_created_without_releasing_original_sentinels(self):
+        archive = self.path(self.state + "/released-" + self.tx + ".json")
+        witness = self.state + "/game-witness-" + self.tx + ".json"
+        data = json.loads(self.path(witness).read_bytes())
+        data["snapshot"]["boot_id"] = self.boot
+        self.write(witness, data, 0o600)
+        self.immutable = self.immutable_controller()
+        original_bytes = archive.read_bytes()
+        archive.unlink()
+        sentinels = {name: self.path(path).read_bytes() for name, path in self.sentinel_paths.items()}
+        for kw in ({"remote_lost": True}, {"signature_bad": True}):
+            code, result = self.invoke(archive_only=True, **kw)
+            self.assertEqual(code, 2, result)
+            self.assertFalse(archive.exists())
+        code, result = self.invoke(archive_only=True)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["status"], "terminal_controller_archive_created")
+        self.assertEqual(result["archive_sha256"], self.digest)
+        self.assertFalse(result["hold_release_performed"])
+        self.assertEqual(archive.read_bytes(), original_bytes)
+        self.assertEqual({name: self.path(path).read_bytes() for name, path in self.sentinel_paths.items()}, sentinels)
+        self.assert_preserved()
+        code, result = self.invoke(archive_only=True)
+        self.assertEqual(code, 2, result)
+        self.assert_preserved()
+        # A separately requested existing archive finalization remains possible.
+        code, result = self.invoke()
+        self.assertEqual(code, 0, result)
+        self.assertEqual(self.remaining(), [])
+        self.assert_preserved()
 
     def test_controller_all_fourteen_locks_contended_independently(self):
         self.assertEqual(len(self.lock_paths), 14)

@@ -580,6 +580,30 @@ produto, não permite mutação. Não autoriza implantação ou alterações em
 produção; homologação operacional equivalente permanece obrigatória.
 
 
+#### Arquivamento de terminal sem arquivo local (Controller/Hybrid)
+
+O caminho separado `--archive-terminal-controller-recovery <id> <report-sha256>`
+exige revisão administrativa do digest do relatório terminal original.
+Não use o digest do pacote nem o digest de um arquivo de outro Agent.
+O arquivo deve estar ausente, os quatro sentinelas originais presentes
+e canônicos, o lease expirado e o boot original inalterado. Exige também
+a identidade original dos jogos locais, todos os ACKs históricos e as
+mesmas verificações presentes na finalização já arquivada, incluindo
+vinculação do journal de produto ao plano e relatório (ou sua ausência
+no modo admission-only), baseline assinado e confirmação SSH de arquivo
+terminal e sentinelas ausentes em todos os Agents standalone.
+
+Sob os 14 locks existentes, a criação exclusiva e durável registra
+somente as quatro evidências sobreviventes e a decisão terminal original.
+Não recria sentinelas, não estende lease e não libera nenhum bloqueio.
+O retorno `terminal_controller_archive_created` informa o digest do
+arquivo para revisão posterior. A finalização já arquivada continua
+sendo uma ação distinta, com nova validação. Se uma interrupção deixar
+arquivo parcial, ele não é sobrescrito; permanece necessária revisão
+administrativa. Arquivo existente, perda de marcador, troca de boot,
+mudanças de identidade ou falta de confirmação remota bloqueiam este
+caminho. Não há autorização de atualização live/no-drain.
+
 #### Homologação Controller/Hybrid em chroot
 
 O mesmo ensaio opt-in valida o owner do Controller em diretório privado com
