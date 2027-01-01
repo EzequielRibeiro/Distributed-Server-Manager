@@ -32,6 +32,10 @@ class DayZRuntimeProfile(GameRuntimeProfile):
     game_ids = ("dayz", "dayz.stable")
     profile_version = 15
 
+    def automatic_start_hold_reason(self, state_dir: Path, record: dict[str, Any]) -> str | None:
+        from dayz_interval_reconcile_fence import is_held, REASON
+        return REASON if is_held(state_dir, record) else None
+
     def migration_context(self, record: dict[str, Any]) -> dict[str, Any]:
         """Reconstruct a modern context from a pre-private-state DayZ RuntimeSpec."""
         install_path = str(record.get("working_directory") or record.get("path") or "").strip()

@@ -12,6 +12,7 @@ from runtime_content_projection import requires_privileged_runtime_projection,ru
 from materializers import resolve_materializer
 from runtime_events import emit_runtime_event
 from runtime_spec import validate_runtime_spec
+from profiles.registry import automatic_start_hold_reason
 
 def _state_dir()->Path:return Path(instance_runtime.STATE_DIR)
 def _project(spec:dict[str,Any])->dict[str,Any]:
@@ -30,12 +31,12 @@ def materialize(config:dict[str,Any],spec:dict[str,Any])->dict[str,Any]:
 
 def reconcile(config:dict[str,Any],instance_id:str)->dict[str,Any]:
  record=instance_runtime._owned(config,instance_id)
- from dayz_interval_reconcile_fence import is_held, REASON
- if record.get("desired_state")=="running" and is_held(_state_dir(),record):
+ reason=automatic_start_hold_reason(_state_dir(),record) if record.get("desired_state")=="running" else None
+ if reason:
   observed=instance_runtime._observed_state(instance_runtime._adapter_state(record),"unknown")
   if observed!="running":
    updated=instance_runtime.register_instance({**record,"observed_state":observed})
-   return {"instance_id":instance_id,"desired_state":"running","observed_state":observed,"changed":False,"deferred":True,"reason":REASON,"instance":updated}
+   return {"instance_id":instance_id,"desired_state":"running","observed_state":observed,"changed":False,"deferred":True,"start_held":True,"reason":reason,"instance":updated}
  projected=_project(record)
  if projected!=record:record=instance_runtime.register_instance(projected)
  normalized=validate_runtime_spec(record,expected_agent_id=str(config.get("agent_id") or ""));materializer=resolve_materializer(normalized);materialized=materializer.inspect(normalized)
@@ -53,10 +54,11 @@ def reconcile(config:dict[str,Any],instance_id:str)->dict[str,Any]:
  content_files=(privileged_materialization.sync_private_content(config,normalized) if private_content else materialize_content_activation(normalized))
  adapter=resolve_adapter(normalized);before=adapter.status(normalized);desired=normalized["desired_state"];running=bool(before.get("running"));operation=None
  if desired=="running" and not running:
-  if is_held(_state_dir(),record):
+  reason=automatic_start_hold_reason(_state_dir(),record)
+  if reason:
    observed=instance_runtime._observed_state(before,"unknown")
    updated=instance_runtime.register_instance({**record,"observed_state":observed})
-   return {"instance_id":instance_id,"desired_state":desired,"observed_state":observed,"changed":False,"deferred":True,"reason":REASON,"instance":updated}
+   return {"instance_id":instance_id,"desired_state":desired,"observed_state":observed,"changed":False,"deferred":True,"start_held":True,"reason":reason,"instance":updated}
   operation=adapter.start(normalized)
  elif desired=="stopped" and running:operation=adapter.stop(normalized)
  after=adapter.status(normalized);observed=instance_runtime._observed_state(after,record.get("observed_state"));updated=instance_runtime.register_instance({**record,"observed_state":observed});event=emit_runtime_event(_state_dir(),"INSTANCE_RUNTIME_RECONCILED",instance_id=normalized["instance_id"],agent_id=normalized["agent_id"],data={"desired_state":desired,"observed_state":observed,"changed":True,"content_files":content_files}) if operation else None;return {"instance_id":normalized["instance_id"],"desired_state":desired,"observed_state":observed,"changed":operation is not None,"operation":operation,"content_files":content_files,"instance":updated,"event":event}

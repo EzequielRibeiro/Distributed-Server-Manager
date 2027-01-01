@@ -2,6 +2,7 @@
 """Allowlisted game_id/environment_id to runtime profile registry."""
 from __future__ import annotations
 from typing import Any
+from pathlib import Path
 from .arma3 import Arma3RuntimeProfile
 from .armareforger import ArmaReforgerRuntimeProfile
 from .base import GameRuntimeProfile, ProfileError
@@ -34,5 +35,10 @@ def resolve_profile(instance:dict[str,Any])->GameRuntimeProfile:
   factory=_PROFILES.get(key)
   if factory is not None:return factory()
  requested=candidates[0] or candidates[1] or "unconfigured";raise ProfileError(f"unsupported game runtime profile: {requested}")
+def automatic_start_hold_reason(state_dir: Path, record: dict[str,Any]) -> str | None:
+ # Use canonical game identity, not an environment alias that could bypass
+ # an existing fence. Unknown generic runtimes have no registered policy.
+ factory=_PROFILES.get(str(record.get("game_id") or "").strip().lower())
+ return factory().automatic_start_hold_reason(state_dir,record) if factory else None
 def supported_profiles()->tuple[str,...]:return tuple(sorted(_PROFILES))
-__all__=["resolve_profile","supported_profiles"]
+__all__=["resolve_profile","supported_profiles","automatic_start_hold_reason"]
