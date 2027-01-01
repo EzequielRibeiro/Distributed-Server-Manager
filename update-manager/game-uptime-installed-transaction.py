@@ -1341,12 +1341,61 @@ def _recovery_readers(tx):
     return paths, read_all, read_boot
 
 
+def _inspect_product_journal_binding(records, product):
+    """Observe journal identity only; never read or recover installed files."""
+    manifest = records["admission"][0]
+    report = records["report"][0] if records["report"] is not None else None
+    admission_only = report is not None and report.get("recovery_mode") == "admission_only"
+    if product is None:
+        if report is not None and not admission_only:
+            return "missing_for_report"
+        return "not_observed"
+    value, digest = product
+    entries = value.get("entries")
+    planned = manifest["planned_paths"]
+    if (set(value) != {"kind", "schema_version", "transaction_id", "release_sha256",
+                      "entries", "product_identity", "installed_execution",
+                      "live_no_drain_authorized"}
+            or value["kind"] != "DSM928ProductFileTransaction"
+            or type(value["schema_version"]) is not int or value["schema_version"] != 1
+            or value["transaction_id"] != manifest["scope"]["transaction_id"]
+            or value["release_sha256"] != manifest["scope"]["release_sha256"]
+            or value["product_identity"] != manifest["product_identity"]
+            or value["installed_execution"] is not True
+            or value["live_no_drain_authorized"] is not False
+            or type(entries) is not list or not 1 <= len(entries) <= 256
+            or any(type(entry) is not dict or set(entry) != {"path", "before", "after"}
+                   or type(entry["path"]) is not str for entry in entries)
+            or any(type(path) is not str for path in planned)):
+        return "admission_binding_conflict"
+    paths = [entry["path"] for entry in entries]
+    if len(set(paths)) != len(paths) or sorted(paths) != sorted(planned):
+        return "admission_plan_conflict"
+    if admission_only:
+        return "admission_only_with_product_journal"
+    if report is None:
+        return "admission_match_report_missing"
+    if digest != report["product_file_journal_sha256"]:
+        return "report_digest_conflict"
+    return "report_digest_matched"
+
+
 def inspect_recovery(tx, *, distributed=False):
     """Read historical facts after expiry/reboot; never acquire or release a fence."""
     _require_trusted_snapshot_code()
     _, read_all, read_boot = _recovery_readers(tx)
     boot, records = read_boot(), read_all()
     result = _classify_recovery_evidence(tx, records, now=int(time.time()), boot_id=boot)
+    product_path = STATE / ("transaction-" + tx) / "dsm928-product-files.json"
+    product = _read_inspection_json(product_path, maximum=48 * 1024 * 1024)
+    product_digest = product[1] if product is not None else None
+    product_state = _inspect_product_journal_binding(records, product)
+    del product
+    result["product_journal_binding_state"] = product_state
+    result["product_journal_sha256_observed"] = product_digest
+    if product_state not in ("not_observed", "report_digest_matched"):
+        result["blockers"].append("product_journal_" + product_state)
+    result["blockers"].sort()
     if distributed:
         manifest = records["admission"][0]
         scope = manifest["scope"]
@@ -1377,7 +1426,9 @@ def inspect_recovery(tx, *, distributed=False):
         result["blockers"].sort()
         # These are sequential observations, not a distributed retained fence.
         # They never remove the original recovery blockers or authorize release.
-    if read_all() != records or read_boot() != boot:
+    observed_again = _read_inspection_json(product_path, maximum=48 * 1024 * 1024)
+    current_digest = observed_again[1] if observed_again is not None else None
+    if current_digest != product_digest or read_all() != records or read_boot() != boot:
         raise InstalledTransactionBlocked("inspection_evidence_changed_during_observation")
     return result
 

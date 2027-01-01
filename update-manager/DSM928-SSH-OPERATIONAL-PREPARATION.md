@@ -436,6 +436,16 @@ snapshot distribuído atômico, não verifica o estado atual dos produtos,
 daemons, jogos nem dos participantes remotos e não prova que os holds
 foram liberados. Arquivo terminal local não substitui recibos remotos.
 
+O diagnóstico também observa o journal imutável `dsm928-product-files.json`
+sem abrir o produto instalado. `product_journal_binding_state` distingue
+ausência, journal criado antes do relatório, conflito de identidade/plano,
+conflito de digest e correspondência com o digest do relatório.
+`product_journal_sha256_observed` contém apenas o digest; nenhum byte
+de produto do journal sai da inspeção. A leitura usa a custódia de arquivo
+root-only e é repetida para rejeitar deriva durante a observação.
+Mesmo `report_digest_matched` não verifica os arquivos instalados, não
+reconstrói um relatório ausente, não autoriza rollback e não libera holds.
+
 O campo `historical_quiescence_receipts` correlaciona o ACK local e os ACKs
 remotos gravados pelo Controller com o inventário imutável de admissão,
 ID de transação, digest da release, janela original e hash do ACK interno.

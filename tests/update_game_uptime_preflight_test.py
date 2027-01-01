@@ -983,6 +983,68 @@ class RecoveryInspectionTest(unittest.TestCase):
         self.records["report"] = None
         self.assertIn("apply_marker_without_product_journal", self.inspect()["blockers"])
 
+    def product_journal(self, **updates):
+        journal = {"kind": "DSM928ProductFileTransaction", "schema_version": 1,
+                   "transaction_id": self.tx, "release_sha256": self.digest,
+                   "product_identity": [1000, 1000], "installed_execution": True,
+                   "live_no_drain_authorized": False,
+                   "entries": [{"path": "version", "before": {}, "after": {}}]}
+        journal.update(updates)
+        import json
+        raw = (json.dumps(journal, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        return journal, hashlib.sha256(raw).hexdigest()
+
+    def test_product_journal_binding_distinguishes_crash_windows(self):
+        inspect = self.owner._inspect_product_journal_binding
+        product = self.product_journal()
+        self.assertEqual(inspect(self.records, None), "not_observed")
+        self.assertEqual(inspect(self.records, product), "admission_match_report_missing")
+        self.prepared()
+        self.assertEqual(inspect(self.records, None), "missing_for_report")
+        self.assertEqual(inspect(self.records, product), "report_digest_conflict")
+        self.put("report", {**self.report, "product_file_journal_sha256": product[1]})
+        self.assertEqual(inspect(self.records, product), "report_digest_matched")
+
+    def test_product_journal_conflicting_identity_plan_and_admission_only(self):
+        inspect = self.owner._inspect_product_journal_binding
+        self.prepared()
+        self.assertEqual(inspect(self.records, self.product_journal(transaction_id="f"*32)),
+                         "admission_binding_conflict")
+        self.assertEqual(inspect(self.records, self.product_journal(installed_execution=False)),
+                         "admission_binding_conflict")
+        entry = {"path": "dashboard/web/other.css", "before": {}, "after": {}}
+        self.assertEqual(inspect(self.records, self.product_journal(entries=[entry])),
+                         "admission_plan_conflict")
+        self.put("report", {**self.report, "recovery_mode": "admission_only"})
+        self.assertEqual(inspect(self.records, self.product_journal()),
+                         "admission_only_with_product_journal")
+
+    def test_inspection_reads_product_twice_and_never_emits_contents(self):
+        from unittest.mock import patch
+        self.prepared()
+        product = self.product_journal(entries=[{
+            "path": "version", "before": {"bytes": "private-before"},
+            "after": {"bytes": "private-after"}}])
+        self.put("report", {**self.report, "product_file_journal_sha256": product[1]})
+        with (patch.object(self.owner, "_require_trusted_snapshot_code"),
+              patch.object(self.owner, "_recovery_readers",
+                           return_value=(None, lambda: self.copy(self.records), lambda: self.boot)),
+              patch.object(self.owner, "_read_inspection_json", side_effect=[product, product]) as read):
+            result = self.owner.inspect_recovery(self.tx)
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(result["product_journal_binding_state"], "report_digest_matched")
+        self.assertEqual(result["product_journal_sha256_observed"], product[1])
+        self.assertNotIn("private-before", str(result))
+        self.assertNotIn("private-after", str(result))
+        self.assertFalse(result["recovery_authorized"])
+        with (patch.object(self.owner, "_require_trusted_snapshot_code"),
+              patch.object(self.owner, "_recovery_readers",
+                           return_value=(None, lambda: self.copy(self.records), lambda: self.boot)),
+              patch.object(self.owner, "_read_inspection_json", side_effect=[product, None])):
+            with self.assertRaisesRegex(self.owner.InstalledTransactionBlocked,
+                                        "evidence_changed_during_observation"):
+                self.owner.inspect_recovery(self.tx)
+
     def test_binding_mismatch_and_apply_without_prepare_rejected(self):
         self.prepared()
         self.put("report", {**self.report, "scope": {**self.scope, "release_sha256": "f"*64}})
