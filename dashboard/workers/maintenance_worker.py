@@ -60,6 +60,11 @@ def _native_doctor_ready(command:dict)->bool:
        or (type(adapter.get('main_pid')) is int and adapter['main_pid']>0))
  )
 def _observed_state(command:dict)->str:return str(_payload(command).get('observed_state') or 'unknown').strip().lower()
+def _interval_identity(binding,adapter,observed):
+ from dayz_interval_process_identity import interval_process_identity
+ return interval_process_identity(binding,adapter,observed,
+  late_grace_seconds=NATIVE_SHUTDOWN_TIMEOUT_SECONDS+NATIVE_SHUTDOWN_TERMINATION_GRACE_SECONDS)
+
 def _work_key(item:dict)->tuple[str,str]:return str(item.get('kind') or ''),str(item.get('ref') or '')
 
 class MaintenanceWorker:
@@ -142,7 +147,24 @@ class MaintenanceWorker:
  def _native_command_for_current_due(self,run:dict,event:dict)->dict|None:
   capabilities=event.get('capabilities') if isinstance(event.get('capabilities'),dict) else {}
   if not capabilities.get('native_countdown') or self.native_restart is None:return None
-  try:return self.native_restart.for_instance_due(str(run['instance_id']),run['due_at'])
+  try:
+   command=self.native_restart.for_instance_due(str(run['instance_id']),run['due_at'])
+   if not isinstance(command,dict):return None
+   typed=command.get('payload') or {}
+   policy=self.repository.policy(str(run['instance_id']))
+   if policy.get('schedule_mode')=='interval' and typed.get('schedule_mode')!='interval':return None
+   if typed.get('schedule_mode')=='interval':
+    binding=(command.get('result') or {}).get('controller_interval_binding')
+    if not isinstance(binding,dict) or (
+     binding.get('preparation_command_id')!=command.get('command_id')
+     or binding.get('instance_id')!=str(run['instance_id'])
+     or binding.get('agent_id')!=str(run['agent_id'])
+     or binding.get('policy_revision')!=policy.get('revision')
+     or binding.get('interval_seconds')!=policy.get('interval_seconds')
+     or policy.get('schedule_mode')!='interval'
+     or _dt(binding.get('effective_due_at'))!=_dt(run['due_at'])
+    ):return None
+   return command
   except Exception:return None
 
  def _historical_restart_confirmed(self,run:dict,state:dict)->bool:
@@ -230,6 +252,15 @@ class MaintenanceWorker:
    command=self._command(command_id);status=str((command or {}).get('status') or '').lower()
    if status=='completed':
     observed=_observed_state(command or {})
+    binding=((native or {}).get('result') or {}).get('controller_interval_binding')
+    if isinstance(binding,dict):
+     adapter=_payload(command or {}).get('adapter_state') or {}
+     identity=_interval_identity(binding,adapter,observed)
+     if identity not in {'same-running','same-exited'}:
+      self.repository.finish(rid,success=False,error_code='native_interval_boot_changed' if identity=='boot-changed' else 'native_interval_process_changed',
+       error_detail=f'Bound DayZ process is not verified ({identity}); automatic maintenance blocked',now=now)
+      result['failed']+=1
+      return event,False
     if observed=='stopped':
      event=dict(event);event['native_shutdown']={**state,'status':'completed','command_id':command_id}
      self.repository.update_event(rid,event,stage='native-shutdown-completed')
@@ -300,6 +331,9 @@ class MaintenanceWorker:
   capabilities=event.get('capabilities') if isinstance(event.get('capabilities'),dict) else {}
   if not capabilities.get('native_countdown'):return event,True
   if self.native_restart is None:return event,False
+  from dayz_interval_dispatch import interval_policy,scheduled_interval_owner
+  policy=self.repository.policy(str(run['instance_id']))
+  typed=interval_policy(policy) if policy.get('schedule_mode')=='interval' else None
   state=dict(event.get('native_restart') or {})
   command_id=str(state.get('command_id') or '')
   if not command_id:
@@ -316,11 +350,12 @@ class MaintenanceWorker:
     event={**event,'work_error':'Native restart preparation window expired'}
     self.repository.update_event(rid,event,stage='native-restart-failed')
     return event,True
-   owner=OFFLINE_PREPARATION_OWNER if offline_only else 'maintenance-worker'
+   owner=OFFLINE_PREPARATION_OWNER if offline_only else (scheduled_interval_owner(rid) if typed else 'maintenance-worker')
+   parameters={'interval_seconds':typed['interval_seconds'],'policy_revision':typed['policy_revision']} if typed else {}
    try:
     command=self.native_restart.for_instance_due(str(run['instance_id']),due)
     if command is None or command.get('requested_by')!=owner:
-     command=self.native_restart.enqueue(agent_id=str(run['agent_id']),instance_id=str(run['instance_id']),due_at=due,requested_by=owner)
+     command=self.native_restart.enqueue(agent_id=str(run['agent_id']),instance_id=str(run['instance_id']),due_at=due,requested_by=owner,**parameters)
     if command.get('requested_by',owner)!=owner:return event,False
    except DayZNativeRestartCommandConflict:
     return event,False
@@ -340,17 +375,21 @@ class MaintenanceWorker:
   event=dict(event);event['native_restart']=state
   self.repository.update_event(str(run['run_id']),event,stage='preparing-native-restart' if status in {'queued','delivered'} else 'native-restart-prepared')
   if status in {'queued','delivered'}:return event,False
-  if offline_only and status=='completed':
+  if (offline_only or typed) and status=='completed':
    payload=_payload(command)
    try:
     confirmed=(payload.get('kind')=='CapivaraDayZNativeRestartPrepared'
-     and payload.get('materialized') is True and _dt(payload['due_at'])==_dt(state['due_at']))
+     and payload.get('materialized') is True and _dt(payload['due_at'])==_dt(state['due_at'])
+     and (typed is None or (payload.get('interval_policy')==typed
+      and type(payload.get('deadline_minutes')) is int
+      and payload['deadline_minutes']==typed['interval_seconds']//60
+      and command.get('requested_by')==(OFFLINE_PREPARATION_OWNER if offline_only else scheduled_interval_owner(run['run_id'])))))
    except (KeyError,TypeError,ValueError):
     confirmed=False
    if not confirmed:
     status='failed'
     event['native_restart']={**state,'status':status}
-    event['work_error']='Offline native preparation acknowledgement is incomplete'
+    event['work_error']='Native preparation acknowledgement is incomplete or mismatched'
   if status!='completed':
    event['work_error']=str(event.get('work_error') or command.get('last_error') or 'native restart preparation failed')[:1000]
    self.repository.update_event(str(run['run_id']),event,stage='native-restart-failed')
@@ -457,6 +496,16 @@ class MaintenanceWorker:
     now=now,
    );result['failed']+=1;return
   native_armed=bool(native_status=='completed' and capabilities.get('native_countdown'))
+  if native_armed and policy.get('schedule_mode')=='interval':
+   binding=(native_current.get('result') or {}).get('controller_interval_binding') or {}
+   adapter=_payload(preflight or {}).get('adapter_state') or {}
+   identity=_interval_identity(binding,adapter,observed)
+   if identity=='boot-changed':
+    self.repository.finish(rid,success=False,error_code='native_interval_boot_changed',
+     error_detail='Host reboot invalidated the bound countdown; fresh DSM-authorized start is required',now=now)
+    result['failed']+=1;return
+   if identity not in {'same-running','same-exited'}:
+    native_armed=False
   if capabilities.get('native_countdown') and observed not in {'running','stopped'}:
    self.repository.finish(rid,success=False,error_code='native_preflight_state_unverified',
     error_detail=f'Agent did not confirm a running or stopped DayZ process: {observed}',now=now)
@@ -548,6 +597,13 @@ class MaintenanceWorker:
     status_completed=probe_status=='completed',
    )
    if decision=='wait-for-fresh-status' and probe_status in {'queued','delivered'}:return
+   if decision=='allow-offline-work' and policy.get('schedule_mode')=='interval':
+    binding=(native_current.get('result') or {}).get('controller_interval_binding') or {}
+    identity=_interval_identity(binding,_payload(probe or {}).get('adapter_state') or {},'stopped')
+    if identity!='same-exited':
+     self.repository.finish(rid,success=False,error_code='native_interval_boot_changed' if identity=='boot-changed' else 'native_interval_offline_identity_unverified',
+      error_detail=f'Fresh stopped observation cannot be correlated to the bound DayZ process ({identity})',now=now)
+     result['failed']+=1;return
    if decision!='allow-offline-work':
     self.repository.finish(rid,success=False,
      error_code='native_offline_state_active' if decision=='abort-instance-active' else 'native_offline_state_unverified',
@@ -574,6 +630,19 @@ class MaintenanceWorker:
   if start_status!='completed':
    if self._has_rollbackable_game(event):event['recovery']={'phase':'stop','reason':str(start.get('last_error') or 'start failed after game update')};self.repository.update_event(rid,event,stage='rollback-stopping');return
    self._failed(run,'start_failed',start or {},now,result);return
+  if capabilities.get('native_countdown') and policy.get('schedule_mode')=='interval':
+   binding=(start.get('result') or {}).get('controller_interval_binding')
+   prepared=event.get('native_restart') or {}
+   if not isinstance(binding,dict) or (
+    binding.get('maintenance_run_id')!=rid
+    or binding.get('start_command_id')!=run.get('start_command_id')
+    or binding.get('preparation_command_id')!=prepared.get('command_id')
+    or binding.get('policy_revision')!=policy.get('revision')
+    or binding.get('interval_seconds')!=policy.get('interval_seconds')
+   ):
+    self.repository.finish(rid,success=False,error_code='native_interval_start_unverified',
+     error_detail='Scheduled DayZ startup did not return a verified interval binding',now=now)
+    result['failed']+=1;return
   if not run.get('readiness_command_id'):
    try:self._enqueue(run,'doctor',self.repository.mark_readiness)
    except Exception as exc:self.repository.finish(rid,success=False,error_code='readiness_enqueue_failed',error_detail=str(exc),now=now);result['failed']+=1
@@ -581,11 +650,22 @@ class MaintenanceWorker:
   doctor=self._command(run.get('readiness_command_id'));doctor_status=str((doctor or {}).get('status') or '')
   if doctor_status in {'queued','delivered'}:return
   ready_check=_native_doctor_ready if native_armed else _doctor_ready
+  if capabilities.get('native_countdown') and policy.get('schedule_mode')=='interval' and doctor_status=='completed':
+   doctor_instance=_payload(doctor or {}).get('instance') or {}
+   adapter=doctor_instance.get('adapter_state') or {}
+   identity=_interval_identity(binding,adapter,'running')
+   if identity!='same-running':
+    self.repository.finish(rid,success=False,error_code='native_interval_boot_changed' if identity=='boot-changed' else 'native_interval_readiness_identity_changed',
+     error_detail=f'DayZ readiness no longer refers to the verified startup ({identity})',now=now)
+    result['failed']+=1;return
   if doctor_status=='completed' and ready_check(doctor or {}):
    event,committed=self._finalize_game_work(run,event,result)
    if not committed:return
    if self._has_rollbackable_game(event):event['recovery']={'phase':'stop','reason':str(event.get('work_error') or 'game update commit failed')};self.repository.update_event(rid,event,stage='rollback-stopping');return
-   latest=self.repository.run(rid);latest_event=latest.get('event') or {};error=str(latest_event.get('work_error') or '').strip();native_state=latest_event.get('native_restart') if isinstance(latest_event.get('native_restart'),dict) else {};next_due_override=native_state.get('due_at') if not error and native_state.get('status')=='completed' else None;self.repository.finish(rid,success=not bool(error),error_code='maintenance_work_failed' if error else None,error_detail=error or None,now=now,next_due_override=next_due_override);result['failed' if error else 'completed']+=1
+   latest=self.repository.run(rid);latest_event=latest.get('event') or {};error=str(latest_event.get('work_error') or '').strip();native_state=latest_event.get('native_restart') if isinstance(latest_event.get('native_restart'),dict) else {};next_due_override=native_state.get('due_at') if not error and native_state.get('status')=='completed' else None
+   if capabilities.get('native_countdown') and policy.get('schedule_mode')=='interval':
+    next_due_override=binding['effective_due_at'] if not error else None
+   self.repository.finish(rid,success=not bool(error),error_code='maintenance_work_failed' if error else None,error_detail=error or None,now=now,next_due_override=next_due_override);result['failed' if error else 'completed']+=1
   else:
    reason=(doctor or {}).get('last_error') or 'instance is not ready after maintenance'
    if self._has_rollbackable_game(event):event['recovery']={'phase':'stop','reason':str(reason)};self.repository.update_event(rid,event,stage='rollback-stopping');return

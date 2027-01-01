@@ -107,6 +107,38 @@ class RuntimeReconcilerTest(unittest.TestCase):
         failure.assert_not_called()
         self.assertEqual(instance_runtime.get_instance("instance-one"), before)
 
+    def test_interval_offline_window_blocks_forced_reconciliation_before_migration(self):
+        from unittest.mock import patch
+        from dayz_interval_reconcile_fence import hold, REASON
+        record=instance_runtime.register_instance({**self.record,"game_id":"dayz","runtime_id":"dayz.stable"})
+        hold(instance_runtime.STATE_DIR,record,"prep",{"schedule_mode":"interval","interval_seconds":28800,"policy_revision":1})
+        with patch.object(instance_runtime,"_adapter_state",return_value=FakeAdapter(False).status(record)), \
+             patch.object(runtime_reconciler.game_runtime,"migrate_runtime_spec") as migrate, \
+             patch.object(runtime_reconciler.runtime_materialization,"reconcile") as reconcile:
+            result=runtime_reconciler.reconcile_instance(self.config,"instance-one",force=True)
+        self.assertEqual(result["status"],"held")
+        self.assertEqual(result["reason"],REASON)
+        self.assertEqual(result["observed_state"],"stopped")
+        self.assertEqual(instance_runtime.get_instance("instance-one")["reconcile_retry_count"],0)
+        migrate.assert_not_called()
+        reconcile.assert_not_called()
+
+    def test_direct_materialization_reconcile_cannot_start_prepared_interval(self):
+        from unittest.mock import patch
+        from dayz_interval_reconcile_fence import hold, REASON
+        record=instance_runtime.register_instance({**self.record,"game_id":"dayz","runtime_id":"dayz.stable"})
+        hold(instance_runtime.STATE_DIR,record,"prep",{"schedule_mode":"interval","interval_seconds":28800,"policy_revision":1})
+        materialization=runtime_reconciler.runtime_materialization
+        with patch.object(instance_runtime,"_adapter_state",return_value=FakeAdapter(False).status(record)), \
+             patch.object(materialization,"_project") as project, \
+             patch.object(materialization,"resolve_adapter") as adapter:
+            result=materialization.reconcile(self.config,"instance-one")
+        self.assertTrue(result["deferred"])
+        self.assertEqual(result["reason"],REASON)
+        self.assertFalse(result["changed"])
+        project.assert_not_called()
+        adapter.assert_not_called()
+
     def test_dead_process_is_recovered_to_desired_running_state(self):
         runtime_reconciler.resolve_materializer = lambda spec: FakeMaterializer({"exists": True, "owned": True, "matches": True})
         runtime_reconciler.resolve_adapter = lambda spec: FakeAdapter(False)

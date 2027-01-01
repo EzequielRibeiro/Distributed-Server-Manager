@@ -7,6 +7,7 @@ The Agent must independently verify stopped state before materializing XML.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import json
 
 def _utc(value):
     if isinstance(value, datetime):
@@ -38,20 +39,18 @@ def _fail_queued_start(repository, command, reason):
 def authorize_dispatch(repository, command, *, now=None):
     """Return True only if start can safely be sent to the owning Agent.
 
-    Only governs new, queued user/admin start requests. MaintenanceWorker's
-    existing checked preparation/start sequence remains authoritative.
+    Governs interval manual and scheduled starts. Fixed-time maintenance
+    retains its existing checked preparation/start sequence.
     """
     if str(command.get("action") or "") != "start":
         return True
     if str(command.get("status") or "") not in {"queued", "delivered"}:
         return True
-    if str(command.get("requested_by") or "") == "maintenance-worker":
-        return True
 
     ph = repository.dialect.placeholder
     with repository.session() as session:
         row = session.execute(
-            "SELECT i.game_id, p.enabled, s.next_due_at FROM instances i "
+            "SELECT i.game_id, p.enabled, p.schedule_mode, p.interval_seconds, p.revision, s.next_due_at, s.active_run_id FROM instances i "
             "LEFT JOIN instance_maintenance_policy p ON p.instance_id=i.id "
             "LEFT JOIN instance_maintenance_state s ON s.instance_id=i.id "
             f"WHERE i.id={ph} AND i.agent_id={ph}",
@@ -60,10 +59,47 @@ def authorize_dispatch(repository, command, *, now=None):
     if row is None:
         _fail_queued_start(repository, command, "Instance/Agent binding is no longer valid")
         return False
+    saved = command.get("parameters")
+    # A manual start remains bound to its original typed preparation even
+    # before its acknowledgement/authorization. Never bypass an outstanding
+    # interval preparation when policy is disabled, switched or replaced.
+    owned_preparation_id = None
+    if command.get("requested_by") != "maintenance-worker":
+        with repository.session() as session:
+            owned = session.execute(
+                "SELECT command_id,payload_json FROM native_restart_commands "
+                f"WHERE instance_id={ph} AND agent_id={ph} AND requested_by={ph} "
+                "AND strategy='dayz-shutdown-messages' LIMIT 2",
+                (str(command["instance_id"]), str(command["agent_id"]), "interval-bootstrap:" + str(command["command_id"])),
+            ).fetchall()
+        if owned:
+            from dayz_interval_dispatch import interval_policy
+            try:
+                if str(row["game_id"] or "").lower() != "dayz":
+                    raise ValueError("preparation game mismatch")
+                typed = interval_policy(row)
+                payload = json.loads(owned[0]["payload_json"] or "null")
+                if len(owned) != 1 or not isinstance(payload, dict) or any(payload.get(k) != v for k, v in typed.items()):
+                    raise ValueError("preparation mismatch")
+                owned_preparation_id = str(owned[0]["command_id"])
+            except (KeyError, ValueError, TypeError):
+                _fail_queued_start(repository, command, "DayZ interval bootstrap blocked: existing preparation no longer matches policy")
+                return False
+    if isinstance(saved, dict) and "native_interval_authorization" in saved and (
+        str(row["game_id"] or "").lower() != "dayz" or not bool(row["enabled"])
+        or row["schedule_mode"] != "interval"
+    ):
+        _fail_queued_start(repository, command, "DayZ interval policy changed after authorization")
+        return False
     if str(row["game_id"] or "").lower() != "dayz" or not bool(row["enabled"]):
         return True
 
     current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    if row["schedule_mode"] == "interval":
+        from dayz_interval_dispatch import authorize_interval_start
+        return authorize_interval_start(repository, command, row, current, owned_preparation_id=owned_preparation_id)
+    if str(command.get("requested_by") or "") == "maintenance-worker":
+        return True
     try:
         due = _utc(row["next_due_at"])
     except (ValueError, TypeError):

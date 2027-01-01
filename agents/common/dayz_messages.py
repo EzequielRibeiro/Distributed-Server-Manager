@@ -98,6 +98,36 @@ def deadline_minutes_for_due(due_at: Any, *, now: Any | None = None) -> int:
     return minutes
 
 
+def interval_policy_for_command(command: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract the interval contract; incomplete explicit modes fail closed."""
+    payload = command.get("payload")
+    if payload is None:
+        return None
+    if not isinstance(payload, dict):
+        raise DayZMessagesError("native restart payload must be an object")
+    if payload.get("schedule_mode") != "interval":
+        if "interval_seconds" in payload or "policy_revision" in payload:
+            raise DayZMessagesError("interval fields require interval schedule_mode")
+        return None
+    seconds = payload.get("interval_seconds")
+    if type(seconds) is not int or not 3600 <= seconds <= 604800 or seconds % 60:
+        raise DayZMessagesError("DayZ interval must be whole minutes between 1 hour and 7 days")
+    policy = {"schedule_mode": "interval", "interval_seconds": seconds}
+    if "policy_revision" in payload:
+        revision = payload["policy_revision"]
+        if type(revision) is not int or revision < 1:
+            raise DayZMessagesError("invalid DayZ interval policy_revision")
+        policy["policy_revision"] = revision
+    return policy
+
+
+def deadline_minutes_for_command(command: dict[str, Any], *, now: Any | None = None) -> int:
+    """Use the configured interval or the legacy fixed-time countdown."""
+    dynamic = deadline_minutes_for_due(command.get("due_at"), now=now)
+    policy = interval_policy_for_command(command)
+    return policy["interval_seconds"] // 60 if policy is not None else dynamic
+
+
 def _runtime_root(record: dict[str, Any]) -> Path:
     value = str(record.get("working_directory") or record.get("path") or "").strip()
     if not value:
@@ -241,6 +271,42 @@ def render_shutdown_messages_xml(message: DayZShutdownMessage, *, existing_xml: 
     return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' + body + "\n"
 
 
+def startup_configuration_sha256(record: dict[str, Any], deadline_minutes: int) -> str:
+    """Digest the exact local mission/config/XML/arguments without exposing paths.
+
+    Only used when stopped/pre-start or in a read-only correlation check.
+    Bound inputs keep untrusted instance files from becoming unbounded reads.
+    """
+    import hashlib
+    import json
+
+    plan = native_restart_plan(record, deadline_minutes)
+    root = _runtime_root(record)
+    digest = hashlib.sha256()
+    args = record.get("arguments") or []
+    if not isinstance(args, list):
+        raise DayZMessagesError("invalid DayZ startup arguments")
+    header = json.dumps({"mission": plan.mission, "arguments": args,
+                         "messages_path": plan.messages_path, "root": str(root)},
+                        sort_keys=True,separators=(",",":")).encode("utf-8")
+    if len(header)>65536:
+        raise DayZMessagesError("DayZ startup arguments too large")
+    digest.update(len(header).to_bytes(8,"big"));digest.update(header)
+    files = [Path(plan.messages_path)]
+    if not _argument(record, _MISSION_ARG):
+        raw = Path(_argument(record, _CONFIG_ARG) or "serverDZ.cfg")
+        files.append(_inside_trusted_roots(record, raw if raw.is_absolute() else root / raw, "DayZ server config"))
+    for path in files:
+        if not path.is_file():
+            raise DayZMessagesError("DayZ startup input is not a regular file")
+        with path.open("rb") as handle:
+            value=handle.read(1024*1024+1)
+        if len(value)>1024*1024:
+            raise DayZMessagesError("DayZ startup input exceeds fingerprint limit")
+        digest.update(len(value).to_bytes(8,"big"));digest.update(value)
+    return digest.hexdigest()
+
+
 def native_restart_plan(record: dict[str, Any], deadline_minutes: int, *, existing_xml: str | None = None) -> DayZNativeRestartPlan:
     instance_id = str(record.get("instance_id") or "").strip()
     if not instance_id:
@@ -317,6 +383,7 @@ __all__ = [
     "DayZShutdownMessage",
     "MANAGED_TEXT",
     "deadline_minutes_for_due",
+    "deadline_minutes_for_command",
     "materialize_shutdown_messages_xml",
     "native_restart_plan",
     "render_shutdown_messages_xml",

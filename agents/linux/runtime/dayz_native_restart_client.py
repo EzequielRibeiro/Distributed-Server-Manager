@@ -22,9 +22,11 @@ for candidate in (RUNTIME_DIR, COMMON_DIR):
 from dayz_native_preparation_guard import require_stopped_instance
 from dayz_messages import (
     DayZMessagesError,
-    deadline_minutes_for_due,
+    deadline_minutes_for_command,
+    interval_policy_for_command,
     materialize_shutdown_messages_xml,
     native_restart_plan,
+    startup_configuration_sha256,
 )
 from dayz_shutdown_diagnostic import suspected_linux_130_messages_issue
 from instance_runtime import get_instance, status as instance_status
@@ -116,16 +118,25 @@ def handle_command(
             raise ValueError("native restart command requires DayZ instance")
 
         due_at = command.get("due_at")
-        deadline_minutes = deadline_minutes_for_due(due_at)
+        deadline_minutes = deadline_minutes_for_command(command)
+        interval_policy = interval_policy_for_command(command)
 
         # Native XML is startup configuration, not a live countdown. Use the
         # same lock as lifecycle:start and require real adapter stopped state.
         with runtime_operation(config, instance_id, "maintenance:dayz-native-restart"):
+            record = get_instance(instance_id)
+            if (record is None or record.get("agent_id") != local_agent
+                    or str(record.get("game_id") or "").lower() != "dayz"):
+                raise PermissionError("DayZ instance ownership changed before preparation")
             require_stopped_instance(instance_status(config, instance_id))
             plan = native_restart_plan(record, deadline_minutes)
+            if interval_policy is not None:
+                from dayz_interval_reconcile_fence import hold
+                hold(STATE_DIR, record, command_id, interval_policy)
             path = materialize_shutdown_messages_xml(
                 Path(plan.messages_path), plan.message,
             )
+            configuration_sha256 = startup_configuration_sha256(record, deadline_minutes) if interval_policy is not None else None
 
         compatibility_warning = suspected_linux_130_messages_issue(record)
 
@@ -141,6 +152,7 @@ def handle_command(
                 "deadline_minutes": deadline_minutes,
                 "materialized": True,
                 "due_at": str(due_at),
+                **({"interval_policy": interval_policy, "configuration_sha256": configuration_sha256} if interval_policy is not None else {}),
                 "compatibility_warning": compatibility_warning,
             },
             "generated_at": _now(),

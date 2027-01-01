@@ -21,7 +21,7 @@ class DayZNativeRestartAgentParityTest(unittest.TestCase):
         for path in (linux, windows):
             source = path.read_text(encoding="utf-8")
 
-            self.assertIn("deadline_minutes_for_due", source)
+            self.assertIn("deadline_minutes_for_command", source)
             self.assertIn("native_restart_plan", source)
             self.assertIn("materialize_shutdown_messages_xml", source)
             self.assertIn("get_instance", source)

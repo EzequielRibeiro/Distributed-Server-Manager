@@ -4,6 +4,10 @@ on:
   pull_request:
     paths:
       - 'agents/common/dayz_messages.py'
+      - 'agents/common/dayz_interval_prestart.py'
+      - 'database/dayz_interval_*.py'
+      - 'tests/dayz_interval_*test.py'
+      - 'dashboard/agent_remote_http.py'
       - 'agents/common/dayz_native_preparation_guard.py'
       - 'tests/dayz_native_preparation_guard_test.py'
       - 'agents/linux/runtime/**'
@@ -35,6 +39,10 @@ on:
     branches: [main]
     paths:
       - 'agents/common/dayz_messages.py'
+      - 'agents/common/dayz_interval_prestart.py'
+      - 'database/dayz_interval_*.py'
+      - 'tests/dayz_interval_*test.py'
+      - 'dashboard/agent_remote_http.py'
       - 'agents/common/dayz_native_preparation_guard.py'
       - 'tests/dayz_native_preparation_guard_test.py'
       - 'agents/linux/runtime/**'
@@ -104,6 +112,7 @@ jobs:
         env:
           PYTHONPATH: .
         run: |
+          python3 -m unittest discover -s tests -p 'dayz_interval_*test.py'
           python3 tests/dayz_native_messages_test.py
           python3 tests/dayz_native_preparation_guard_test.py
           python3 tests/agent_instance_runtime_lifecycle_arbitration_test.py

@@ -85,7 +85,7 @@ def _observed_state(adapter_state: dict[str, Any] | None, fallback: Any) -> str:
     if active in {"inactive","deactivating"}:return "stopped"
     if active=="activating":return "starting"
     return str(fallback or "unknown")
-def list_instances(config: dict[str, Any]) -> list[dict[str, Any]]:
+def list_instances(config: dict[str, Any], *, boot_observations=None) -> list[dict[str, Any]]:
     local_agent=str(config.get("agent_id") or "").strip();values=[]
     try:paths=sorted(INSTANCE_DIR.glob("*.json"))
     except OSError:paths=[]
@@ -94,6 +94,12 @@ def list_instances(config: dict[str, Any]) -> list[dict[str, Any]]:
         if item and str(item.get("agent_id") or "")==local_agent:
             try:adapter_state=_adapter_state(item)
             except (AdapterError,OSError,RuntimeError,ValueError):adapter_state=None
+            if boot_observations is not None and item.get("game_id") == "dayz" and item.get("adapter") == "systemd":
+                from dayz_interval_boot_observation import MAX_OBSERVATIONS, boot_observation, read_ticket
+                if len(boot_observations) < MAX_OBSERVATIONS:
+                    ticket = read_ticket(item.get("instance_id"))
+                    proof = boot_observation(item, adapter_state, ticket=ticket, observed_at=datetime.now(timezone.utc))
+                    if proof is not None:boot_observations.append(proof)
             values.append({"instance_id":item.get("instance_id"),"game_id":item.get("game_id"),"environment_id":item.get("environment_id"),"adapter":item.get("adapter"),"observed_state":_observed_state(adapter_state,item.get("observed_state","unknown"))})
     return values
 def status(config: dict[str, Any], instance_id: str) -> dict[str, Any]:
@@ -158,6 +164,7 @@ def lifecycle(config: dict[str, Any], instance_id: str, action: str, *, native_b
     limits=runtime_limits(config)
     with runtime_operation(config,instance_id,f"lifecycle:{action}",lock_timeout_seconds=limits.lock_timeout_seconds):
         record=_owned(config,instance_id);firewall=None
+        interval_start_requested=None
         if action=="start" and native_bootstrap is not None:
             if str(record.get("game_id") or "").lower()!="dayz":
                 raise ValueError("native bootstrap start requirement is only valid for DayZ")
@@ -169,6 +176,13 @@ def lifecycle(config: dict[str, Any], instance_id: str, action: str, *, native_b
                 record, native_bootstrap,
                 read_history(str(native_bootstrap.get("command_id") or "")),
             )
+            if native_bootstrap.get("interval_policy") is not None:
+                from dayz_native_preparation_guard import require_stopped_instance
+                require_stopped_instance(status(config, instance_id))
+                # Durable before adapter.start: reconciliation must not race
+                # the prepared window, including across Agent crashes.
+                from dayz_interval_reconcile_fence import hold
+                hold(STATE_DIR,record,native_bootstrap["command_id"],native_bootstrap["interval_policy"],authorized=True)
         if action in {"start","restart"} and isinstance(record.get("catalog_runtime_policy"),dict):
             from privileged_firewall import reconcile as reconcile_firewall
             firewall=reconcile_firewall(record)
@@ -192,12 +206,28 @@ def lifecycle(config: dict[str, Any], instance_id: str, action: str, *, native_b
         if projected_dayz and action=="restart":
             result={**adapter.start(record), "action":"restart", "idempotent":False}
         else:
+            if action=="start" and isinstance(native_bootstrap,dict) and native_bootstrap.get("interval_policy") is not None:
+                import time
+                interval_start_requested=time.monotonic_ns()//1000
             result=getattr(adapter,action)(record)
         state=result.get("state") if isinstance(result,dict) else None;observed_state=_observed_state(state if isinstance(state,dict) else None,record.get("observed_state"));updated=dict(record);updated["desired_state"]="stopped" if action=="stop" else "running";updated["observed_state"]=observed_state;register_instance(updated)
+        if action in {"start","restart"} and observed_state=="running" and interval_start_requested is None:
+            from dayz_interval_reconcile_fence import release_after_explicit_start
+            release_after_explicit_start(STATE_DIR,record)
         if action=="stop" and isinstance(record.get("catalog_runtime_policy"),dict):
             from privileged_firewall import remove as remove_firewall
             firewall=remove_firewall(record)
         increment(f"lifecycle_{action}");payload={"schema_version":1,"kind":"CapivaraInstanceLifecycle","scope":"instance-local","instance_id":record["instance_id"],"agent_id":record["agent_id"],"adapter":adapter.name,"action":action,"observed_state":observed_state,"operation":result}
+        if interval_start_requested is not None and adapter.name=="systemd":
+            from datetime import datetime, timezone
+            from dayz_native_preparation_guard import systemd_interval_start_proof
+            proof=systemd_interval_start_proof(
+                native_bootstrap,result,
+                start_requested_monotonic_us=interval_start_requested,
+                observed_monotonic_us=time.monotonic_ns()//1000,
+                observed_at=datetime.now(timezone.utc),
+            )
+            if proof is not None:payload["native_interval_start_proof"]=proof
         if firewall is not None:payload["firewall"]=firewall
         return payload
 def remove(config: dict[str, Any], instance_id: str) -> dict[str, Any]:
@@ -210,7 +240,8 @@ def remove(config: dict[str, Any], instance_id: str) -> dict[str, Any]:
             increment("lifecycle_remove");return {"schema_version":1,"kind":"CapivaraInstanceRemoval","scope":"instance-local","instance_id":instance_id,"agent_id":str(config.get("agent_id") or ""),"shared_game_data_preserved":True,"already_absent":True,"operation":{"action":"remove","changed":False,"idempotent":True}}
         from privileged_materialization import remove as remove_materialized_runtime
         result=remove_materialized_runtime(config,instance_id);increment("lifecycle_remove");return {"schema_version":1,"kind":"CapivaraInstanceRemoval","scope":"instance-local","instance_id":instance_id,"agent_id":str(config.get("agent_id") or ""),"shared_game_data_preserved":True,"already_absent":False,"operation":result}
-def inventory(config:dict[str,Any])->list[dict[str,Any]]:return list_instances(config)
+def inventory(config:dict[str,Any], *, boot_observations=None)->list[dict[str,Any]]:
+    return list_instances(config, boot_observations=boot_observations)
 def _history(command_id:str)->Path:return HISTORY_DIR/f"{_token(command_id,'command_id')}.json"
 def _result(command_id:str)->Path:return RESULT_DIR/f"{_token(command_id,'command_id')}.json"
 def handle_command(config:dict[str,Any],command:dict[str,Any])->dict[str,Any]:

@@ -114,6 +114,18 @@ def _reconcile_locked(config: dict[str, Any], record: dict[str, Any], normalized
     recovered = False
     recovery_action: str | None = None
     try:
+        # Reload under the operation lock (the caller's snapshot may predate
+        # interval preparation or a Controller lifecycle command).
+        record=instance_runtime._owned(config,normalized["instance_id"])
+        normalized=validate_runtime_spec(record,expected_agent_id=str(config.get("agent_id") or ""))
+        from profiles.registry import automatic_start_hold_reason
+        reason=automatic_start_hold_reason(instance_runtime.STATE_DIR,record) if normalized["desired_state"]=="running" else None
+        if reason:
+            observed=instance_runtime._observed_state(instance_runtime._adapter_state(record),"unknown")
+            if observed!="running":
+                _save(record,status="held",observed_state=observed,drift=reason)
+                return {"instance_id":normalized["instance_id"],"status":"held","reason":reason,
+                        "desired_state":"running","observed_state":observed,"recovered":False}
         migrated_spec, migrated = game_runtime.migrate_runtime_spec(config, record)
         if migrated:
             from_version = int(record.get("profile_version") or 1)
@@ -176,6 +188,12 @@ def _reconcile_locked(config: dict[str, Any], record: dict[str, Any], normalized
 
         result = runtime_materialization.reconcile(config, normalized["instance_id"])
         observed = str(result.get("observed_state") or "unknown")
+        if result.get("deferred") and result.get("start_held") is True:
+            reason=str(result.get("reason") or "automatic_start_held")
+            latest=instance_runtime._owned(config,normalized["instance_id"])
+            _save(latest,status="held",observed_state=observed,drift=reason)
+            return {"instance_id":normalized["instance_id"],"status":"held","reason":reason,
+                    "desired_state":desired,"observed_state":observed,"recovered":False}
         if recovery_action == "start" and desired == "running" and observed == "running":
             runtime_id = str(normalized.get("runtime_id") or "").strip().lower()
             default_seconds = 20 if runtime_id.startswith("dayz.") else 0
