@@ -373,7 +373,7 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
     def remaining(self):
         return [name for name in self.c._ARCHIVED_RELEASE_ORDER if self.path(self.sentinel_paths[name]).exists()]
 
-    def invoke(self, *, crash_after=None, close_fd=None, remote_lost=False, signature_bad=False, protocol_channels=None, archive_only=False):
+    def invoke(self, *, crash_after=None, close_fd=None, remote_lost=False, signature_bad=False, protocol_channels=None, archive_only=False, reboot_archive=False):
         from contextlib import nullcontext, contextmanager
         import time
         from types import SimpleNamespace
@@ -464,7 +464,7 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
                     os.fsync = interrupt
                 result = self.owner.finalize_archived_controller_recovery(
                     self.tx, self.decision["journal_sha256"] if archive_only else self.digest,
-                    archive_only=archive_only)
+                    archive_only=archive_only, reboot_archive=reboot_archive)
                 os.write(writer, json.dumps(result).encode())
                 os._exit(0)
             except (OSError, RuntimeError, ValueError) as exc:
@@ -507,6 +507,42 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
         # A separately requested existing archive finalization remains possible.
         code, result = self.invoke()
         self.assertEqual(code, 0, result)
+        self.assertEqual(self.remaining(), [])
+        self.assert_preserved()
+
+    def test_controller_reboot_missing_volatile_archive_only_then_separate_release(self):
+        archive = self.path(self.state + "/released-" + self.tx + ".json")
+        archive.unlink()
+        hold = self.path(self.sentinel_paths["no-drain-maintenance.json"])
+        hold.unlink()
+        persistent = {name: self.path(path).read_bytes()
+                      for name, path in self.sentinel_paths.items() if self.path(path).exists()}
+        for kw in ({"remote_lost": True}, {"signature_bad": True}):
+            code, result = self.invoke(archive_only=True, reboot_archive=True, **kw)
+            self.assertEqual(code, 2, result)
+            self.assertFalse(archive.exists())
+        code, result = self.invoke(archive_only=True)
+        self.assertEqual(code, 2, result)
+        self.assertFalse(archive.exists())
+        code, result = self.invoke(archive_only=True, reboot_archive=True)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["archive_kind"], "DSM928ArchivedControllerRebootHold")
+        self.assertFalse(result["hold_release_performed"])
+        self.assertFalse(result["original_game_uptime_verified"])
+        payload = json.loads(archive.read_bytes())
+        self.assertNotIn("no-drain-maintenance.json", payload["evidence"])
+        self.assertFalse(hold.exists())
+        self.assertEqual({name: self.path(path).read_bytes()
+                          for name, path in self.sentinel_paths.items() if self.path(path).exists()}, persistent)
+        self.digest = result["archive_sha256"]
+        self.immutable = self.immutable_controller()
+        code, result = self.invoke(remote_lost=True)
+        self.assertEqual(code, 2, result)
+        self.assertTrue(self.path(self.sentinel_paths["no-drain-pending.json"]).exists())
+        self.assert_preserved()
+        code, result = self.invoke()
+        self.assertEqual(code, 0, result)
+        self.assertFalse(result["original_game_uptime_verified"])
         self.assertEqual(self.remaining(), [])
         self.assert_preserved()
 

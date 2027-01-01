@@ -1565,6 +1565,96 @@ class RecoveryInspectionTest(unittest.TestCase):
         self.assertEqual({**self.records, "archive": None}, original)
         self.assertIsNotNone(self.records["archive"])
 
+    def test_reboot_archive_records_absence_and_releases_only_original_persistent_sentinels(self):
+        self.archived_controller_fixture()
+        self.records["archive"] = self.records["hold"] = None
+        original = self.copy(self.records)
+        boot = "22222222-2222-2222-2222-222222222222"
+        calls = []
+        result = self.owner._create_terminal_controller_archive(self.tx, original["report"][1],
+            read=lambda: self.copy(self.records), persist=lambda payload: self.put("archive", payload),
+            checkpoint=lambda: None, remote_check=lambda: calls.append("remote"), now=lambda: 2000,
+            boot_id=boot, reboot=True)
+        body, digest = self.records["archive"]
+        self.assertEqual(body["kind"], "DSM928ArchivedControllerRebootHold")
+        self.assertEqual(body["reboot_observation"], {"original_boot_id": self.boot, "observed_boot_id": boot,
+            "game_witness_sha256": original["game_witness"][1], "volatile_hold": "observed_absent"})
+        self.assertNotIn("no-drain-maintenance.json", body["evidence"])
+        self.assertEqual({**self.records, "archive": None}, original)
+        self.assertEqual(result["archive_sha256"], digest)
+        self.assertFalse(result["original_game_uptime_verified"])
+        self.assertFalse(result["hold_release_performed"])
+        self.assertFalse(result["live_no_drain_authorized"])
+        self.assertEqual(calls, ["remote"])
+        removed = []
+        def remove(name, expected):
+            self.assertEqual(self.records[name], expected)
+            removed.append(name)
+            self.records[name] = None
+        # A later boot still has the original durable reboot observation.
+        result = self.owner._complete_archived_controller_release(self.tx, digest,
+            read=lambda: self.copy(self.records), remove=remove, checkpoint=lambda: None,
+            remote_check=lambda: calls.append("remote"), now=lambda: 3000,
+            boot_id="33333333-3333-3333-3333-333333333333")
+        self.assertEqual(removed, ["binding", "inventory", "pending"])
+        self.assertEqual(result["status"], "archived_controller_release_completed")
+        self.assertFalse(result["original_game_uptime_verified"])
+        self.assertEqual(calls, ["remote", "remote", "remote"])
+
+    def test_reboot_archive_rejects_missing_persistent_evidence_and_other_conflicts(self):
+        from unittest.mock import Mock
+        self.archived_controller_fixture()
+        self.records["archive"] = None
+        original = self.copy(self.records)
+        for case in ("same-boot", "hold-present", "missing-binding", "missing-inventory", "missing-pending",
+                     "missing-ack", "wrong-report", "unexpired", "rollback", "noncanonical", "remote-failure"):
+            self.records = self.copy(original)
+            if case != "hold-present":
+                self.records["hold"] = None
+            now = 1500 if case == "unexpired" else 2000
+            boot = self.boot if case == "same-boot" else "22222222-2222-2222-2222-222222222222"
+            if case == "missing-ack":
+                self.records["quiescence_receipts"]["vps"] = None
+            elif case.startswith("missing-"):
+                self.records[case[8:]] = None
+            elif case == "rollback":
+                self.put("report", {**self.report, "status": "rolled_back"})
+            elif case == "noncanonical":
+                self.records["binding"] = (self.records["binding"][0], "f"*64)
+            digest = "f"*64 if case == "wrong-report" else self.records["report"][1]
+            persist = Mock()
+            def remote():
+                if case == "remote-failure":
+                    raise self.owner.InstalledTransactionBlocked("unreachable")
+            with self.subTest(case=case), self.assertRaises(self.owner.InstalledTransactionBlocked):
+                self.owner._create_terminal_controller_archive(self.tx, digest,
+                    read=lambda: self.copy(self.records), persist=persist, checkpoint=lambda: None,
+                    remote_check=remote, now=lambda: now, boot_id=boot, reboot=True)
+            persist.assert_not_called()
+
+    def test_reboot_archive_mutated_observation_or_reappeared_hold_block_finalization(self):
+        self.archived_controller_fixture()
+        hold = self.copy(self.records["hold"])
+        self.records["hold"] = self.records["archive"] = None
+        boot = "22222222-2222-2222-2222-222222222222"
+        body, digest = self.owner._review_unarchived_controller_terminal(self.tx,
+            self.records["report"][1], self.records, now=2000, boot_id=boot, reboot=True)
+        for case in ("observed-original", "witness-digest", "invented-hold", "reappeared-hold", "shape"):
+            value = self.copy(body)
+            self.records["hold"] = hold if case == "reappeared-hold" else None
+            if case == "observed-original":
+                value["reboot_observation"]["observed_boot_id"] = self.boot
+            elif case == "witness-digest":
+                value["reboot_observation"]["game_witness_sha256"] = "f"*64
+            elif case == "invented-hold":
+                value["evidence"]["no-drain-maintenance.json"] = {"content": "invented", "sha256": "f"*64}
+            elif case == "shape":
+                value["unexpected"] = True
+            self.put("archive", value)
+            with self.subTest(case=case), self.assertRaises(self.owner.InstalledTransactionBlocked):
+                self.owner._review_archived_controller_release(self.tx, self.records["archive"][1],
+                    self.records, now=2000, boot_id=boot)
+
     def test_controller_archived_release_retries_each_interrupted_step(self):
         digest = self.archived_controller_fixture()
         historical = {key: self.copy(value) for key, value in self.records.items()
