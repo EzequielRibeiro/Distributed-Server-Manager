@@ -607,15 +607,30 @@ caminho. Não há autorização de atualização live/no-drain.
 #### Arquivamento terminal após reboot do Controller/Hybrid
 
 O caminho explícito `--archive-rebooted-terminal-controller-recovery <id> <report-sha256>`
-atende apenas o caso de resultado terminal `verified`, lease expirado,
+atende resultados terminais comprovados, lease expirado,
 boot diferente do testemunho original, marcador volátil ausente e os
 três sentinelas persistentes originais presentes e canônicos. Um reboot
 por si só não é prova da decisão, da perda do marcador nem de uptime.
 O relatório, o journal e a versão instalada devem continuar vinculados
 à release assinada; a sequência de testemunhos, os ACKs originais,
 os 14 locks preexistentes, a estabilidade dos jogos atualmente ativos
-e as confirmações SSH dos Agents são revalidados. Rollback, perda de
-qualquer sentinela persistente ou presença do marcador bloqueiam.
+e as confirmações SSH dos Agents são revalidados. Perda de qualquer
+sentinela persistente ou presença do marcador bloqueiam.
+
+Para `verified`, a versão instalada deve corresponder à release de
+destino. Para `rolled_back` e `recovered_rollback` no modo
+`product_transaction`, as novas admissões schema 2 registram
+`baseline_sha256` antes de PREPARE (revalidado sob os locks originais).
+É obrigatório que o baseline atual autenticado tenha exatamente esse
+digest anterior, distinto do alvo, com reconciliação completa do
+inventário instalado. Cada entrada `before` do journal original deve
+corresponder aos bytes/mode do baseline assinado e do produto instalado,
+com UID/GID e metadados íntegros. O arquivo de reboot vincula também
+o digest da admissão original e o do baseline anterior; ambos são
+revalidados na finalização. Não é executado um novo rollback.
+Admissões schema 1 permanecem legíveis, porém não autorizam rollback
+pós-reboot, pois não fixaram o digest anterior. Modo admission-only e
+resultados que ainda não são terminais continuam fora desse recorte.
 
 O formato distinto `DSM928ArchivedControllerRebootHold` contém somente
 os bytes dos três registros efetivamente observados, o digest do
