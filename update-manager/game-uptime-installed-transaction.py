@@ -1225,8 +1225,8 @@ def _classify_recovery_evidence(tx, records, *, now, boot_id):
     if archive is not None:
         value = archive[0]
         if (report_status not in ("verified", "rolled_back", "recovered_rollback")
-                or value.get("kind") != "DSM928ArchivedInstalledHold"
-                or value.get("schema_version") != 1 or value.get("transaction_id") != tx
+                or value.get("kind") not in ("DSM928ArchivedInstalledHold", "DSM928ArchivedControllerRebootHold")
+                or type(value.get("schema_version")) is not int or value.get("schema_version") != 1 or value.get("transaction_id") != tx
                 or value.get("outcome") != report_status or value.get("journal_sha256") != report_sha
                 or value.get("live_no_drain_authorized") is not False
                 or type(value.get("evidence")) is not dict):
@@ -1246,6 +1246,23 @@ def _classify_recovery_evidence(tx, records, *, now, boot_id):
             "no-drain-agent-inventory.json": {"kind": "DSM928OperatorAgentInventory",
                                               "schema_version": 1, **binding, "agent_ids": ids},
         }
+        if value["kind"] == "DSM928ArchivedControllerRebootHold":
+            # Record the observed absence, never fabricate the original volatile bytes.
+            reboot = value.get("reboot_observation")
+            if (report_status != "verified" or witness is None
+                    or boot_state != "boot_changed" or local_states["hold"] != "missing"
+                    or type(reboot) is not dict
+                    or set(reboot) != {"original_boot_id", "observed_boot_id", "game_witness_sha256", "volatile_hold"}
+                    or reboot["original_boot_id"] != witness[0]["snapshot"]["boot_id"]
+                    or type(reboot["observed_boot_id"]) is not str
+                    or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", reboot["observed_boot_id"])
+                    or reboot["observed_boot_id"] == reboot["original_boot_id"]
+                    or reboot["game_witness_sha256"] != witness[1]
+                    or reboot["volatile_hold"] != "observed_absent"
+                    or set(value) != {"kind", "schema_version", "transaction_id", "outcome",
+                                      "journal_sha256", "evidence", "live_no_drain_authorized", "reboot_observation"}):
+                raise InstalledTransactionBlocked("inspection_reboot_archive_binding_mismatch")
+            del archived_expected["no-drain-maintenance.json"]
         if set(value["evidence"]) != set(archived_expected):
             raise InstalledTransactionBlocked("inspection_local_archive_evidence_incomplete")
         for name, expected in archived_expected.items():
@@ -1291,6 +1308,7 @@ def _classify_recovery_evidence(tx, records, *, now, boot_id):
             "local_release_binding_state": local_states["binding"],
             "local_inventory_state": local_states["inventory"],
             "local_archive_observed": archive is not None,
+            "local_archive_kind": archive[0]["kind"] if archive is not None else None,
             "local_archive_sha256": archive[1] if archive is not None else None,
             "blockers": sorted(blockers), "recovery_authorized": False,
             "live_no_drain_authorized": False, "hold_release_performed": False,
@@ -1449,8 +1467,11 @@ def _review_archived_controller_release(tx, archive_sha256, records, *, now, boo
             or any(v != "historical_match" for v in result["historical_quiescence_receipts"].values())):
         raise InstalledTransactionBlocked("reviewed_archived_controller_terminal_evidence_required")
     body = archive[0]
-    if set(body) != {"kind", "schema_version", "transaction_id", "outcome",
-                     "journal_sha256", "evidence", "live_no_drain_authorized"} or type(body["schema_version"]) is not int:
+    fields = {"kind", "schema_version", "transaction_id", "outcome",
+              "journal_sha256", "evidence", "live_no_drain_authorized"}
+    if body["kind"] == "DSM928ArchivedControllerRebootHold":
+        fields.add("reboot_observation")
+    if set(body) != fields or type(body["schema_version"]) is not int:
         raise InstalledTransactionBlocked("archived_controller_archive_shape_invalid")
     names = {"hold": "local_hold_state", "binding": "local_release_binding_state",
              "inventory": "local_inventory_state", "pending": "local_pending_state"}
@@ -1472,19 +1493,22 @@ def _review_archived_controller_release(tx, archive_sha256, records, *, now, boo
     return remaining
 
 
-def _review_unarchived_controller_terminal(tx, report_sha256, records, *, now, boot_id):
-    """Derive an archive only from all four surviving original canonical records."""
+def _review_unarchived_controller_terminal(tx, report_sha256, records, *, now, boot_id, reboot=False):
+    """Derive an archive only from surviving original canonical records."""
     result = _classify_recovery_evidence(tx, records, now=now, boot_id=boot_id)
     if (type(report_sha256) is not str or not re.fullmatch(r"[0-9a-f]{64}", report_sha256)
             or records["report"] is None or records["report"][1] != report_sha256
             or records["archive"] is not None
-            or result["boot_state"] != "same_boot"
+            or result["boot_state"] != ("boot_changed" if reboot else "same_boot")
             or result["lease_state"] != "expired"
-            or result["phase"] != "terminal_journal_recorded"):
+            or result["phase"] != "terminal_journal_recorded"
+            or (reboot and (result["journal_status"] != "verified" or records["hold"] is not None))):
         raise InstalledTransactionBlocked("unarchived_controller_terminal_evidence_required")
     names = {"hold": "no-drain-maintenance.json", "binding": "no-drain-release-binding.json",
              "inventory": "no-drain-agent-inventory.json", "pending": "no-drain-pending.json"}
     evidence = {}
+    if reboot:
+        del names["hold"]
     for name, filename in names.items():
         if records[name] is None:
             raise InstalledTransactionBlocked("unarchived_controller_original_sentinel_missing")
@@ -1497,20 +1521,27 @@ def _review_unarchived_controller_terminal(tx, report_sha256, records, *, now, b
                "transaction_id": tx, "outcome": result["journal_status"],
                "journal_sha256": report_sha256, "evidence": evidence,
                "live_no_drain_authorized": False}
+    if reboot:
+        witness = records["game_witness"]
+        archive["kind"] = "DSM928ArchivedControllerRebootHold"
+        archive["reboot_observation"] = {"original_boot_id": witness[0]["snapshot"]["boot_id"],
+                                         "observed_boot_id": boot_id, "game_witness_sha256": witness[1],
+                                         "volatile_hold": "observed_absent"}
     raw = (json.dumps(archive, sort_keys=True, separators=(",", ":")) + "\n").encode()
     digest = hashlib.sha256(raw).hexdigest()
     candidate = {**records, "archive": (archive, digest)}
     # Use the existing archive verifier as an independent shape/binding gate.
-    if not all(_review_archived_controller_release(tx, digest, candidate, now=now, boot_id=boot_id)):
+    expected_remaining = [False, True, True, True] if reboot else [True] * 4
+    if _review_archived_controller_release(tx, digest, candidate, now=now, boot_id=boot_id) != expected_remaining:
         raise InstalledTransactionBlocked("unarchived_controller_original_sentinels_required")
     return archive, digest
 
 
 def _create_terminal_controller_archive(tx, report_sha256, *, read, persist, checkpoint,
-                                        remote_check, now, boot_id):
+                                        remote_check, now, boot_id, reboot=False):
     original = read()
     archive, digest = _review_unarchived_controller_terminal(tx, report_sha256, original,
-                                                              now=now(), boot_id=boot_id)
+                                                              now=now(), boot_id=boot_id, reboot=reboot)
     checkpoint()
     remote_check()
     checkpoint()
@@ -1521,7 +1552,8 @@ def _create_terminal_controller_archive(tx, report_sha256, *, read, persist, che
     if read() != {**original, "archive": (archive, digest)}:
         raise InstalledTransactionBlocked("unarchived_controller_evidence_changed")
     return {"status": "terminal_controller_archive_created", "transaction_id": tx,
-            "archive_sha256": digest, "hold_release_performed": False,
+            "archive_sha256": digest, "archive_kind": archive["kind"], "hold_release_performed": False,
+            "original_game_uptime_verified": False,
             "lease_renewed": False, "product_changed": False,
             "global_release_verified": False, "live_no_drain_authorized": False}
 
@@ -1570,13 +1602,16 @@ def _complete_archived_controller_release(tx, archive_sha256, *, read, remove, c
             "live_no_drain_authorized": False}
 
 
-def finalize_archived_controller_recovery(tx, archive_sha256, *, archive_only=False):
+def finalize_archived_controller_recovery(tx, archive_sha256, *, archive_only=False, reboot_archive=False):
     """Root-only terminal recovery; archive creation and release are distinct actions."""
+    if reboot_archive and not archive_only:
+        raise InstalledTransactionBlocked("reboot_archive_requires_archive_only")
     _require_trusted_snapshot_code()
     paths, read_all, read_boot = _recovery_readers(tx)
     boot, initial = read_boot(), read_all()
     if archive_only:
-        _review_unarchived_controller_terminal(tx, archive_sha256, initial, now=int(time.time()), boot_id=boot)
+        _review_unarchived_controller_terminal(tx, archive_sha256, initial, now=int(time.time()), boot_id=boot,
+                                               reboot=reboot_archive)
     else:
         _review_archived_controller_release(tx, archive_sha256, initial, now=int(time.time()), boot_id=boot)
     manifest = initial["admission"][0]
@@ -1640,7 +1675,7 @@ def finalize_archived_controller_recovery(tx, archive_sha256, *, archive_only=Fa
             plan = _load("game-uptime-plan.py")
             baseline = STATE / "installed-baseline"
             def verify_product():
-                if archive_only:
+                if archive_only or initial["archive"][0]["kind"] == "DSM928ArchivedControllerRebootHold":
                     product = _read_inspection_json(STATE / ("transaction-" + tx) / "dsm928-product-files.json",
                                                     maximum=48 * 1024 * 1024)
                     expected_binding = "report_digest_matched" if product_mode == "product_transaction" else "not_observed"
@@ -1677,7 +1712,7 @@ def finalize_archived_controller_recovery(tx, archive_sha256, *, archive_only=Fa
                 return lease._read_installed_controller_agents(scope["expected_agent_ids"], hybrid, expected_uid=uid)
             current = inventory()
             games = _installed_game_snapshot()
-            if archive_only and games != initial["game_witness"][0]["snapshot"]:
+            if archive_only and not reboot_archive and games != initial["game_witness"][0]["snapshot"]:
                 raise InstalledTransactionBlocked("unarchived_controller_original_game_identity_changed")
             def checkpoint():
                 lock_checkpoint()
@@ -1731,7 +1766,8 @@ def finalize_archived_controller_recovery(tx, archive_sha256, *, archive_only=Fa
                     _trusted(path.parent, directory=True)
                     _write_once(path, payload, 0, max_bytes=32768)
                 return _create_terminal_controller_archive(tx, archive_sha256, read=read_all, persist=persist,
-                    checkpoint=checkpoint, remote_check=remote_check, now=lambda: int(time.time()), boot_id=boot)
+                    checkpoint=checkpoint, remote_check=remote_check, now=lambda: int(time.time()), boot_id=boot,
+                    reboot=reboot_archive)
             return _complete_archived_controller_release(tx, archive_sha256, read=read_all, remove=remove,
                 checkpoint=checkpoint, remote_check=remote_check, now=lambda: int(time.time()), boot_id=boot)
 
@@ -1744,6 +1780,8 @@ def main():
             result = finalize_archived_controller_recovery(sys.argv[2], sys.argv[3])
         elif len(sys.argv) == 4 and sys.argv[1] == "--archive-terminal-controller-recovery":
             result = finalize_archived_controller_recovery(sys.argv[2], sys.argv[3], archive_only=True)
+        elif len(sys.argv) == 4 and sys.argv[1] == "--archive-rebooted-terminal-controller-recovery":
+            result = finalize_archived_controller_recovery(sys.argv[2], sys.argv[3], archive_only=True, reboot_archive=True)
         elif len(sys.argv) == 3 and sys.argv[1] == "--recover":
             result = recover(sys.argv[2])
         elif sys.argv[1:] == ["--provision-operational-inputs"]:

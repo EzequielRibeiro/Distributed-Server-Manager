@@ -604,6 +604,32 @@ administrativa. Arquivo existente, perda de marcador, troca de boot,
 mudanças de identidade ou falta de confirmação remota bloqueiam este
 caminho. Não há autorização de atualização live/no-drain.
 
+#### Arquivamento terminal após reboot do Controller/Hybrid
+
+O caminho explícito `--archive-rebooted-terminal-controller-recovery <id> <report-sha256>`
+atende apenas o caso de resultado terminal `verified`, lease expirado,
+boot diferente do testemunho original, marcador volátil ausente e os
+três sentinelas persistentes originais presentes e canônicos. Um reboot
+por si só não é prova da decisão, da perda do marcador nem de uptime.
+O relatório, o journal e a versão instalada devem continuar vinculados
+à release assinada; a sequência de testemunhos, os ACKs originais,
+os 14 locks preexistentes, a estabilidade dos jogos atualmente ativos
+e as confirmações SSH dos Agents são revalidados. Rollback, perda de
+qualquer sentinela persistente ou presença do marcador bloqueiam.
+
+O formato distinto `DSM928ArchivedControllerRebootHold` contém somente
+os bytes dos três registros efetivamente observados, o digest do
+testemunho original e os IDs de boot original e observado. Não fabrica
+conteúdo do marcador ausente. Não modifica os jogos, renova lease,
+provisiona locks, nem remove sentinelas. A inspeção informa o tipo e
+digest do arquivo. Uma finalização separada com o digest revisado
+pode remover binding e inventário, sempre mantendo pending por último
+e repetindo a verificação remota. O marcador deve permanecer ausente;
+se reaparecer, a operação bloqueia. Outro reboot não substitui nem
+reescreve o testemunho original. Não há comprovação de continuidade
+dos PIDs pré-reboot nem autorização live/no-drain. A homologação
+operacional em hosts reais continua necessária.
+
 #### Homologação Controller/Hybrid em chroot
 
 O mesmo ensaio opt-in valida o owner do Controller em diretório privado com
