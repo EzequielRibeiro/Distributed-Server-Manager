@@ -373,7 +373,7 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
     def remaining(self):
         return [name for name in self.c._ARCHIVED_RELEASE_ORDER if self.path(self.sentinel_paths[name]).exists()]
 
-    def invoke(self, *, crash_after=None, close_fd=None, remote_lost=False, signature_bad=False, protocol_channels=None, archive_only=False, reboot_archive=False):
+    def invoke(self, *, crash_after=None, close_fd=None, remote_lost=False, signature_bad=False, protocol_channels=None, archive_only=False, reboot_archive=False, baseline_digest=None):
         from contextlib import nullcontext, contextmanager
         import time
         from types import SimpleNamespace
@@ -416,7 +416,7 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
                 self.c._check_installed_systemd_work = lambda: None
                 self.c._installed_game_snapshot = lambda: {"boot_id": self.boot, "units": []}
                 proof = {"artifact_origin_verified": not signature_bad, "target_tree_bound_to_signed_tar": True,
-                         "verified_archive_sha256": self.scope["release_sha256"]}
+                         "verified_archive_sha256": baseline_digest or self.scope["release_sha256"]}
                 review = SimpleNamespace(verify_installed_baseline=lambda: proof)
                 self.owner._load = lambda name: {"game-uptime-local-scope-lease.py": self.lease,
                     "game-uptime-operational-release-review.py": review, "game-uptime-plan.py": self.plan}[name]
@@ -543,6 +543,53 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
         code, result = self.invoke()
         self.assertEqual(code, 0, result)
         self.assertFalse(result["original_game_uptime_verified"])
+        self.assertEqual(self.remaining(), [])
+        self.assert_preserved()
+
+    def test_controller_reboot_rollback_requires_original_signed_baseline_then_separate_release(self):
+        import base64
+        if self.mapped:
+            self.skipTest("requires real distinct product UID for file metadata")
+        archive = self.path(self.state + "/released-" + self.tx + ".json")
+        archive.unlink()
+        self.path(self.sentinel_paths["no-drain-maintenance.json"]).unlink()
+        workspace = self.state + "/transaction-" + self.tx
+        admission_path = workspace + "/admission.json"
+        product_path = workspace + "/dsm928-product-files.json"
+        report_path = workspace + "/game-uptime-transaction.json"
+        previous = "d"*64
+        file = self.path("/opt/dsm/version")
+        os.chown(file, self.uid, self.uid)
+        raw = file.read_bytes()
+        product = json.loads(self.path(product_path).read_bytes())
+        product["entries"][0]["before"] = {"sha256": hashlib.sha256(raw).hexdigest(),
+            "bytes": base64.b64encode(raw).decode(), "mode": 0o644, "uid": self.uid, "gid": self.uid}
+        self.write(product_path, product, 0o600)
+        report = json.loads(self.path(report_path).read_bytes())
+        report.update(status="rolled_back", product_file_journal_sha256=hashlib.sha256(self.c._recovery_bytes(product)).hexdigest())
+        self.write(report_path, report, 0o600)
+        self.decision = {"outcome": "rolled_back", "journal_sha256": hashlib.sha256(self.c._recovery_bytes(report)).hexdigest()}
+        code, result = self.invoke(archive_only=True, reboot_archive=True, baseline_digest=previous)
+        self.assertEqual(code, 2, result)  # legacy admission is insufficient
+        self.assertFalse(archive.exists())
+        admission = json.loads(self.path(admission_path).read_bytes())
+        admission.update(schema_version=2, baseline_sha256=previous)
+        self.write(admission_path, admission, 0o600)
+        code, result = self.invoke(archive_only=True, reboot_archive=True)
+        self.assertEqual(code, 2, result)  # valid but wrong signed baseline digest
+        self.assertFalse(archive.exists())
+        code, result = self.invoke(archive_only=True, reboot_archive=True, baseline_digest=previous)
+        self.assertEqual(code, 0, result)
+        self.assertFalse(result["hold_release_performed"])
+        self.assertEqual(json.loads(archive.read_bytes())["reboot_observation"]["baseline_sha256"], previous)
+        self.digest = result["archive_sha256"]
+        self.immutable = self.immutable_controller()
+        code, result = self.invoke()
+        self.assertEqual(code, 2, result)
+        self.assertTrue(self.path(self.sentinel_paths["no-drain-pending.json"]).exists())
+        self.assert_preserved()
+        code, result = self.invoke(baseline_digest=previous)
+        self.assertEqual(code, 0, result)
         self.assertEqual(self.remaining(), [])
         self.assert_preserved()
 

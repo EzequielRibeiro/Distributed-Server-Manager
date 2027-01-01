@@ -1655,6 +1655,81 @@ class RecoveryInspectionTest(unittest.TestCase):
                 self.owner._review_archived_controller_release(self.tx, self.records["archive"][1],
                     self.records, now=2000, boot_id=boot)
 
+    def test_reboot_rollback_requires_v2_admission_and_exact_signed_before_records(self):
+        import base64
+        self.archived_controller_fixture()
+        self.records["hold"] = self.records["archive"] = None
+        boot = "22222222-2222-2222-2222-222222222222"
+        previous = "d"*64
+        raw = b"original version\n"
+        before = {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": base64.b64encode(raw).decode(),
+                  "mode": 0o644, "uid": 1000, "gid": 1000}
+        product = {"kind": "DSM928ProductFileTransaction", "schema_version": 1,
+                   "transaction_id": self.tx, "release_sha256": self.digest,
+                   "product_identity": self.admission["product_identity"], "installed_execution": True,
+                   "entries": [{"path": "version", "before": before, "after": {}}],
+                   "live_no_drain_authorized": False}
+        self.put("report", {**self.report, "status": "rolled_back", "product_file_journal_sha256": "e"*64})
+        with self.assertRaisesRegex(self.owner.InstalledTransactionBlocked, "baseline_unbound"):
+            self.owner._review_unarchived_controller_terminal(self.tx, self.records["report"][1],
+                self.records, now=2000, boot_id=boot, reboot=True)
+        self.put("admission", {**self.admission, "schema_version": 2, "baseline_sha256": previous})
+        pair = (before["mode"], before["sha256"])
+        inventory = {"version": pair}
+        proof = {"verified_archive_sha256": previous}
+        for outcome in ("rolled_back", "recovered_rollback"):
+            self.put("report", {**self.report, "status": outcome, "product_file_journal_sha256": "e"*64})
+            self.owner._verify_reboot_rollback_baseline(self.records, (product, "e"*64),
+                proof, inventory, inventory, metadata=lambda _: (0o644, 1000, 1000))
+            archive, digest = self.owner._review_unarchived_controller_terminal(self.tx, self.records["report"][1],
+                self.records, now=2000, boot_id=boot, reboot=True)
+            self.assertEqual(archive["reboot_observation"]["baseline_sha256"], previous)
+            self.assertEqual(archive["reboot_observation"]["admission_sha256"], self.records["admission"][1])
+            self.records["archive"] = (archive, digest)
+            self.assertEqual(self.owner._review_archived_controller_release(self.tx, digest, self.records,
+                now=2000, boot_id=boot), [False, True, True, True])
+            wrong = self.copy(archive)
+            wrong["reboot_observation"]["baseline_sha256"] = "f"*64
+            self.put("archive", wrong)
+            with self.assertRaises(self.owner.InstalledTransactionBlocked):
+                self.owner._review_archived_controller_release(self.tx, self.records["archive"][1],
+                    self.records, now=2000, boot_id=boot)
+            self.records["archive"] = None
+
+        for case in ("wrong-baseline", "new-release-baseline", "wrong-product-digest", "wrong-bytes",
+                     "wrong-signed-mode", "wrong-installed-hash", "wrong-owner", "wrong-metadata"):
+            value, verified, signed, actual = self.copy(product), self.copy(proof), self.copy(inventory), self.copy(inventory)
+            observed = (0o644, 1000, 1000)
+            product_digest = "e"*64
+            if case == "wrong-baseline":
+                verified["verified_archive_sha256"] = "f"*64
+            elif case == "new-release-baseline":
+                verified["verified_archive_sha256"] = self.digest
+            elif case == "wrong-product-digest":
+                product_digest = "f"*64
+            elif case == "wrong-bytes":
+                value["entries"][0]["before"]["bytes"] = "YQ=="
+            elif case == "wrong-signed-mode":
+                signed["version"] = (0o755, pair[1])
+            elif case == "wrong-installed-hash":
+                actual["version"] = (0o644, "f"*64)
+            elif case == "wrong-owner":
+                value["entries"][0]["before"]["uid"] = 999
+            elif case == "wrong-metadata":
+                observed = (0o644, 0, 0)
+            with self.subTest(case=case), self.assertRaises(self.owner.InstalledTransactionBlocked):
+                self.owner._verify_reboot_rollback_baseline(self.records, (value, product_digest),
+                    verified, signed, actual, metadata=lambda _: observed)
+
+    def test_admission_v2_requires_digest_and_preserves_legacy_inspection(self):
+        self.assertEqual(self.owner._validate_admission_evidence(self.admission, self.tx), self.admission)
+        v2 = {**self.admission, "schema_version": 2, "baseline_sha256": "d"*64}
+        self.assertEqual(self.owner._validate_admission_evidence(v2, self.tx), v2)
+        for value in ({**v2, "baseline_sha256": None}, {**v2, "baseline_sha256": "bad"},
+                      {**self.admission, "schema_version": 2}, {**v2, "schema_version": 1}):
+            with self.assertRaises(self.owner.InstalledTransactionBlocked):
+                self.owner._validate_admission_evidence(value, self.tx)
+
     def test_controller_archived_release_retries_each_interrupted_step(self):
         digest = self.archived_controller_fixture()
         historical = {key: self.copy(value) for key, value in self.records.items()

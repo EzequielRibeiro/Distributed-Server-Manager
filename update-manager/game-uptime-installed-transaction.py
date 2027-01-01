@@ -8,6 +8,7 @@ Managed mutator coverage is mandatory before any installed mutation.
 from __future__ import annotations
 from contextlib import contextmanager
 import hashlib
+import base64
 import importlib.util
 from importlib.machinery import SourceFileLoader
 import json
@@ -654,7 +655,8 @@ def _run_installed():
         os.fsync(parent)
     finally:
         os.close(parent)
-    admission = {"kind": "DSM928InstalledAdmission", "schema_version": 1,
+    admission = {"kind": "DSM928InstalledAdmission", "schema_version": 2,
+                 "baseline_sha256": baseline["verified_archive_sha256"],
                  "scope": {key: options[key] for key in ("transaction_id", "release_sha256",
                      "issued_at", "expires_at", "expected_agent_ids")},
                  "local_hybrid_agent_id": hybrid, "product_identity": [uid, gid],
@@ -855,12 +857,16 @@ def _read_admission(workspace, tx):
 
 def _validate_admission_evidence(manifest, tx):
     """Immutable admission shape, independent of whether its window elapsed."""
-    if (type(manifest) is not dict or set(manifest) != {
-            "kind", "schema_version", "scope", "local_hybrid_agent_id",
-            "product_identity", "product_file_journal_sha256", "planned_paths",
-            "restart_required", "live_no_drain_authorized"}
+    fields = {"kind", "schema_version", "scope", "local_hybrid_agent_id",
+              "product_identity", "product_file_journal_sha256", "planned_paths",
+              "restart_required", "live_no_drain_authorized"}
+    if (type(manifest) is not dict or type(manifest.get("schema_version")) is not int
+            or manifest["schema_version"] not in (1, 2)
+            or set(manifest) != (fields | {"baseline_sha256"} if manifest["schema_version"] == 2 else fields)
             or manifest["kind"] != "DSM928InstalledAdmission"
-            or manifest["schema_version"] != 1
+            or (manifest["schema_version"] == 2 and
+                (type(manifest["baseline_sha256"]) is not str
+                 or not re.fullmatch(r"[0-9a-f]{64}", manifest["baseline_sha256"])))
             or manifest["live_no_drain_authorized"] is not False
             or manifest["product_file_journal_sha256"] is not None):
         raise InstalledTransactionBlocked("distributed_admission_manifest_invalid")
@@ -1249,10 +1255,20 @@ def _classify_recovery_evidence(tx, records, *, now, boot_id):
         if value["kind"] == "DSM928ArchivedControllerRebootHold":
             # Record the observed absence, never fabricate the original volatile bytes.
             reboot = value.get("reboot_observation")
-            if (report_status != "verified" or witness is None
+            rollback = report_status in ("rolled_back", "recovered_rollback")
+            reboot_fields = {"original_boot_id", "observed_boot_id", "game_witness_sha256", "volatile_hold"}
+            if rollback:
+                reboot_fields |= {"baseline_sha256", "admission_sha256"}
+            if (witness is None
+                    or (rollback and (manifest["schema_version"] != 2
+                        or manifest["baseline_sha256"] == digest
+                        or report.get("recovery_mode", "product_transaction") != "product_transaction"
+                        or type(reboot) is not dict
+                        or reboot.get("baseline_sha256") != manifest["baseline_sha256"]
+                        or reboot.get("admission_sha256") != admission_sha))
                     or boot_state != "boot_changed" or local_states["hold"] != "missing"
                     or type(reboot) is not dict
-                    or set(reboot) != {"original_boot_id", "observed_boot_id", "game_witness_sha256", "volatile_hold"}
+                    or set(reboot) != reboot_fields
                     or reboot["original_boot_id"] != witness[0]["snapshot"]["boot_id"]
                     or type(reboot["observed_boot_id"]) is not str
                     or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", reboot["observed_boot_id"])
@@ -1309,6 +1325,7 @@ def _classify_recovery_evidence(tx, records, *, now, boot_id):
             "local_inventory_state": local_states["inventory"],
             "local_archive_observed": archive is not None,
             "local_archive_kind": archive[0]["kind"] if archive is not None else None,
+            "admission_baseline_sha256": manifest.get("baseline_sha256"),
             "local_archive_sha256": archive[1] if archive is not None else None,
             "blockers": sorted(blockers), "recovery_authorized": False,
             "live_no_drain_authorized": False, "hold_release_performed": False,
@@ -1502,7 +1519,7 @@ def _review_unarchived_controller_terminal(tx, report_sha256, records, *, now, b
             or result["boot_state"] != ("boot_changed" if reboot else "same_boot")
             or result["lease_state"] != "expired"
             or result["phase"] != "terminal_journal_recorded"
-            or (reboot and (result["journal_status"] != "verified" or records["hold"] is not None))):
+            or (reboot and records["hold"] is not None)):
         raise InstalledTransactionBlocked("unarchived_controller_terminal_evidence_required")
     names = {"hold": "no-drain-maintenance.json", "binding": "no-drain-release-binding.json",
              "inventory": "no-drain-agent-inventory.json", "pending": "no-drain-pending.json"}
@@ -1527,6 +1544,14 @@ def _review_unarchived_controller_terminal(tx, report_sha256, records, *, now, b
         archive["reboot_observation"] = {"original_boot_id": witness[0]["snapshot"]["boot_id"],
                                          "observed_boot_id": boot_id, "game_witness_sha256": witness[1],
                                          "volatile_hold": "observed_absent"}
+        if result["journal_status"] != "verified":
+            manifest, admission_sha = records["admission"]
+            if (manifest["schema_version"] != 2
+                    or manifest["baseline_sha256"] == manifest["scope"]["release_sha256"]
+                    or records["report"][0].get("recovery_mode", "product_transaction") != "product_transaction"):
+                raise InstalledTransactionBlocked("reboot_rollback_original_baseline_unbound")
+            archive["reboot_observation"].update(baseline_sha256=manifest["baseline_sha256"],
+                                                 admission_sha256=admission_sha)
     raw = (json.dumps(archive, sort_keys=True, separators=(",", ":")) + "\n").encode()
     digest = hashlib.sha256(raw).hexdigest()
     candidate = {**records, "archive": (archive, digest)}
@@ -1602,6 +1627,33 @@ def _complete_archived_controller_release(tx, archive_sha256, *, read, remove, c
             "live_no_drain_authorized": False}
 
 
+def _verify_reboot_rollback_baseline(records, product, proof, signed, actual, *, metadata):
+    """Require the pre-PREPARE baseline and exact original journal before-state."""
+    manifest = records["admission"][0]
+    if (manifest["schema_version"] != 2 or manifest["baseline_sha256"] == manifest["scope"]["release_sha256"]
+            or proof.get("verified_archive_sha256") != manifest["baseline_sha256"]
+            or _inspect_product_journal_binding(records, product) != "report_digest_matched"):
+        raise InstalledTransactionBlocked("reboot_rollback_original_baseline_unverified")
+    identity = manifest["product_identity"]
+    for entry in product[0]["entries"]:
+        name, before = entry["path"], entry["before"]
+        if (type(before) is not dict or set(before) != {"sha256", "bytes", "mode", "uid", "gid"}
+                or type(before["mode"]) is not int or before["mode"] & 0o7133
+                or not 0 <= before["mode"] <= 0o777
+                or type(before["bytes"]) is not str
+                or type(before["sha256"]) is not str or not re.fullmatch(r"[0-9a-f]{64}", before["sha256"])
+                or any(type(before[k]) is not int for k in ("uid", "gid"))
+                or [before["uid"], before["gid"]] != identity):
+            raise InstalledTransactionBlocked("reboot_rollback_journal_before_invalid")
+        raw = base64.b64decode(before["bytes"], validate=True)
+        pair = (before["mode"], before["sha256"])
+        if (hashlib.sha256(raw).hexdigest() != before["sha256"]
+                or base64.b64encode(raw).decode("ascii") != before["bytes"]
+                or signed.get(name) != pair or actual.get(name) != pair
+                or metadata(name) != (before["mode"], before["uid"], before["gid"])):
+            raise InstalledTransactionBlocked("reboot_rollback_journal_before_mismatch")
+
+
 def finalize_archived_controller_recovery(tx, archive_sha256, *, archive_only=False, reboot_archive=False):
     """Root-only terminal recovery; archive creation and release are distinct actions."""
     if reboot_archive and not archive_only:
@@ -1674,7 +1726,10 @@ def finalize_archived_controller_recovery(tx, archive_sha256, *, archive_only=Fa
             review = _load("game-uptime-operational-release-review.py")
             plan = _load("game-uptime-plan.py")
             baseline = STATE / "installed-baseline"
+            reboot_rollback = (decision["outcome"] != "verified" and
+                (reboot_archive or (not archive_only and initial["archive"][0]["kind"] == "DSM928ArchivedControllerRebootHold")))
             def verify_product():
+                product_journal = None
                 if archive_only or initial["archive"][0]["kind"] == "DSM928ArchivedControllerRebootHold":
                     product = _read_inspection_json(STATE / ("transaction-" + tx) / "dsm928-product-files.json",
                                                     maximum=48 * 1024 * 1024)
@@ -1705,6 +1760,15 @@ def finalize_archived_controller_recovery(tx, archive_sha256, *, archive_only=Fa
                 overrides = plan._reviewed_local_overlays(baseline)
                 actual = plan._inventory(INSTALLED, signed_paths=set(signed))
                 plan._reconcile_signed_baseline(INSTALLED, actual, signed, signed, overrides)
+                if reboot_rollback:
+                    def metadata(name):
+                        path = INSTALLED / name
+                        info = path.lstat()
+                        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                                or os.listxattr(path, follow_symlinks=False)):
+                            raise InstalledTransactionBlocked("reboot_rollback_product_metadata_unverified")
+                        return (stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid)
+                    _verify_reboot_rollback_baseline(initial, product_journal, proof, signed, actual, metadata=metadata)
                 return proof
             proof = verify_product()
             def inventory():
