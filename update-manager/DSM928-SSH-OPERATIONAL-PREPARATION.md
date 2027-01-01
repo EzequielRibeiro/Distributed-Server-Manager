@@ -645,6 +645,37 @@ reescreve o testemunho original. Não há comprovação de continuidade
 dos PIDs pré-reboot nem autorização live/no-drain. A homologação
 operacional em hosts reais continua necessária.
 
+#### Aborto de admissão expirada sem aplicação do produto
+
+A operação explícita `--record-expired-admission-abort <id> <admission-sha256>`
+registra somente um relatório terminal local `recovered_rollback`
+(`admission_only`), quando a fase PREPARE original foi integralmente
+registrada, mas nenhum journal de produto, relatório, marcador de
+aplicação, arquivo de liberação ou intent/receipt de restart existe.
+O digest da admissão schema 2 é retornado pela inspeção; ele fixa
+o baseline assinado anterior e o inventário original. Exige todos
+os ACKs históricos, testemunhos original de jogos e daemon,
+os três sentinelas persistentes canônicos, e marcador volátil
+compatível com o boot (presente no mesmo boot, ausente em outro).
+Admissão legada, preparação incompleta ou estado ambíguo bloqueiam.
+
+Sob os 14 locks preexistentes, reconcilia a árvore instalada com
+o baseline original autenticado, observa estabilidade dos jogos
+e dos serviços atuais, e exige consulta SSH autenticada a todos
+os Agents originais com todos os sentinelas correspondentes e
+nenhum terminal, confirmação ou arquivo. Essas consultas são
+observações sequenciais, não uma nova retenção distribuída.
+Revalida as evidências antes da gravação exclusiva e não sobrescreve
+relatório existente, inclusive em caso de falha parcial de gravação.
+
+O retorno `expired_admission_abort_recorded` não libera holds,
+não emite decisão remota, não renova lease, não executa rollback
+de produto e não comprova continuidade de uptime pré-reboot.
+A reconciliação da decisão e liberação dos Agents fora da janela
+original ainda requer uma operação separada; transações com
+aplicação iniciada continuam bloqueadas. Sem autorização de
+publicação ou implantação.
+
 #### Homologação Controller/Hybrid em chroot
 
 O mesmo ensaio opt-in valida o owner do Controller em diretório privado com

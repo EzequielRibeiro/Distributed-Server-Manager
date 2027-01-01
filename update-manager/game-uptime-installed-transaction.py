@@ -1326,6 +1326,7 @@ def _classify_recovery_evidence(tx, records, *, now, boot_id):
             "local_archive_observed": archive is not None,
             "local_archive_kind": archive[0]["kind"] if archive is not None else None,
             "admission_baseline_sha256": manifest.get("baseline_sha256"),
+            "admission_sha256": admission_sha,
             "local_archive_sha256": archive[1] if archive is not None else None,
             "blockers": sorted(blockers), "recovery_authorized": False,
             "live_no_drain_authorized": False, "hold_release_performed": False,
@@ -1466,6 +1467,150 @@ def inspect_recovery(tx, *, distributed=False):
     if current_digest != product_digest or read_all() != records or read_boot() != boot:
         raise InstalledTransactionBlocked("inspection_evidence_changed_during_observation")
     return result
+
+
+def _review_expired_admission_abort(tx, admission_sha256, records, *, now, boot_id):
+    """Derive only an admission-only decision; no product transition may exist."""
+    result = _classify_recovery_evidence(tx, records, now=now, boot_id=boot_id)
+    manifest, digest = records["admission"]
+    if (type(admission_sha256) is not str or not re.fullmatch(r"[0-9a-f]{64}", admission_sha256)
+            or digest != admission_sha256 or manifest["schema_version"] != 2
+            or manifest["baseline_sha256"] == manifest["scope"]["release_sha256"]
+            or result["lease_state"] != "expired" or result["phase"] != "prepared"
+            or any(records[name] is not None for name in ("report", "apply", "archive"))
+            or records["product_present"] is not False
+            or records["restart_evidence_present"] is not False
+            or any(v != "historical_match" for v in result["historical_quiescence_receipts"].values())
+            or any(result[name] != "matched" for name in
+                   ("local_pending_state", "local_release_binding_state", "local_inventory_state"))
+            or (result["boot_state"], result["local_hold_state"]) not in
+               (("same_boot", "matched"), ("boot_changed", "missing"))):
+        raise InstalledTransactionBlocked("expired_admission_abort_original_evidence_required")
+    scope = manifest["scope"]
+    daemon = records["daemon"]
+    inventory_sha = daemon[0].get("inventory_sha256") if daemon is not None else None
+    expected_daemon = {"kind": "DSM928InstalledDaemonInventoryWitness", "schema_version": 1,
+                       **scope, "local_hybrid_agent_id": manifest["local_hybrid_agent_id"],
+                       "controller_uid": manifest["product_identity"][0],
+                       "inventory_sha256": inventory_sha, "live_no_drain_authorized": False}
+    if (type(inventory_sha) is not str or not re.fullmatch(r"[0-9a-f]{64}", inventory_sha)
+            or daemon[0] != expected_daemon):
+        raise InstalledTransactionBlocked("expired_admission_abort_daemon_witness_unverified")
+    report = {"kind": "DSM928InstalledUptimeTransaction", "schema_version": 2,
+              "scope": scope, "local_hybrid_agent_id": manifest["local_hybrid_agent_id"],
+              "product_identity": manifest["product_identity"], "product_file_journal_sha256": digest,
+              "recovery_mode": "admission_only", "status": "recovered_rollback",
+              "live_no_drain_authorized": False}
+    raw = (json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    report_sha = hashlib.sha256(raw).hexdigest()
+    candidate = _classify_recovery_evidence(tx, {**records, "report": (report, report_sha)},
+                                            now=now, boot_id=boot_id)
+    if candidate["phase"] != "terminal_journal_recorded":
+        raise InstalledTransactionBlocked("expired_admission_abort_terminal_binding_invalid")
+    return report, report_sha
+
+
+def _require_remote_admission_pending(observations, ids, hybrid):
+    if type(observations) is not dict or set(observations) != set(ids) - {hybrid}:
+        raise InstalledTransactionBlocked("expired_admission_abort_remote_inventory_incomplete")
+    for item in observations.values():
+        if (type(item) is not dict or set(item) != {"state", "sentinels", "terminal_matched",
+                                                   "confirmation_matched", "archive_matched"}
+                or item["state"] != "sentinels_without_terminal"
+                or any(item[k] is not False for k in ("terminal_matched", "confirmation_matched", "archive_matched"))
+                or type(item["sentinels"]) is not dict
+                or set(item["sentinels"]) != {"no-drain-maintenance.json", "no-drain-pending.json",
+                                             "no-drain-release-binding.json", "no-drain-agent-inventory.json"}
+                or any(v != "matched" for v in item["sentinels"].values())):
+            raise InstalledTransactionBlocked("expired_admission_abort_remote_evidence_unverified")
+
+
+def _record_expired_admission_abort(tx, admission_sha256, *, read, persist, checkpoint, remote_check, now, boot_id):
+    original = read()
+    report, digest = _review_expired_admission_abort(tx, admission_sha256, original, now=now(), boot_id=boot_id)
+    checkpoint()
+    remote_check()
+    checkpoint()
+    if read() != original:
+        raise InstalledTransactionBlocked("expired_admission_abort_evidence_changed")
+    persist(report)
+    checkpoint()
+    if read() != {**original, "report": (report, digest)}:
+        raise InstalledTransactionBlocked("expired_admission_abort_evidence_changed")
+    return {"status": "expired_admission_abort_recorded", "transaction_id": tx,
+            "report_sha256": digest, "product_mutation_started": False, "product_changed": False,
+            "hold_release_performed": False, "remote_terminal_written": False,
+            "lease_renewed": False, "original_game_uptime_verified": False,
+            "global_release_verified": False, "live_no_drain_authorized": False}
+
+
+def record_expired_admission_abort(tx, admission_sha256):
+    """Root-only local terminal record after expiry; no new remote decision or fence."""
+    _require_trusted_snapshot_code()
+    paths, read_all, read_boot = _recovery_readers(tx)
+    def present(path):
+        try:
+            path.lstat()
+            return True
+        except FileNotFoundError:
+            return False
+    def read():
+        return {**read_all(), "product_present": present(paths["report"][0].parent / "dsm928-product-files.json"),
+                "daemon": _read_inspection_json(STATE / ("daemon-witness-" + tx + ".json")),
+                "restart_evidence_present": any(present(STATE / (prefix + tx + "-" + str(n) + ".json"))
+                    for prefix in ("daemon-restart-", "daemon-restart-intent-") for n in (1, 2))}
+    boot, initial = read_boot(), read()
+    _review_expired_admission_abort(tx, admission_sha256, initial, now=int(time.time()), boot_id=boot)
+    manifest = initial["admission"][0]
+    scope, hybrid, uid = manifest["scope"], manifest["local_hybrid_agent_id"], manifest["product_identity"][0]
+    with _installed_runtime_imports():
+        lease = _load("game-uptime-local-scope-lease.py")
+        from game_uptime_hold_coordinator import _check_installed_systemd_work, _installed_game_snapshot, _write_once
+        from game_uptime_ssh_transport import inspect_ssh_agent_recovery
+        with lease.retain_archived_controller_locks(uid) as lock_checkpoint:
+            if read() != initial or read_boot() != boot:
+                raise InstalledTransactionBlocked("expired_admission_abort_evidence_changed")
+            review = _load("game-uptime-operational-release-review.py")
+            plan = _load("game-uptime-plan.py")
+            baseline = STATE / "installed-baseline"
+            def verify_product():
+                proof = review.verify_installed_baseline()
+                if (proof.get("artifact_origin_verified") is not True
+                        or proof.get("target_tree_bound_to_signed_tar") is not True
+                        or proof.get("verified_archive_sha256") != manifest["baseline_sha256"]):
+                    raise InstalledTransactionBlocked("expired_admission_abort_original_baseline_unverified")
+                signed = plan._inventory(baseline / "payload")
+                overrides = plan._reviewed_local_overlays(baseline)
+                actual = plan._inventory(INSTALLED, signed_paths=set(signed))
+                plan._reconcile_signed_baseline(INSTALLED, actual, signed, signed, overrides)
+                return proof, signed, overrides
+            proof = verify_product()
+            def inventory():
+                return lease._read_installed_controller_agents(scope["expected_agent_ids"], hybrid, expected_uid=uid)
+            current, games = inventory(), _installed_game_snapshot()
+            original_games = initial["game_witness"][0]["snapshot"]
+            if boot == original_games["boot_id"] and games != original_games:
+                raise InstalledTransactionBlocked("expired_admission_abort_original_game_identity_changed")
+            def checkpoint():
+                lock_checkpoint()
+                if read_boot() != boot:
+                    raise InstalledTransactionBlocked("expired_admission_abort_boot_changed")
+                lease._check_controller_topology_settled()
+                _check_installed_systemd_work()
+                if (inventory() != current or _installed_game_snapshot() != games
+                        or lease.observe_managed_mutator_coverage(baseline=baseline / "payload")):
+                    raise InstalledTransactionBlocked("expired_admission_abort_current_state_unverified")
+            def remote_check():
+                lock_checkpoint()
+                observations = inspect_ssh_agent_recovery(scope=scope, local_hybrid_agent_id=hybrid, decision=None)
+                _require_remote_admission_pending(observations, scope["expected_agent_ids"], hybrid)
+                if verify_product() != proof:
+                    raise InstalledTransactionBlocked("expired_admission_abort_signed_baseline_changed")
+            def persist(report):
+                _trusted(paths["report"][0].parent, directory=True)
+                _write_once(paths["report"][0], report, 0, max_bytes=65536)
+            return _record_expired_admission_abort(tx, admission_sha256, read=read, persist=persist,
+                checkpoint=checkpoint, remote_check=remote_check, now=lambda: int(time.time()), boot_id=boot)
 
 
 _CONTROLLER_ARCHIVED_RELEASE_ORDER = ("hold", "binding", "inventory", "pending")
@@ -1846,6 +1991,8 @@ def main():
             result = finalize_archived_controller_recovery(sys.argv[2], sys.argv[3], archive_only=True)
         elif len(sys.argv) == 4 and sys.argv[1] == "--archive-rebooted-terminal-controller-recovery":
             result = finalize_archived_controller_recovery(sys.argv[2], sys.argv[3], archive_only=True, reboot_archive=True)
+        elif len(sys.argv) == 4 and sys.argv[1] == "--record-expired-admission-abort":
+            result = record_expired_admission_abort(sys.argv[2], sys.argv[3])
         elif len(sys.argv) == 3 and sys.argv[1] == "--recover":
             result = recover(sys.argv[2])
         elif sys.argv[1:] == ["--provision-operational-inputs"]:
@@ -1859,7 +2006,7 @@ def main():
         print(json.dumps(result, sort_keys=True))
         return 0 if result["status"] in ("verified", "provisioned", "baseline_reconciled",
             "archived_controller_release_completed", "archived_controller_release_already_complete",
-            "terminal_controller_archive_created") else 2
+            "terminal_controller_archive_created", "expired_admission_abort_recorded") else 2
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         print(json.dumps({"status": "blocked", "reason": str(exc)[:1000],
                           "ordinary_draining_fallback": False}, sort_keys=True))
