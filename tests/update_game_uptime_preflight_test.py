@@ -1473,6 +1473,98 @@ class RecoveryInspectionTest(unittest.TestCase):
                              "live_no_drain_authorized": False})
         return self.records["archive"][1]
 
+    def test_unarchived_controller_creates_exact_archive_and_retains_every_sentinel(self):
+        digest = self.archived_controller_fixture()
+        expected = self.copy(self.records)
+        self.records["archive"] = None
+        calls = []
+        def persist(payload):
+            calls.append("persist")
+            self.put("archive", payload)
+        result = self.owner._create_terminal_controller_archive(self.tx, self.records["report"][1],
+            read=lambda: self.copy(self.records), persist=persist,
+            checkpoint=lambda: calls.append("checkpoint"), remote_check=lambda: calls.append("remote"),
+            now=lambda: 2000, boot_id=self.boot)
+        self.assertEqual(self.records, expected)
+        self.assertEqual(result["archive_sha256"], digest)
+        self.assertEqual(result["status"], "terminal_controller_archive_created")
+        self.assertEqual(calls, ["checkpoint", "remote", "checkpoint", "persist", "checkpoint"])
+        for key in ("hold_release_performed", "lease_renewed", "product_changed",
+                    "global_release_verified", "live_no_drain_authorized"):
+            self.assertIs(result[key], False)
+
+    def test_unarchived_controller_rejects_incomplete_or_conflicting_original_evidence(self):
+        from unittest.mock import Mock
+        self.archived_controller_fixture()
+        original = self.copy(self.records)
+        for case in ("existing", "wrong-report", "unexpired", "reboot", "missing-hold",
+                     "missing-pending", "missing-binding", "missing-inventory", "missing-ack",
+                     "missing-witness", "noncanonical", "other-transaction", "nonterminal"):
+            self.records = self.copy(original)
+            now, boot = 2000, self.boot
+            if case != "existing":
+                self.records["archive"] = None
+            digest = self.records["report"][1]
+            if case == "wrong-report":
+                digest = "f"*64
+            elif case == "unexpired":
+                now = 1500
+            elif case == "reboot":
+                boot = "22222222-2222-2222-2222-222222222222"
+            elif case == "missing-ack":
+                self.records["quiescence_receipts"]["vps"] = None
+            elif case.startswith("missing-"):
+                self.records["game_witness" if case == "missing-witness" else case[8:]] = None
+            elif case == "noncanonical":
+                self.records["pending"] = (self.records["pending"][0], "f"*64)
+            elif case == "other-transaction":
+                self.put("pending", {**self.records["pending"][0], "transaction_id": "f"*32})
+            elif case == "nonterminal":
+                self.put("report", self.report)
+                digest = self.records["report"][1]
+            persist = Mock()
+            with self.subTest(case=case), self.assertRaises(self.owner.InstalledTransactionBlocked):
+                self.owner._create_terminal_controller_archive(self.tx, digest,
+                    read=lambda: self.copy(self.records), persist=persist, checkpoint=lambda: None,
+                    remote_check=lambda: None, now=lambda: now, boot_id=boot)
+            persist.assert_not_called()
+
+    def test_unarchived_controller_rejects_remote_failure_or_evidence_drift(self):
+        from unittest.mock import Mock
+        self.archived_controller_fixture()
+        self.records["archive"] = None
+        original = self.copy(self.records)
+        for case in ("remote", "checkpoint", "drift"):
+            self.records = self.copy(original)
+            def remote():
+                if case == "remote":
+                    raise self.owner.InstalledTransactionBlocked("remote failed")
+                if case == "drift":
+                    self.records["pending"] = None
+            def checkpoint():
+                if case == "checkpoint":
+                    raise self.owner.InstalledTransactionBlocked("lock failed")
+            persist = Mock()
+            with self.subTest(case=case), self.assertRaises(self.owner.InstalledTransactionBlocked):
+                self.owner._create_terminal_controller_archive(self.tx, original["report"][1],
+                    read=lambda: self.copy(self.records), persist=persist, checkpoint=checkpoint,
+                    remote_check=remote, now=lambda: 2000, boot_id=self.boot)
+            persist.assert_not_called()
+
+    def test_unarchived_controller_interrupted_persistence_never_releases_sentinels(self):
+        self.archived_controller_fixture()
+        self.records["archive"] = None
+        original = self.copy(self.records)
+        def persist(payload):
+            self.put("archive", payload)
+            raise OSError("simulated fsync failure")
+        with self.assertRaises(OSError):
+            self.owner._create_terminal_controller_archive(self.tx, original["report"][1],
+                read=lambda: self.copy(self.records), persist=persist, checkpoint=lambda: None,
+                remote_check=lambda: None, now=lambda: 2000, boot_id=self.boot)
+        self.assertEqual({**self.records, "archive": None}, original)
+        self.assertIsNotNone(self.records["archive"])
+
     def test_controller_archived_release_retries_each_interrupted_step(self):
         digest = self.archived_controller_fixture()
         historical = {key: self.copy(value) for key, value in self.records.items()
