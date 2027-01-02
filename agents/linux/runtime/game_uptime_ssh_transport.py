@@ -259,6 +259,31 @@ def retain_ssh_agent_sessions(*, transaction_id, release_sha256, issued_at,
                    "live_no_drain_authorized": False}
 
 
+@contextlib.contextmanager
+def retain_expired_ssh_agent_sessions(*, scope, local_hybrid_agent_id,
+                                      recovery_binding_sha256):
+    """Hold every authenticated standalone fence without effecting a release."""
+    _snapshot_trusted()
+    if str(LIBEXEC) not in sys.path:
+        raise SSHTransportBlocked("audited_snapshot_import_path_required")
+    from game_uptime_hold_coordinator import retain_expired_distributed_agent_sessions, _session_scope
+    validated = _session_scope(scope["transaction_id"], scope["release_sha256"], scope["issued_at"],
+                               scope["expires_at"], scope["expected_agent_ids"])
+    if scope != validated or type(local_hybrid_agent_id) is not str or local_hybrid_agent_id not in scope["expected_agent_ids"]:
+        raise SSHTransportBlocked("invalid_expired_recovery_scope")
+    for directory in (Path("/etc"), TRUST_DIR):
+        _root_directory(directory)
+    if _root_file(LOCAL_ID, 192) != (local_hybrid_agent_id + "\n").encode("ascii"):
+        raise SSHTransportBlocked("pinned_local_hybrid_identity_mismatch")
+    ids = [agent for agent in scope["expected_agent_ids"] if agent != local_hybrid_agent_id]
+    with _pinned_ssh_openers(ids) as openers:
+        with retain_expired_distributed_agent_sessions(
+                scope=scope, local_hybrid_agent_id=local_hybrid_agent_id,
+                recovery_binding_sha256=recovery_binding_sha256,
+                session_openers=openers) as checkpoint:
+            yield checkpoint
+
+
 def inspect_ssh_agent_recovery(*, scope, local_hybrid_agent_id, decision):
     """Read historical terminal evidence from every pinned standalone endpoint."""
     _snapshot_trusted()

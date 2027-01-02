@@ -1281,6 +1281,71 @@ class RecoveryInspectionTest(unittest.TestCase):
         self.assertEqual(reply, observation)
         factory.assert_not_called()
 
+    def test_expired_retention_keeps_all_authenticated_channels_open(self):
+        import socket
+        import threading
+        from contextlib import contextmanager
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        c = self.recovery_coordinator()
+        scope = {**self.scope, "expected_agent_ids": ["hybrid", "remote2", "vps"]}
+        retained = set()
+        lock = threading.Lock()
+        checkpoints = []
+
+        @contextmanager
+        def fence(scope, agent, hybrid):
+            with lock:
+                retained.add(agent)
+            def check():
+                checkpoints.append(agent)
+            try:
+                yield check
+            finally:
+                with lock:
+                    retained.remove(agent)
+
+        with ThreadPoolExecutor(max_workers=2) as pool, patch.object(
+                c, "_retain_expired_standalone_scope", side_effect=fence):
+            @contextmanager
+            def opener(agent):
+                left, right = socket.socketpair()
+                with left, right:
+                    future = pool.submit(c.serve_prepared_agent_session, right.fileno(),
+                                         right.fileno(), local_agent_id=agent)
+                    try:
+                        yield left.fileno(), left.fileno()
+                    finally:
+                        left.shutdown(socket.SHUT_RDWR)
+                        future.result(timeout=5)
+            with c.retain_expired_distributed_agent_sessions(
+                    scope=scope, local_hybrid_agent_id="hybrid",
+                    recovery_binding_sha256="f"*64,
+                    session_openers={agent: lambda a=agent: opener(a)
+                                     for agent in ("remote2", "vps")}) as checkpoint:
+                self.assertEqual(retained, {"remote2", "vps"})
+                checkpoint()
+                self.assertEqual(retained, {"remote2", "vps"})
+            self.assertEqual(retained, set())
+            self.assertGreaterEqual(checkpoints.count("remote2"), 3)
+            self.assertGreaterEqual(checkpoints.count("vps"), 3)
+            with self.assertRaisesRegex(c.HoldPreparationBlocked, "not_retained"):
+                checkpoint()
+
+    def test_expired_retention_refuses_missing_endpoint_or_active_window(self):
+        c = self.recovery_coordinator()
+        with self.assertRaisesRegex(c.HoldPreparationBlocked, "inventory_incomplete"):
+            with c.retain_expired_distributed_agent_sessions(
+                    scope=self.scope, local_hybrid_agent_id="hybrid",
+                    recovery_binding_sha256="f"*64, session_openers={}):
+                self.fail("missing agent admitted")
+        request = {**self.scope, "protocol": c._SESSION_PROTOCOL,
+                   "action": "retain_expired_recovery", "agent_id": "vps",
+                   "challenge": "a"*32, "local_hybrid_agent_id": "hybrid",
+                   "recovery_binding_sha256": "f"*64}
+        with self.assertRaisesRegex(c.HoldPreparationBlocked, "window_invalid"):
+            c._expired_recovery_request(request, "vps", lambda: self.scope["expires_at"] - 1)
+
     def test_remote_inspection_challenge_and_state_must_match(self):
         from unittest.mock import patch
         c, decision, sentinels, records = self.remote_terminal_fixture()
