@@ -259,6 +259,56 @@ def retain_ssh_agent_sessions(*, transaction_id, release_sha256, issued_at,
                    "live_no_drain_authorized": False}
 
 
+@contextlib.contextmanager
+def retain_expired_ssh_agent_sessions(*, scope, local_hybrid_agent_id,
+                                      recovery_binding_sha256, decision=None):
+    """Hold every authenticated standalone fence for rollback or an explicitly bound terminal decision."""
+    _snapshot_trusted()
+    if str(LIBEXEC) not in sys.path:
+        raise SSHTransportBlocked("audited_snapshot_import_path_required")
+    from game_uptime_hold_coordinator import retain_expired_distributed_agent_sessions, _session_scope
+    validated = _session_scope(scope["transaction_id"], scope["release_sha256"], scope["issued_at"],
+                               scope["expires_at"], scope["expected_agent_ids"])
+    if scope != validated or type(local_hybrid_agent_id) is not str or local_hybrid_agent_id not in scope["expected_agent_ids"]:
+        raise SSHTransportBlocked("invalid_expired_recovery_scope")
+    for directory in (Path("/etc"), TRUST_DIR):
+        _root_directory(directory)
+    if _root_file(LOCAL_ID, 192) != (local_hybrid_agent_id + "\n").encode("ascii"):
+        raise SSHTransportBlocked("pinned_local_hybrid_identity_mismatch")
+    ids = [agent for agent in scope["expected_agent_ids"] if agent != local_hybrid_agent_id]
+    if not ids:
+        # No remote participants: the validated complete inventory consists
+        # only of the pinned local Hybrid. Caller still owns local fences.
+        if type(recovery_binding_sha256) is not str or not re.fullmatch(r"[0-9a-f]{64}", recovery_binding_sha256):
+            raise SSHTransportBlocked("invalid_expired_recovery_binding")
+        if decision is not None:
+            from game_uptime_hold_coordinator import _terminal_decision
+            if _terminal_decision(**decision) != decision or decision["journal_sha256"] != recovery_binding_sha256:
+                raise SSHTransportBlocked("invalid_expired_recovery_decision")
+        active = True
+        def checkpoint():
+            if not active or time.time() < scope["expires_at"]:
+                raise SSHTransportBlocked("expired_local_only_scope_not_retained")
+        def finish(local_checkpoint=lambda: None):
+            checkpoint()
+            local_checkpoint()
+            return {}
+        try:
+            checkpoint()
+            yield checkpoint if decision is None else {"checkpoint": checkpoint, "finish": finish,
+                                                       "observations": lambda: {}}
+            checkpoint()
+        finally:
+            active = False
+        return
+    with _pinned_ssh_openers(ids) as openers:
+        with retain_expired_distributed_agent_sessions(
+                scope=scope, local_hybrid_agent_id=local_hybrid_agent_id,
+                recovery_binding_sha256=recovery_binding_sha256,
+                session_openers=openers, decision=decision) as checkpoint:
+            yield checkpoint
+
+
 def inspect_ssh_agent_recovery(*, scope, local_hybrid_agent_id, decision):
     """Read historical terminal evidence from every pinned standalone endpoint."""
     _snapshot_trusted()

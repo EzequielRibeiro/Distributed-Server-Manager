@@ -373,7 +373,8 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
     def remaining(self):
         return [name for name in self.c._ARCHIVED_RELEASE_ORDER if self.path(self.sentinel_paths[name]).exists()]
 
-    def invoke(self, *, crash_after=None, close_fd=None, remote_lost=False, signature_bad=False, protocol_channels=None, archive_only=False, reboot_archive=False, baseline_digest=None, admission_abort=False, restored_product=False, inspect_mixed=False):
+    def invoke(self, *, crash_after=None, close_fd=None, remote_lost=False, signature_bad=False, protocol_channels=None, archive_only=False, reboot_archive=False, baseline_digest=None, admission_abort=False, restored_product=False, inspect_mixed=False,
+               distributed_terminal=False):
         from contextlib import nullcontext, contextmanager
         import time
         from types import SimpleNamespace
@@ -472,8 +473,8 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
                                                                         restored_product=restored_product, inspect_mixed=inspect_mixed)
                 else:
                     result = self.owner.finalize_archived_controller_recovery(
-                        self.tx, self.decision["journal_sha256"] if archive_only else self.digest,
-                        archive_only=archive_only, reboot_archive=reboot_archive)
+                        self.tx, self.decision["journal_sha256"] if archive_only or distributed_terminal else self.digest,
+                        archive_only=archive_only, reboot_archive=reboot_archive, distributed=distributed_terminal)
                 os.write(writer, json.dumps(result).encode())
                 os._exit(0)
             except (OSError, RuntimeError, ValueError) as exc:
@@ -874,6 +875,11 @@ class ArchivedDistributedChrootRehearsal(unittest.TestCase):
                         agent = self.agents[agent_id]
                         os.chroot(agent.root)
                         os.chdir("/")
+                        # The private chroot still exercises actual root
+                        # records, kernel locks, protocol and fsync/unlink.
+                        self.c._check_installed_systemd_work = lambda: None
+                        self.c._installed_game_snapshot = lambda: {"original_boot": "fixture"}
+                        self.c._installed_agent_daemon_snapshot = lambda: {"original_boot": "fixture"}
                         fd = server.fileno()
                         self.c._session_write(fd, {"protocol": "dsm928-ssh-agent-session-v1",
                             "status": "authenticated_endpoint_ready", "agent_id": agent_id,
@@ -896,6 +902,23 @@ class ArchivedDistributedChrootRehearsal(unittest.TestCase):
             for pid in children:
                 _, status = os.waitpid(pid, 0)
                 self.assertEqual(os.waitstatus_to_exitcode(status), 0, "recovery peer did not complete its protocol")
+
+    def test_distributed_terminal_creates_all_remote_archives_and_releases_controller_last(self):
+        for agent in self.agents.values():
+            for prefix in ("terminal-", "terminal-confirmation-", "released-"):
+                agent.path(agent.state + "/" + prefix + agent.tx + ".json").unlink()
+        code, result = self.distributed({"standalone": 1, "standalone-b": 1}, distributed_terminal=True)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["status"], "expired_distributed_terminal_reconciled")
+        self.assertTrue(result["remote_terminal_release_verified"])
+        self.assertFalse(result["live_no_drain_authorized"])
+        for fixture in (self, *self.agents.values()):
+            self.assertEqual(fixture.remaining(), [])
+            fixture.assert_preserved()
+        # The same original reviewed report remains the retry key.
+        code, result = self.distributed({"standalone": 1, "standalone-b": 1}, distributed_terminal=True)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["removed_sentinels"], [])
 
     def test_distributed_partial_release_reboot_marker_loss_remote_loss_and_retry(self):
         a, b = self.agents.values()

@@ -345,6 +345,40 @@ def _acquire_controller_locks(ordered, acquired, *, deadline):
             return
 
 
+def _acquire_installed_controller_locks(ordered, acquired, *, deadline):
+    """Admit Workers before reserving HTTP, then drain existing HTTP holders.
+
+    Once the admission gate is exclusively held, keep it until the main
+    HTTP lock is obtained or the bounded attempt fails. No new HTTP request
+    may repeatedly win the gap between retries. No durable hold is written
+    until the entire set is retained; failures release every acquired fd.
+    """
+    gate, http, *workers = ordered
+    retained = []
+    main = None
+    try:
+        _acquire_controller_locks((*workers, gate), retained, deadline=deadline)
+        main = _open_existing_lock(http[0], owner_uid=http[1])
+        while True:
+            if time.monotonic() >= deadline:
+                raise LocalScopeLeaseBlocked("controller_http_drain_deadline")
+            try:
+                fcntl.flock(main, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+            else:
+                break
+        # Preserve canonical path/FD alignment for subsequent checkpoints.
+        acquired.extend((retained[-1], main, *retained[:-1]))
+        retained.clear()
+        main = None
+    finally:
+        if main is not None:
+            os.close(main)
+        while retained:
+            os.close(retained.pop())
+
+
 @contextmanager
 def retain_archived_controller_locks(expected_uid):
     """Retain existing Controller/Worker/Hybrid locks, without lease admission."""
@@ -517,12 +551,13 @@ def retain_local_scopes(*, transaction_id: str, release_sha256: str,
             runtime = str(runtime_dir)
             sys.path.insert(0, runtime)
             try:
-                from game_uptime_privileged_flock import exclusive_update_admission
+                from game_uptime_privileged_flock import UPDATE_ADMISSION_LOCK, exclusive_update_admission
             finally:
                 sys.path.remove(runtime)
             agent_locks.enter_context(exclusive_update_admission(provision=False))
-        # Retry the whole lock set so a worker can finish through HTTP
-        # while another lock is contested. No hold is written during retries.
+            admission_pin = _evidence_identity(UPDATE_ADMISSION_LOCK)
+        # Workers may finish through HTTP until their locks are acquired.
+        # The admission reservation then stays held while existing HTTP drains.
         deadline = time.monotonic()
         if root is None:
             budget = 45.0
@@ -536,7 +571,10 @@ def retain_local_scopes(*, transaction_id: str, release_sha256: str,
         )
         if root is None:
             ordered = ((CONTROLLER_ADMISSION_LOCK, expected_controller_uid), *ordered)
-        _acquire_controller_locks(ordered, acquired, deadline=deadline if root is None else None)
+        if root is None:
+            _acquire_installed_controller_locks(ordered, acquired, deadline=deadline)
+        else:
+            _acquire_controller_locks(ordered, acquired, deadline=None)
         lock_paths.extend(ordered)
         if fresh:
             agent_checkpoint = _retain_agent_operations(
@@ -572,6 +610,8 @@ def retain_local_scopes(*, transaction_id: str, release_sha256: str,
         def checkpoint():
             if not retained or released:
                 raise LocalScopeLeaseBlocked("local_scope_no_longer_retained")
+            if root is None and _evidence_identity(UPDATE_ADMISSION_LOCK) != admission_pin:
+                raise LocalScopeLeaseBlocked("update_admission_lock_changed")
             for (path, uid), fd in zip(lock_paths, acquired):
                 named, held = path.lstat(), os.fstat(fd)
                 if ((named.st_dev, named.st_ino) != (held.st_dev, held.st_ino)
@@ -588,7 +628,7 @@ def retain_local_scopes(*, transaction_id: str, release_sha256: str,
 
         def release_host(decision, verify_terminal):
             nonlocal released
-            if root is not None or released or not inspect_existing_prepared:
+            if root is not None or released or not (inspect_existing_prepared or prepare_fresh_installed):
                 raise LocalScopeLeaseBlocked("reviewed_installed_terminal_release_required")
             from game_uptime_hold_coordinator import _archive_confirmed_hold
             result = _archive_confirmed_hold(
@@ -820,6 +860,7 @@ def _read_installed_controller_agents(expected_ids, hybrid_id, *, expected_uid,
         raise LocalScopeLeaseBlocked("installed_controller_identity_unverified")
     pid = before["pid"]
     proc = Path("/proc") / str(pid)
+    stage = "service_credentials"
     try:
         status = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines()
                       if ":" in line)
@@ -829,12 +870,14 @@ def _read_installed_controller_agents(expected_ids, hybrid_id, *, expected_uid,
         uid, gid = int(uids[0]), int(gids[0])
         if uid <= 0 or gid <= 0 or uid != expected_uid:
             raise ValueError("controller service account mismatch")
+        stage = "daemon_inventory_before"
         alert_before = identity._alert_engine_identity(expected_uid=uid)
         daemon_before = _stable_daemon_inventory(
             before, identity._workers_identity(), alert_before, expected_uid)
         groups = [int(x) for x in status["Groups"].split()]
         if 0 in groups:
             raise ValueError("privileged controller group")
+        stage = "database_configuration"
         raw = (proc / "environ").read_bytes()
         if len(raw) > 262144 or not raw.endswith(b"\x00"):
             raise ValueError("controller environment unavailable")
@@ -881,6 +924,7 @@ with backend.connect() as connection:
         print(json.dumps({"agents": [dict(row) for row in rows],
                           "jobs": [dict(row) for row in jobs]}, separators=(",", ":")))
 """
+        stage = "postgresql_read_only_query"
         result = subprocess.run(
             ("/usr/bin/python3", "-I", "-B", "-c", reader, sql,
              _job_inventory_sql(lease_expires_at=lease_expires_at)),
@@ -888,16 +932,20 @@ with backend.connect() as connection:
             env=env, cwd="/", stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             check=False, timeout=12)
-        if (result.returncode != 0 or len(result.stdout) > 1048576
-                or identity._controller_identity() != before
+        if result.returncode != 0 or len(result.stdout) > 1048576:
+            raise ValueError("controller inventory query failed")
+        stage = "daemon_identity_after_query"
+        if (identity._controller_identity() != before
                 or identity._alert_engine_identity(expected_uid=uid) != alert_before):
-            raise ValueError("controller inventory observation failed")
+            raise ValueError("controller inventory identity changed")
+        stage = "inventory_response_contract"
         observed = json.loads(result.stdout)
         if type(observed) is not dict or set(observed) != {"agents", "jobs"}:
             raise ValueError("controller inventory contract invalid")
         agents = _validate_controller_agent_inventory(observed["agents"],
                                                        expected_ids, hybrid_id)
         jobs = _validate_job_inventory(observed["jobs"])
+        stage = "daemon_inventory_after"
         daemon_after = _stable_daemon_inventory(
             identity._controller_identity(), identity._workers_identity(),
             identity._alert_engine_identity(expected_uid=uid), expected_uid)
@@ -912,7 +960,7 @@ with backend.connect() as connection:
     except LocalScopeLeaseBlocked:
         raise
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-        raise LocalScopeLeaseBlocked("controller_agent_inventory_unverified") from exc
+        raise LocalScopeLeaseBlocked("controller_agent_inventory_unverified:" + stage) from exc
 
 
 def _validate_restart_inventory(before, after):
@@ -1467,6 +1515,13 @@ def retain_installed_host_scope(
             # A lost response may leave the root Agent ACK durable while the
             # Controller copy is absent. Re-record only the exact authenticated
             # ACK; conflicting or malformed evidence is rejected by this writer.
+            if os.path.lexists(path):
+                # Reopening a prepared participant changes session mode,
+                # not the immutable original Controller ACK.
+                old = json.loads(_root_file(path, 32768))
+                if type(old) is not dict or type(old.get("recovery_scope")) is not bool:
+                    raise LocalScopeLeaseBlocked("original_remote_ack_invalid")
+                receipt["recovery_scope"] = old["recovery_scope"]
             _persist_terminal_receipt(path, receipt, 0)
             return True
 
@@ -1630,7 +1685,7 @@ def retain_installed_host_scope(
                 outcome into an installed terminal decision.
                 """
                 nonlocal released
-                if not recover_existing or released or type(journal_sha256) is not str or not _SHA.fullmatch(journal_sha256):
+                if released or type(journal_sha256) is not str or not _SHA.fullmatch(journal_sha256):
                     raise LocalScopeLeaseBlocked("reviewed_installed_terminal_journal_required")
                 workspace = PENDING_PATH.parent / ("transaction-" + transaction_id)
                 _safe_directory(workspace, owner=0)
@@ -1651,6 +1706,12 @@ def retain_installed_host_scope(
                         or report.get("live_no_drain_authorized") is not False):
                     raise LocalScopeLeaseBlocked("installed_terminal_journal_scope_mismatch")
                 decision = _terminal_decision(report.get("status"), journal_sha256)
+                if not recover_existing:
+                    if (report.get("recovery_mode") != "product_transaction"
+                            or decision["outcome"] not in ("verified", "rolled_back")):
+                        raise LocalScopeLeaseBlocked("fresh_terminal_requires_applied_product")
+                    _persist_terminal_receipt(apply_path, {**phase_payload, "phase": "apply_started"},
+                                              0, require_existing=True)
                 checkpoint()
                 if distributed is not None:
                     recorded = distributed["record_terminal"](
@@ -1664,7 +1725,12 @@ def retain_installed_host_scope(
                          "expected_agent_ids": sorted(expected_agent_ids)},
                         local_hybrid_agent_id, sorted(expected_agent_ids),
                         decision["outcome"], decision["journal_sha256"])
-                    released_remote = distributed["release_installed"](confirmation)
+                    # The remote release returns a receipt while keeping its
+                    # session and actual kernel fences until Controller release.
+                    release_remote = distributed.get("release_installed_retained")
+                    if not callable(release_remote):
+                        raise LocalScopeLeaseBlocked("retained_remote_release_unavailable")
+                    released_remote = release_remote(confirmation)
                     if released_remote.get("released_agent_ids") != standalone_ids:
                         raise LocalScopeLeaseBlocked("distributed_terminal_release_incomplete")
                 result = local["release_host"](decision, checkpoint)

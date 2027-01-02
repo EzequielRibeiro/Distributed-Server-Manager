@@ -1281,6 +1281,149 @@ class RecoveryInspectionTest(unittest.TestCase):
         self.assertEqual(reply, observation)
         factory.assert_not_called()
 
+    def test_expired_retention_keeps_all_authenticated_channels_open(self):
+        import socket
+        import threading
+        from contextlib import contextmanager
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        c = self.recovery_coordinator()
+        scope = {**self.scope, "expected_agent_ids": ["hybrid", "remote2", "vps"]}
+        retained = set()
+        lock = threading.Lock()
+        checkpoints = []
+
+        @contextmanager
+        def fence(scope, agent, hybrid):
+            with lock:
+                retained.add(agent)
+            def check():
+                checkpoints.append(agent)
+            try:
+                yield check
+            finally:
+                with lock:
+                    retained.remove(agent)
+
+        with ThreadPoolExecutor(max_workers=2) as pool, patch.object(
+                c, "_retain_expired_standalone_scope", side_effect=fence):
+            @contextmanager
+            def opener(agent):
+                left, right = socket.socketpair()
+                with left, right:
+                    future = pool.submit(c.serve_prepared_agent_session, right.fileno(),
+                                         right.fileno(), local_agent_id=agent)
+                    try:
+                        yield left.fileno(), left.fileno()
+                    finally:
+                        left.shutdown(socket.SHUT_RDWR)
+                        future.result(timeout=5)
+            with c.retain_expired_distributed_agent_sessions(
+                    scope=scope, local_hybrid_agent_id="hybrid",
+                    recovery_binding_sha256="f"*64,
+                    session_openers={agent: lambda a=agent: opener(a)
+                                     for agent in ("remote2", "vps")}) as checkpoint:
+                self.assertEqual(retained, {"remote2", "vps"})
+                checkpoint()
+                self.assertEqual(retained, {"remote2", "vps"})
+            self.assertEqual(retained, set())
+            self.assertGreaterEqual(checkpoints.count("remote2"), 3)
+            self.assertGreaterEqual(checkpoints.count("vps"), 3)
+            with self.assertRaisesRegex(c.HoldPreparationBlocked, "not_retained"):
+                checkpoint()
+
+    def test_expired_terminal_retains_all_agents_and_resumes_partial_release(self):
+        import socket
+        from contextlib import contextmanager
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        c = self.recovery_coordinator()
+        agents = ("remote2", "vps")
+        scope = {**self.scope, "expected_agent_ids": ["hybrid", *agents]}
+        decision = {"outcome": "recovered_rollback", "journal_sha256": "f"*64}
+        history, held = [], set()
+        stages = {agent: 0 for agent in agents}
+        sentinels = c._recovery_expected_sentinels(scope)
+        fail = {"vps": True}
+
+        @contextmanager
+        def fence(scope, agent, hybrid, decision):
+            held.add(agent)
+            def checkpoint():
+                self.assertIn(agent, held)
+            def transition(stage):
+                self.assertEqual(held, set(agents))
+                self.assertTrue(all(value >= stage-1 for value in stages.values()))
+                if stage == 3 and fail.get(agent):
+                    raise c.HoldPreparationBlocked("fixture_interrupted_release")
+                stages[agent] = max(stages[agent], stage)
+                history.append((agent, stage))
+            def state():
+                stage = stages[agent]
+                return {"state": ("sentinels_without_terminal", "terminal_recorded_without_confirmation",
+                                  "archive_matched_sentinels_remaining", "archive_matched_sentinels_absent")[stage],
+                        "sentinels": {name: "missing" if stage == 3 else "matched" for name in sentinels},
+                        "terminal_matched": stage >= 1, "confirmation_matched": stage >= 2,
+                        "archive_matched": stage >= 2}
+            try:
+                yield {"checkpoint": checkpoint, "state": state, "record": lambda: transition(1),
+                       "archive": lambda: transition(2), "release": lambda: transition(3)}
+            finally:
+                held.remove(agent)
+
+        with ThreadPoolExecutor(max_workers=2) as pool, patch.object(
+                c, "_retain_expired_standalone_scope", side_effect=fence):
+            @contextmanager
+            def opener(agent):
+                left, right = socket.socketpair()
+                def serve():
+                    with right:
+                        try:
+                            c.serve_prepared_agent_session(right.fileno(), right.fileno(), local_agent_id=agent)
+                        except (OSError, c.HoldPreparationBlocked):
+                            pass
+                with left:
+                    future = pool.submit(serve)
+                    try:
+                        yield left.fileno(), left.fileno()
+                    finally:
+                        left.shutdown(socket.SHUT_RDWR)
+                        future.result(timeout=5)
+            def session():
+                return c.retain_expired_distributed_agent_sessions(
+                    scope=scope, local_hybrid_agent_id="hybrid",
+                    recovery_binding_sha256=decision["journal_sha256"],
+                    decision=decision,
+                    session_openers={agent: lambda a=agent: opener(a) for agent in agents})
+            with self.assertRaises((OSError, c.HoldPreparationBlocked)):
+                with session() as owner:
+                    owner["finish"]()
+            self.assertEqual(stages, {"remote2": 3, "vps": 2})
+            self.assertEqual(held, set())
+            fail.clear()
+            with session() as owner:
+                result = owner["finish"]()
+                self.assertTrue(all(v["state"] == "archive_matched_sentinels_absent" for v in result.values()))
+                self.assertEqual(held, set(agents))
+            self.assertEqual(held, set())
+            self.assertEqual(stages, {"remote2": 3, "vps": 3})
+            self.assertEqual(history[:5], [("remote2", 1), ("vps", 1),
+                ("remote2", 2), ("vps", 2), ("remote2", 3)])
+
+    def test_expired_retention_refuses_missing_endpoint_or_active_window(self):
+        c = self.recovery_coordinator()
+        with self.assertRaisesRegex(c.HoldPreparationBlocked, "inventory_incomplete"):
+            with c.retain_expired_distributed_agent_sessions(
+                    scope=self.scope, local_hybrid_agent_id="hybrid",
+                    recovery_binding_sha256="f"*64, session_openers={}):
+                self.fail("missing agent admitted")
+        request = {**self.scope, "protocol": c._SESSION_PROTOCOL,
+                   "action": "retain_expired_recovery", "agent_id": "vps",
+                   "challenge": "a"*32, "local_hybrid_agent_id": "hybrid",
+                   "recovery_binding_sha256": "f"*64}
+        with self.assertRaisesRegex(c.HoldPreparationBlocked, "window_invalid"):
+            c._expired_recovery_request(request, "vps", lambda: self.scope["expires_at"] - 1)
+
     def test_remote_inspection_challenge_and_state_must_match(self):
         from unittest.mock import patch
         c, decision, sentinels, records = self.remote_terminal_fixture()
@@ -1945,6 +2088,24 @@ class RecoveryInspectionTest(unittest.TestCase):
         self.assertEqual(result, self.owner._classify_expired_mixed_product(
             self.records, proof, candidate, signed, target, actual, **kw))
         self.assertNotIn("bytes", str(result))
+        # The original operator digest, not a newly computed partial-state digest,
+        # admits resumed execution. A completed prefix must stay restored.
+        reviewed = result["rollback_plan_sha256"]
+        intent = self.owner._review_expired_rollback_intent(result, reviewed, None)
+        resumed = self.owner._classify_expired_mixed_product(self.records, proof, candidate, signed, target,
+            {**signed, names[0]: target[names[0]]}, **kw)
+        self.assertEqual(self.owner._review_expired_rollback_intent(resumed, reviewed, intent), intent)
+        complete = self.owner._classify_expired_mixed_product(self.records, proof, candidate, signed, target, signed, **kw)
+        self.assertEqual(self.owner._review_expired_rollback_intent(complete, reviewed, intent), intent)
+        for current, requested, recorded in (
+                (resumed, resumed["rollback_plan_sha256"], intent),
+                (self.owner._classify_expired_mixed_product(self.records, proof, candidate, signed, target,
+                     {**signed, names[2]: target[names[2]]}, **kw), reviewed, intent),
+                (self.owner._classify_expired_mixed_product(self.records, proof, candidate, signed, target, target, **kw),
+                     reviewed, intent),
+                (complete, reviewed, None)):
+            with self.assertRaises(self.owner.InstalledTransactionBlocked):
+                self.owner._review_expired_rollback_intent(current, requested, recorded)
         for state, inventory in (("all_before", signed), ("all_after", target)):
             self.assertEqual(self.owner._classify_expired_mixed_product(self.records, proof, candidate,
                 signed, target, inventory, **kw)["product_state"], state)
@@ -2045,6 +2206,127 @@ class RecoveryInspectionTest(unittest.TestCase):
                     {"vps": {**matched, "sentinels": {**matched["sentinels"], "no-drain-pending.json": "matched"}}}):
             with self.subTest(obs=obs), self.assertRaises(self.owner.InstalledTransactionBlocked):
                 self.owner._require_archived_remote_completion(obs, self.scope["expected_agent_ids"], "hybrid")
+
+    def test_admission_reservation_stays_held_while_http_request_drains(self):
+        import fcntl, os, time
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        path = ROOT / "update-manager/game-uptime-local-scope-lease.py"
+        loader = SourceFileLoader("admission_handoff_fixture", str(path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        lease = importlib.util.module_from_spec(spec)
+        loader.exec_module(lease)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            admission, http, worker = [root/name for name in ("gate", "http", "worker")]
+            for path in (admission, http, worker):
+                path.touch()
+                path.chmod(0o600)
+            ordered = tuple((path, os.geteuid()) for path in (admission, http, worker))
+            acquired = []
+            old_request = os.open(http, os.O_RDWR)
+            gate = os.open(admission, os.O_RDWR)
+            try:
+                fcntl.flock(old_request, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                # Directly exercise kernel locks on private temporary inodes.
+                with patch.object(lease, "_open_existing_lock", side_effect=lambda path, **kw: os.open(path, os.O_RDWR)):
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        future = pool.submit(lease._acquire_installed_controller_locks, ordered, acquired,
+                                             deadline=time.monotonic()+3)
+                        for _ in range(100):
+                            try:
+                                fcntl.flock(gate, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                                fcntl.flock(gate, fcntl.LOCK_UN)
+                            except BlockingIOError:
+                                break
+                            time.sleep(0.01)
+                        else:
+                            self.fail("HTTP gate never retained")
+                        for _ in range(4):
+                            with self.assertRaises(BlockingIOError):
+                                fcntl.flock(gate, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                            self.assertFalse(future.done())
+                            time.sleep(0.06)
+                        fcntl.flock(old_request, fcntl.LOCK_UN)
+                        future.result(timeout=3)
+                        self.assertEqual([os.fstat(fd).st_ino for fd in acquired],
+                                         [path.stat().st_ino for path, _ in ordered])
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(gate, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            finally:
+                for fd in acquired:
+                    os.close(fd)
+                os.close(old_request)
+                os.close(gate)
+
+    def test_active_terminal_handoff_retains_fresh_agent_sessions_until_controller_release(self):
+        import socket
+        from contextlib import contextmanager
+        from concurrent.futures import ThreadPoolExecutor
+        c = self.recovery_coordinator()
+        agents = ("remote2", "vps")
+        scope = {**self.scope, "expected_agent_ids": ["hybrid", *agents]}
+        now = lambda: scope["issued_at"] + 1
+        states, held = {}, set()
+
+        @contextmanager
+        def factory(local_agent_id, recover_existing, **bound):
+            agent = local_agent_id
+            self.assertFalse(recover_existing)
+            held.add(agent)
+            states[agent] = "prepared"
+            ack = {"kind": "DSM928AgentQuiescenceAck", "schema_version": 1, **bound,
+                   "agent_id": agent, "cooperating_local_lock_families_retained": 2,
+                   "persistent_hold_prepared": True, "managed_systemd_work_quiescent": True,
+                   "managed_cron_inventory_clear": True, "live_no_drain_authorized": False}
+            ack = {**ack, "sha256": hashlib.sha256(c._recovery_bytes(ack)).hexdigest()}
+            def record(outcome, journal_sha256):
+                states[agent] = "terminal"
+                return {"outcome": outcome, "journal_sha256": journal_sha256}
+            def release(confirmation):
+                self.assertEqual(held, set(agents))
+                self.assertTrue(all(state in ("terminal", "released") for state in states.values()))
+                states[agent] = "released"
+                return {"installed_hold_released": True, "live_no_drain_authorized": False}
+            def checkpoint():
+                self.assertNotEqual(states[agent], "released")
+            def checkpoint_released():
+                self.assertEqual(states[agent], "released")
+                self.assertIn(agent, held)
+            try:
+                yield {**bound, "agent_id": agent, "persistent_journal_prepared": True,
+                       "recovery_scope_only": False, "cooperating_local_lock_families_retained": 2,
+                       "live_no_drain_authorized": False, "quiescence_ack": ack,
+                       "checkpoint": checkpoint, "checkpoint_released": checkpoint_released,
+                       "record_terminal": record, "release_installed": release}
+            finally:
+                held.remove(agent)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            @contextmanager
+            def opener(agent):
+                left, right = socket.socketpair()
+                with left, right:
+                    future = pool.submit(c.serve_prepared_agent_session, right.fileno(), right.fileno(),
+                        local_agent_id=agent, scope_factory=factory, now=now,
+                        state_inspector=lambda *_args, **_kw: "absent")
+                    try:
+                        yield left.fileno(), left.fileno()
+                    finally:
+                        left.shutdown(socket.SHUT_RDWR)
+                        future.result(timeout=5)
+            with c.retain_distributed_agent_sessions(**scope, local_hybrid_agent_id="hybrid",
+                    session_openers={agent: lambda a=agent: opener(a) for agent in agents},
+                    now=now) as owner:
+                decision = {"outcome": "verified", "journal_sha256": "f"*64}
+                owner["record_terminal"](**decision)
+                confirmation = c._installed_confirmation(scope, "hybrid", scope["expected_agent_ids"], **decision)
+                result = owner["release_installed_retained"](confirmation)
+                self.assertEqual(result["released_agent_ids"], list(agents))
+                owner["checkpoint"]()
+                self.assertEqual(held, set(agents))
+                self.assertEqual(set(states.values()), {"released"})
+            self.assertEqual(held, set())
 
     def test_archived_controller_lock_contention_releases_acquired_controller_locks(self):
         import fcntl, os, sys

@@ -120,6 +120,51 @@ class RealUpdateFunctionsFixtureTest(unittest.TestCase):
         self.assertEqual({p: p.stat().st_ino for p in protected}, inodes)
         self.assertEqual(self.world.read_bytes(), b"saved-world-private-test")
 
+    def test_expired_rollback_only_engine_resumes_after_checkpoint_failure(self):
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader("dsm928_expired_rollback_engine_test",
+            str(ROOT / "update-manager/game-uptime-file-transaction.py"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        paths = ["version", "dashboard/web/presentation.js"]
+        def make(checkpoint):
+            return module.FileTransaction(self.workspace, self.original,
+                self.workspace/"new-payload", transaction_id="a"*32,
+                release_sha256="b"*64, checkpoint=checkpoint)
+        initial = make(lambda: None)
+        initial.prepare(paths)
+        initial.apply()
+        digest = initial.journal_digest()
+        def lose_fence():
+            if (self.original/"version").read_text() == "2.0.998-fixture":
+                raise RuntimeError("fixture remote fence lost")
+        interrupted = make(lose_fence)
+        # Exercise rollback-only transition checks on disposable files.
+        # The production constructor's root-only admission is not simulated.
+        interrupted._expired_rollback_journal = digest
+        interrupted._expired_rollback_order = tuple(paths)
+        with self.assertRaisesRegex(module.FileTransactionBlocked, "rollback_only"):
+            interrupted.apply()
+        with self.assertRaisesRegex(module.FileTransactionBlocked, "rollback_only"):
+            interrupted.prepare(paths)
+        with self.assertRaisesRegex(RuntimeError, "fixture remote fence lost"):
+            interrupted.rollback()
+        self.assertEqual((self.original/"version").read_text(), "2.0.998-fixture")
+        self.assertEqual((self.original/paths[1]).read_text(), "from-2.0.999-fixture")
+        resumed = make(lambda: None)
+        resumed._expired_rollback_journal = digest
+        resumed._expired_rollback_order = tuple(paths)
+        with self.assertRaisesRegex(module.FileTransactionBlocked, "reviewed_order_changed"):
+            resumed.rollback()
+        resumed._expired_rollback_order = (paths[1],)
+        resumed.rollback()
+        resumed.verify_terminal("recovered_rollback")
+        self.assertEqual((self.original/paths[1]).read_text(), "from-2.0.998-fixture")
+        self.assertEqual(self.world.read_bytes(), b"saved-world-private-test")
+        self.assertEqual(initial.journal_digest(), digest)
+
     def test_actual_rollback_reports_reload_and_partial_restart_failures(self):
         scenarios = {
             "rollback_reload_failure": ("CRITICAL: rollback systemd reload failed", None),
