@@ -1730,6 +1730,97 @@ class RecoveryInspectionTest(unittest.TestCase):
             with self.assertRaises(self.owner.InstalledTransactionBlocked):
                 self.owner._validate_admission_evidence(value, self.tx)
 
+    def expired_admission_fixture(self):
+        self.prepared()
+        self.records["report"] = None
+        self.put("admission", {**self.admission, "schema_version": 2, "baseline_sha256": "d"*64})
+        self.records["quiescence_receipts"] = {"hybrid": self.receipt("hybrid"), "vps": self.receipt("vps")}
+        self.put("daemon", {"kind": "DSM928InstalledDaemonInventoryWitness", "schema_version": 1,
+                            **self.scope, "local_hybrid_agent_id": "hybrid", "controller_uid": 1000,
+                            "inventory_sha256": "c"*64, "live_no_drain_authorized": False})
+        self.records.update(product_present=False, restart_evidence_present=False)
+        return self.records["admission"][1]
+
+    def test_expired_admission_abort_records_local_terminal_only_even_after_reboot(self):
+        admission = self.expired_admission_fixture()
+        original = self.copy(self.records)
+        for changed_boot in (False, True):
+            self.records = self.copy(original)
+            boot = self.boot
+            if changed_boot:
+                boot = "22222222-2222-2222-2222-222222222222"
+                self.records["hold"] = None
+            before = self.copy(self.records)
+            result = self.owner._record_expired_admission_abort(self.tx, admission,
+                read=lambda: self.copy(self.records), persist=lambda payload: self.put("report", payload),
+                checkpoint=lambda: None, remote_check=lambda: None, now=lambda: 2000, boot_id=boot)
+            report, digest = self.records["report"]
+            self.assertEqual(report["status"], "recovered_rollback")
+            self.assertEqual(report["recovery_mode"], "admission_only")
+            self.assertEqual(report["product_file_journal_sha256"], admission)
+            self.assertEqual(result["report_sha256"], digest)
+            self.assertEqual({**self.records, "report": None}, before)
+            for key in ("product_mutation_started", "product_changed", "hold_release_performed",
+                        "remote_terminal_written", "lease_renewed", "original_game_uptime_verified",
+                        "global_release_verified", "live_no_drain_authorized"):
+                self.assertFalse(result[key])
+            self.assertEqual(self.owner._classify_recovery_evidence(self.tx, self.records, now=2000,
+                boot_id=boot)["phase"], "terminal_journal_recorded")
+
+    def test_expired_admission_abort_rejects_ambiguous_evidence_without_persisting(self):
+        from unittest.mock import Mock
+        admission = self.expired_admission_fixture()
+        original = self.copy(self.records)
+        for case in ("legacy", "wrong-digest", "unexpired", "missing-hold", "reboot-with-hold",
+                     "missing-pending", "missing-ack", "missing-prepared", "missing-daemon",
+                     "product", "restart", "apply", "report", "remote", "drift"):
+            self.records = self.copy(original)
+            digest, now, boot = admission, 2000, self.boot
+            if case == "legacy":
+                self.put("admission", self.admission)
+                digest = self.records["admission"][1]
+            elif case == "wrong-digest":
+                digest = "f"*64
+            elif case == "unexpired":
+                now = 1500
+            elif case == "reboot-with-hold":
+                boot = "22222222-2222-2222-2222-222222222222"
+            elif case == "missing-ack":
+                self.records["quiescence_receipts"]["vps"] = None
+            elif case.startswith("missing-"):
+                self.records[case[8:]] = None
+            elif case == "product":
+                self.records["product_present"] = True
+            elif case == "restart":
+                self.records["restart_evidence_present"] = True
+            elif case == "apply":
+                self.put("apply", {**self.phase, "phase": "apply_started"})
+            elif case == "report":
+                self.put("report", self.report)
+            def remote():
+                if case == "remote":
+                    raise self.owner.InstalledTransactionBlocked("remote unavailable")
+                if case == "drift":
+                    self.records["product_present"] = True
+            persist = Mock()
+            with self.subTest(case=case), self.assertRaises(self.owner.InstalledTransactionBlocked):
+                self.owner._record_expired_admission_abort(self.tx, digest, read=lambda: self.copy(self.records),
+                    persist=persist, checkpoint=lambda: None, remote_check=remote, now=lambda: now, boot_id=boot)
+            persist.assert_not_called()
+
+    def test_expired_admission_abort_requires_all_remote_original_sentinels_and_no_terminal(self):
+        sentinels = {name: "matched" for name in ("no-drain-maintenance.json", "no-drain-pending.json",
+                                                 "no-drain-release-binding.json", "no-drain-agent-inventory.json")}
+        item = {"state": "sentinels_without_terminal", "sentinels": sentinels,
+                "terminal_matched": False, "confirmation_matched": False, "archive_matched": False}
+        self.owner._require_remote_admission_pending({"vps": item}, ["hybrid", "vps"], "hybrid")
+        for observations in ({}, {"vps": {"state": "blocked_or_unreachable"}},
+                             {"vps": {**item, "terminal_matched": True}},
+                             {"vps": {**item, "sentinels": {**sentinels, "no-drain-maintenance.json": "missing"}}},
+                             {"vps": item, "extra": item}):
+            with self.assertRaises(self.owner.InstalledTransactionBlocked):
+                self.owner._require_remote_admission_pending(observations, ["hybrid", "vps"], "hybrid")
+
     def test_controller_archived_release_retries_each_interrupted_step(self):
         digest = self.archived_controller_fixture()
         historical = {key: self.copy(value) for key, value in self.records.items()

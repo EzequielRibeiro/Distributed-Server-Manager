@@ -373,7 +373,7 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
     def remaining(self):
         return [name for name in self.c._ARCHIVED_RELEASE_ORDER if self.path(self.sentinel_paths[name]).exists()]
 
-    def invoke(self, *, crash_after=None, close_fd=None, remote_lost=False, signature_bad=False, protocol_channels=None, archive_only=False, reboot_archive=False, baseline_digest=None):
+    def invoke(self, *, crash_after=None, close_fd=None, remote_lost=False, signature_bad=False, protocol_channels=None, archive_only=False, reboot_archive=False, baseline_digest=None, admission_abort=False):
         from contextlib import nullcontext, contextmanager
         import time
         from types import SimpleNamespace
@@ -423,11 +423,15 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
                 observation = {"state": "archive_matched_sentinels_absent",
                                "sentinels": {name: "missing" for name in self.sentinels},
                                "terminal_matched": True, "confirmation_matched": True, "archive_matched": True}
+                if admission_abort:
+                    observation = {"state": "sentinels_without_terminal",
+                        "sentinels": {name: "matched" for name in self.sentinels},
+                        "terminal_matched": False, "confirmation_matched": False, "archive_matched": False}
                 remote_calls = 0
                 def remote(**kw):
                     nonlocal remote_calls
                     remote_calls += 1
-                    if remote_lost and remote_calls == (1 if archive_only else 2):
+                    if remote_lost and remote_calls == (1 if archive_only or admission_abort else 2):
                         return {a: {"state": "blocked_or_unreachable"} for a in self.scope["expected_agent_ids"][1:]}
                     return {a: observation for a in self.scope["expected_agent_ids"][1:]}
                 if protocol_channels is None:
@@ -462,9 +466,12 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
                         if calls == crash_after:
                             os._exit(97)
                     os.fsync = interrupt
-                result = self.owner.finalize_archived_controller_recovery(
-                    self.tx, self.decision["journal_sha256"] if archive_only else self.digest,
-                    archive_only=archive_only, reboot_archive=reboot_archive)
+                if admission_abort:
+                    result = self.owner.record_expired_admission_abort(self.tx, self.digest)
+                else:
+                    result = self.owner.finalize_archived_controller_recovery(
+                        self.tx, self.decision["journal_sha256"] if archive_only else self.digest,
+                        archive_only=archive_only, reboot_archive=reboot_archive)
                 os.write(writer, json.dumps(result).encode())
                 os._exit(0)
             except (OSError, RuntimeError, ValueError) as exc:
@@ -592,6 +599,54 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
         self.assertEqual(code, 0, result)
         self.assertEqual(self.remaining(), [])
         self.assert_preserved()
+
+    def test_expired_admission_abort_records_report_and_retains_every_persistent_sentinel(self):
+        archive = self.path(self.state + "/released-" + self.tx + ".json")
+        archive.unlink()
+        self.path(self.sentinel_paths["no-drain-maintenance.json"]).unlink()
+        workspace = self.state + "/transaction-" + self.tx
+        admission = workspace + "/admission.json"
+        product = self.path(workspace + "/dsm928-product-files.json")
+        report = self.path(workspace + "/game-uptime-transaction.json")
+        apply = self.path(self.state + "/distributed-apply-started-" + self.tx + ".json")
+        product_bytes = product.read_bytes()
+        for path in (product, report, apply):
+            path.unlink()
+        previous = "d"*64
+        value = json.loads(self.path(admission).read_bytes())
+        value.update(schema_version=2, baseline_sha256=previous)
+        self.write(admission, value, 0o600)
+        self.digest = hashlib.sha256(self.c._recovery_bytes(value)).hexdigest()
+        original = self.immutable_controller()
+        sentinels = {name: self.path(path).read_bytes() for name, path in self.sentinel_paths.items()
+                     if self.path(path).exists()}
+        for kw in ({"remote_lost": True}, {"signature_bad": True}):
+            code, result = self.invoke(admission_abort=True, baseline_digest=previous, **kw)
+            self.assertEqual(code, 2, result)
+            self.assertFalse(report.exists())
+        product.write_bytes(product_bytes)
+        product.chmod(0o600)
+        code, result = self.invoke(admission_abort=True, baseline_digest=previous)
+        self.assertEqual(code, 2, result)
+        self.assertFalse(report.exists())
+        product.unlink()
+        code, result = self.invoke(admission_abort=True, baseline_digest=previous)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["status"], "expired_admission_abort_recorded")
+        self.assertFalse(result["hold_release_performed"])
+        self.assertFalse(result["remote_terminal_written"])
+        value = json.loads(report.read_bytes())
+        self.assertEqual(value["recovery_mode"], "admission_only")
+        self.assertEqual(value["product_file_journal_sha256"], self.digest)
+        self.assertEqual({name: self.path(path).read_bytes() for name, path in self.sentinel_paths.items()
+                          if self.path(path).exists()}, sentinels)
+        actual = self.immutable_controller()
+        self.assertEqual(actual.pop(str(report.relative_to(self.root))), self.c._recovery_bytes(value))
+        self.assertEqual(actual, original)
+        self.assertFalse(archive.exists())
+        code, result = self.invoke(admission_abort=True, baseline_digest=previous)
+        self.assertEqual(code, 2, result)  # no overwrite or repeat
+        self.assertEqual(report.read_bytes(), self.c._recovery_bytes(value))
 
     def test_controller_all_fourteen_locks_contended_independently(self):
         self.assertEqual(len(self.lock_paths), 14)
