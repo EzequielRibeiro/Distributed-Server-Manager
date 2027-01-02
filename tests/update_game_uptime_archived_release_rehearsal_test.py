@@ -373,7 +373,7 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
     def remaining(self):
         return [name for name in self.c._ARCHIVED_RELEASE_ORDER if self.path(self.sentinel_paths[name]).exists()]
 
-    def invoke(self, *, crash_after=None, close_fd=None, remote_lost=False, signature_bad=False, protocol_channels=None, archive_only=False, reboot_archive=False, baseline_digest=None, admission_abort=False, restored_product=False):
+    def invoke(self, *, crash_after=None, close_fd=None, remote_lost=False, signature_bad=False, protocol_channels=None, archive_only=False, reboot_archive=False, baseline_digest=None, admission_abort=False, restored_product=False, inspect_mixed=False):
         from contextlib import nullcontext, contextmanager
         import time
         from types import SimpleNamespace
@@ -417,7 +417,8 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
                 self.c._installed_game_snapshot = lambda: {"boot_id": self.boot, "units": []}
                 proof = {"artifact_origin_verified": not signature_bad, "target_tree_bound_to_signed_tar": True,
                          "verified_archive_sha256": baseline_digest or self.scope["release_sha256"]}
-                review = SimpleNamespace(verify_installed_baseline=lambda: proof)
+                review = SimpleNamespace(verify_installed_baseline=lambda: proof,
+                    verify_reviewed_artifact=lambda _: {**proof, "verified_archive_sha256": self.scope["release_sha256"]})
                 self.owner._load = lambda name: {"game-uptime-local-scope-lease.py": self.lease,
                     "game-uptime-operational-release-review.py": review, "game-uptime-plan.py": self.plan}[name]
                 observation = {"state": "archive_matched_sentinels_absent",
@@ -468,7 +469,7 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
                     os.fsync = interrupt
                 if admission_abort or restored_product:
                     result = self.owner.record_expired_admission_abort(self.tx, self.digest,
-                                                                        restored_product=restored_product)
+                                                                        restored_product=restored_product, inspect_mixed=inspect_mixed)
                 else:
                     result = self.owner.finalize_archived_controller_recovery(
                         self.tx, self.decision["journal_sha256"] if archive_only else self.digest,
@@ -700,6 +701,60 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
         self.assertEqual({name: self.path(path).read_bytes() for name, path in self.sentinel_paths.items()
                           if self.path(path).exists()}, sentinels)
         self.assertFalse(archive.exists())
+
+    def test_mixed_product_plan_reads_exact_signed_states_without_mutating_any_evidence(self):
+        import base64
+        if self.mapped:
+            self.skipTest("requires real distinct product UID for file metadata")
+        self.path(self.state + "/released-" + self.tx + ".json").unlink()
+        self.path(self.sentinel_paths["no-drain-maintenance.json"]).unlink()
+        workspace = self.state + "/transaction-" + self.tx
+        admission, product, report = (workspace + "/" + name for name in
+            ("admission.json", "dsm928-product-files.json", "game-uptime-transaction.json"))
+        previous = "d"*64
+        names = ["release-manifest.json", "version"]
+        body = json.loads(self.path(admission).read_bytes())
+        body.update(schema_version=2, baseline_sha256=previous, planned_paths=names)
+        self.write(admission, body, 0o600)
+        target = self.path(self.state + "/reviewed-release/payload")
+        target.mkdir(parents=True)
+        entries = []
+        for name in names:
+            path = self.path("/opt/dsm/" + name)
+            os.chown(path, self.uid, self.uid)
+            before = path.read_bytes()
+            after = ("updated-" + name + "\n").encode()
+            (target / name).write_bytes(after)
+            (target / name).chmod(0o644)
+            if name == "version":
+                path.write_bytes(after)
+            def snapshot(raw):
+                return {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": base64.b64encode(raw).decode(),
+                        "mode": 0o644, "uid": self.uid, "gid": self.uid}
+            entries.append({"path": name, "before": snapshot(before), "after": snapshot(after)})
+        journal = json.loads(self.path(product).read_bytes())
+        journal["entries"] = entries
+        self.write(product, journal, 0o600)
+        prepared = json.loads(self.path(report).read_bytes())
+        prepared.update(status="prepared", product_file_journal_sha256=hashlib.sha256(self.c._recovery_bytes(journal)).hexdigest())
+        self.write(report, prepared, 0o600)
+        self.digest = hashlib.sha256(self.c._recovery_bytes(prepared)).hexdigest()
+        self.immutable = self.immutable_controller()
+        before = {name: self.path(path).read_bytes() for name, path in self.sentinel_paths.items()
+                  if self.path(path).exists()}
+        code, result = self.invoke(restored_product=True, inspect_mixed=True, baseline_digest=previous)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["status"], "mixed_product_rollback_plan_only")
+        self.assertEqual(result["product_state"], "mixed")
+        self.assertEqual(result["rollback_order"], ["version"])
+        self.assertFalse(result["rollback_authorized"])
+        self.assertFalse(result["current_remote_fences_retained"])
+        self.assert_preserved()
+        self.assertEqual({name: self.path(path).read_bytes() for name, path in self.sentinel_paths.items()
+                          if self.path(path).exists()}, before)
+        self.path("/opt/dsm/version").write_bytes(b"unknown state")
+        code, result = self.invoke(restored_product=True, inspect_mixed=True, baseline_digest=previous)
+        self.assertEqual(code, 2, result)
 
     def test_controller_all_fourteen_locks_contended_independently(self):
         self.assertEqual(len(self.lock_paths), 14)

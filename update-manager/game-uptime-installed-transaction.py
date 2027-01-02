@@ -1619,9 +1619,84 @@ def _record_expired_restored_product(tx, prepared_sha256, *, read, persist_witne
             "global_release_verified": False, "live_no_drain_authorized": False}
 
 
-def record_expired_admission_abort(tx, admission_sha256, *, restored_product=False):
-    """Root-only local terminal record after expiry; no new remote decision or fence."""
+def _classify_expired_mixed_product(records, baseline_proof, target_proof, signed, target, actual,
+                                    *, metadata, reconcile):
+    """Authenticate both immutable states and the exact reverse plan; never write files."""
+    manifest, admission_sha = records["admission"]
+    product, journal_sha = records["product"]
+    if (baseline_proof.get("artifact_origin_verified") is not True
+            or baseline_proof.get("target_tree_bound_to_signed_tar") is not True
+            or baseline_proof.get("verified_archive_sha256") != manifest["baseline_sha256"]
+            or target_proof.get("artifact_origin_verified") is not True
+            or target_proof.get("target_tree_bound_to_signed_tar") is not True
+            or target_proof.get("verified_archive_sha256") != manifest["scope"]["release_sha256"]
+            or _inspect_product_journal_binding(records, records["product"]) != "report_digest_matched"):
+        raise InstalledTransactionBlocked("mixed_product_signed_sources_unverified")
+    entries = product["entries"]
+    paths = [entry["path"] for entry in entries]
+    if paths != sorted(paths, key=lambda name: (name in ("version", "release-manifest.json"), name)):
+        raise InstalledTransactionBlocked("mixed_product_journal_order_mismatch")
+    _validate_static_plan({"operational_release_review": target_proof, "release_impact": {
+        "fixed_file_transaction_plan": {"status": "compatible_file_plan_only",
+            "bootstrap_installation_required": False, "blockers": [], "changed_paths": paths,
+            "file_count": len(paths)}}})
+    projected = dict(actual)
+    states = {}
+    for entry in entries:
+        name = entry["path"]
+        pair = {}
+        if any(not re.fullmatch(r"[A-Za-z0-9_.+-]+", part) or part in (".", "..")
+               for part in name.split("/")):
+            raise InstalledTransactionBlocked("mixed_product_path_unverified")
+        for direction, inventory in (("before", signed), ("after", target)):
+            item = entry[direction]
+            if (type(item) is not dict or set(item) != {"sha256", "bytes", "mode", "uid", "gid"}
+                    or type(item["mode"]) is not int or not 0 <= item["mode"] <= 0o777 or item["mode"] & 0o7133
+                    or type(item["sha256"]) is not str or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])
+                    or type(item["bytes"]) is not str or any(type(item[k]) is not int for k in ("uid", "gid"))
+                    or [item["uid"], item["gid"]] != manifest["product_identity"]):
+                raise InstalledTransactionBlocked("mixed_product_journal_entry_invalid")
+            raw = base64.b64decode(item["bytes"], validate=True)
+            pair[direction] = (item["mode"], item["sha256"])
+            if (len(raw) > 4 * 1024 * 1024 or hashlib.sha256(raw).hexdigest() != item["sha256"]
+                    or base64.b64encode(raw).decode("ascii") != item["bytes"]
+                    or inventory.get(name) != pair[direction]):
+                raise InstalledTransactionBlocked("mixed_product_journal_signed_state_mismatch")
+        if (pair["before"] == pair["after"] or pair["before"][0] != pair["after"][0]
+                or metadata(name) != (pair["before"][0], *manifest["product_identity"])):
+            raise InstalledTransactionBlocked("mixed_product_metadata_or_mode_mismatch")
+        found = actual.get(name)
+        if found == pair["before"]:
+            states[name] = "before"
+        elif found == pair["after"]:
+            states[name] = "after"
+        else:
+            raise InstalledTransactionBlocked("mixed_product_unknown_installed_state")
+        projected[name] = pair["before"]
+    # Normalize only the hypothetical original view, NOT the installed tree.
+    # Every unplanned path still has its actual observed value.
+    normalized = reconcile(projected, signed, target)
+    changed = {name for name in projected.keys() | normalized.keys()
+               if projected.get(name) != normalized.get(name)}
+    if changed != set(paths):
+        raise InstalledTransactionBlocked("mixed_product_exact_plan_mismatch")
+    reverse = [name for name in reversed(paths) if states[name] == "after"]
+    kind = "all_before" if not reverse else "all_after" if len(reverse) == len(paths) else "mixed"
+    result = {"transaction_id": manifest["scope"]["transaction_id"], "admission_sha256": admission_sha,
+              "prepared_report_sha256": records["report"][1], "product_journal_sha256": journal_sha,
+              "baseline_sha256": manifest["baseline_sha256"], "target_sha256": manifest["scope"]["release_sha256"],
+              "product_state": kind, "file_states": states, "rollback_order": reverse}
+    digest = hashlib.sha256((json.dumps(result, sort_keys=True, separators=(",", ":")) + "\n").encode()).hexdigest()
+    return {**result, "rollback_plan_sha256": digest}
+
+
+def record_expired_admission_abort(tx, admission_sha256, *, restored_product=False, inspect_mixed=False):
+    """Root-only local terminal record or mixed-state inspection; no new remote decision or fence."""
+    if inspect_mixed and not restored_product:
+        raise InstalledTransactionBlocked("mixed_product_inspection_scope_required")
     _require_trusted_snapshot_code()
+    if inspect_mixed:
+        _require_trusted_snapshot(TARGET)
     paths, read_all, read_boot = _recovery_readers(tx)
     def present(path):
         try:
@@ -1646,6 +1721,8 @@ def record_expired_admission_abort(tx, admission_sha256, *, restored_product=Fal
     boot, initial = read_boot(), read()
     reviewer = _review_expired_restored_product if restored_product else _review_expired_admission_abort
     reviewer(tx, admission_sha256, initial, now=int(time.time()), boot_id=boot)
+    if inspect_mixed and initial["prior_report_witness"] is not None:
+        raise InstalledTransactionBlocked("mixed_product_existing_restored_witness")
     manifest = initial["admission"][0]
     scope, hybrid, uid = manifest["scope"], manifest["local_hybrid_agent_id"], manifest["product_identity"][0]
     with _installed_runtime_imports():
@@ -1667,6 +1744,15 @@ def record_expired_admission_abort(tx, admission_sha256, *, restored_product=Fal
                     raise InstalledTransactionBlocked("expired_admission_abort_original_baseline_unverified")
                 signed = plan._inventory(baseline / "payload")
                 overrides = plan._reviewed_local_overlays(baseline)
+                if inspect_mixed:
+                    target_proof = review.verify_reviewed_artifact(TARGET)
+                    target = plan._inventory(TARGET)
+                    actual = plan._inventory(INSTALLED, signed_paths=set(signed) | set(target))
+                    mixed = _classify_expired_mixed_product(initial, proof, target_proof, signed, target, actual,
+                        metadata=_restored_product_metadata,
+                        reconcile=lambda projected, old, new: plan._reconcile_signed_baseline(
+                            INSTALLED, projected, old, new, overrides)[0])
+                    return proof, signed, overrides, target_proof, target, mixed
                 actual = plan._inventory(INSTALLED, signed_paths=set(signed))
                 plan._reconcile_signed_baseline(INSTALLED, actual, signed, signed, overrides)
                 if restored_product:
@@ -1698,6 +1784,16 @@ def record_expired_admission_abort(tx, admission_sha256, *, restored_product=Fal
             def persist(report):
                 _trusted(paths["report"][0].parent, directory=True)
                 _write_once(paths["report"][0], report, 0, max_bytes=65536)
+            if inspect_mixed:
+                checkpoint()
+                remote_check()
+                checkpoint()
+                if read() != initial:
+                    raise InstalledTransactionBlocked("mixed_product_evidence_changed")
+                return {**proof[-1], "status": "mixed_product_rollback_plan_only",
+                    "current_remote_fences_retained": False, "rollback_authorized": False,
+                    "product_changed": False, "hold_release_performed": False, "lease_renewed": False,
+                    "live_no_drain_authorized": False}
             if restored_product:
                 def persist_witness(payload):
                     _persist_terminal_receipt(witness_path, payload, 0)
@@ -2097,6 +2193,8 @@ def main():
             result = record_expired_admission_abort(sys.argv[2], sys.argv[3])
         elif len(sys.argv) == 4 and sys.argv[1] == "--record-expired-restored-product":
             result = record_expired_admission_abort(sys.argv[2], sys.argv[3], restored_product=True)
+        elif len(sys.argv) == 4 and sys.argv[1] == "--inspect-expired-mixed-product":
+            result = record_expired_admission_abort(sys.argv[2], sys.argv[3], restored_product=True, inspect_mixed=True)
         elif len(sys.argv) == 3 and sys.argv[1] == "--recover":
             result = recover(sys.argv[2])
         elif sys.argv[1:] == ["--provision-operational-inputs"]:
