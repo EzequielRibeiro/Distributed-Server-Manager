@@ -1,0 +1,94 @@
+name: Interactive File Exchange Chromium E2E
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/interactive-file-browser-e2e.yml'
+      - 'tests/instance_file_browser_fixture.py'
+      - 'tests/instance_file_real_browser_e2e.cjs'
+      - 'dashboard/**'
+      - 'database/instance_file*'
+      - 'agents/common/instance_file_interactive*'
+      - 'agents/linux/runtime/instance_files_client.py'
+
+permissions:
+  contents: read
+
+jobs:
+  chromium-isolated:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: capivara_1233_test
+          POSTGRES_PASSWORD: capivara1233_fixture_only
+          POSTGRES_DB: capivara_1233_browser_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U capivara_1233_test -d capivara_1233_browser_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    env:
+      CAPIVARA_ALLOW_ISOLATED_DB_TEST: '1'
+      CAPIVARA_RUN_1233_BROWSER_E2E: '1'
+      DSM_DATABASE_DRIVER: postgresql
+      DSM_DATABASE_HOST: 127.0.0.1
+      DSM_DATABASE_PORT: '5432'
+      DSM_DATABASE_NAME: capivara_1233_browser_test
+      DSM_DATABASE_USER: capivara_1233_test
+      DSM_DATABASE_TLS: disable
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install isolated test dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(id -u)" != 0
+          test ! -e /opt/dsm
+          python3 -m venv "$RUNNER_TEMP/1233-venv"
+          "$RUNNER_TEMP/1233-venv/bin/python" -m pip install 'psycopg[binary]>=3.1,<4'
+          npm install --no-save --ignore-scripts --no-package-lock playwright@1.56.1
+          npx --no-install playwright install --with-deps chromium
+          python3 -m py_compile tests/instance_file_browser_fixture.py
+          node --check tests/instance_file_real_browser_e2e.cjs
+      - name: Test customer file DOM and authenticated Agent exchange
+        shell: bash
+        run: |
+          set -euo pipefail
+          LAB=$(mktemp -d /tmp/dsm-1233-browser.XXXXXX)
+          git archive HEAD | tar -xf - -C "$LAB"
+          export DSM_ROOT="$LAB"
+          export DSM_DATABASE_PASSWORD_FILE="$LAB/fixture-password"
+          export DSM_1233_BROWSER_READY_FILE="$LAB/ready.json"
+          (umask 077; printf '%s\n' capivara1233_fixture_only > "$DSM_DATABASE_PASSWORD_FILE")
+          "$RUNNER_TEMP/1233-venv/bin/python" -u "$LAB/tests/instance_file_browser_fixture.py" \
+            "$DSM_1233_BROWSER_READY_FILE" > "$LAB/fixture.log" 2>&1 &
+          FIXTURE_PID=$!
+          cleanup() {
+            kill "$FIXTURE_PID" 2>/dev/null || true
+            wait "$FIXTURE_PID" 2>/dev/null || true
+            if test -f "$LAB/fixture.log"; then tail -n 100 "$LAB/fixture.log"; fi
+            if test -f "$LAB/controller-1233.log"; then tail -n 100 "$LAB/controller-1233.log"; fi
+            case "$LAB" in /tmp/dsm-1233-browser.*) rm -rf -- "$LAB";; esac
+          }
+          trap cleanup EXIT
+          for i in $(seq 1 120); do
+            test -s "$DSM_1233_BROWSER_READY_FILE" && break
+            kill -0 "$FIXTURE_PID" || exit 1
+            sleep 0.5
+          done
+          test -s "$DSM_1233_BROWSER_READY_FILE"
+          node tests/instance_file_real_browser_e2e.cjs
+          grep -q DSM1233_BROWSER_FIXTURE_READY "$LAB/fixture.log"
