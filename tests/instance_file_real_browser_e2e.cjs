@@ -40,7 +40,16 @@ async function main() {
       if (measure) times.push(performance.now() - start);
       assert.equal(await page.locator('#file-body tr').count(), 100);
     }
+    const usage = page.waitForResponse(r => r.url().endsWith(prefix + '/files') &&
+      r.request().method() === 'POST' && r.request().postDataJSON().action === 'usage');
     await navigate(page.locator('button[data-view="files"]'), '1–100 de 100', 'small-000.log');
+    assert.equal((await usage).status(), 202);
+    fs.writeFileSync(info.usage_gate, 'one ordinary usage only');
+    await page.waitForFunction(() => {
+      const value = document.getElementById('files-storage-label')?.textContent;
+      return value && !value.includes('Calculando') && value.includes('/');
+    }, null, {timeout: 10000});
+    assert.equal(JSON.parse(fs.readFileSync(info.evidence, 'utf8')).fallback_usage, 1);
     for (let i = 0; i < 20; i++) {
       await navigate(page.locator('#file-refresh'), '1–100 de 100', 'small-000.log', true);
     }
@@ -56,10 +65,10 @@ async function main() {
     console.log('DSM1233_CHROMIUM_FILE_METRICS', JSON.stringify({n: times.length, p50_ms: p50, p95_ms: p95}));
     assert.ok(p95 < 2000, 'healthy local 100-entry p95 must be under 2s');
     const evidence = JSON.parse(fs.readFileSync(info.evidence, 'utf8'));
+    console.log('DSM1233_TRANSPORT_EVIDENCE', JSON.stringify(evidence));
     assert.equal(evidence.fast_list, 23);
     assert.equal(evidence.fast_read_text, 1);
     assert.equal(evidence.fallback_read, 0);
-    console.log('DSM1233_TRANSPORT_EVIDENCE', JSON.stringify(evidence));
     const anonymous = await browser.newContext({ignoreHTTPSErrors: true});
     const denied = await anonymous.request.get(info.base_url + prefix + '?instance_id=' + encodeURIComponent(info.instance_id),
       {headers: {'X-Capivara-Auth-Area': 'customer'}, maxRedirects: 0});

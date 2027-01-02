@@ -111,6 +111,7 @@ def main():
             repo = InstanceFileRepository(backend)
             metrics = {"fast_list": 0, "fast_read_text": 0, "fallback_read": 0, "fallback_usage": 0}
             evidence = work / "exchange-evidence.json"
+            usage_gate = work / "allow-one-usage"
             def save_metrics():
                 pending_path = evidence.with_suffix(".tmp")
                 pending_path.write_text(json.dumps(metrics))
@@ -123,33 +124,32 @@ def main():
                 return report
             save_metrics()
             ready.write_text(json.dumps({"base_url": base, "instance_id": iid, "customer_token": token,
-                                         "evidence": str(evidence)}))
+                                         "evidence": str(evidence), "usage_gate": str(usage_gate)}))
             ready.chmod(0o600)
             print("DSM1233_BROWSER_FIXTURE_READY", flush=True)
-            next_fallback = time.monotonic() + 1
             while not stopped:
                 if controller.poll() is not None:
                     raise RuntimeError("isolated Controller exited")
                 scheduler.wait(0.1)
                 scheduler.process_ready(config=cfg, handle_command=handle_fast,
                                         read_result=client.read_result, clear_result=client.clear_result)
-                # Usage remains outside the fast lane. Only the same fixture
-                # executor services it, without racing the fast transport.
-                if time.monotonic() >= next_fallback:
-                    next_fallback = time.monotonic() + 1
-                    pending = client.read_result()
-                    if pending is not None:
-                        repo.apply_result(agent, pending)
-                        client.clear_result(pending["command_id"])
-                    command = None if repo.interactive_work_ready(agent) else repo.command_for_interactive_agent(agent, reads_only=False)
+                # The browser explicitly pauses foreground reads for the
+                # one ordinary usage operation. This forbids a fixture-only
+                # accelerated fallback from winning a race with the fast lane.
+                if usage_gate.exists() and not repo.interactive_work_ready(agent):
+                    command = repo.command_for_interactive_agent(agent, reads_only=False)
                     if command is not None:
-                        if command["action"] not in {"list", "read_text", "usage"}:
-                            raise RuntimeError("unexpected mutation in read-only fixture")
+                        if command["action"] != "usage":
+                            metrics["fallback_read"] += 1
+                            save_metrics()
+                            raise RuntimeError("ordinary lane unexpectedly claimed a foreground read")
                         result = client.handle_command(cfg, command)
-                        metrics["fallback_usage" if command["action"] == "usage" else "fallback_read"] += 1
-                        save_metrics()
+                        assert result["status"] == "completed", result
                         repo.apply_result(agent, result)
                         client.clear_result(command["command_id"])
+                        metrics["fallback_usage"] += 1
+                        save_metrics()
+                        usage_gate.unlink()
         finally:
             scheduler.configure(None, None)
             ready.unlink(missing_ok=True)
