@@ -2106,13 +2106,21 @@ def _verify_reboot_rollback_baseline(records, product, proof, signed, actual, *,
             raise InstalledTransactionBlocked("reboot_rollback_journal_before_mismatch")
 
 
-def finalize_archived_controller_recovery(tx, archive_sha256, *, archive_only=False, reboot_archive=False):
+def finalize_archived_controller_recovery(tx, archive_sha256, *, archive_only=False, reboot_archive=False, distributed=False):
     """Root-only terminal recovery; archive creation and release are distinct actions."""
     if reboot_archive and not archive_only:
         raise InstalledTransactionBlocked("reboot_archive_requires_archive_only")
     _require_trusted_snapshot_code()
     paths, read_all, read_boot = _recovery_readers(tx)
     boot, initial = read_boot(), read_all()
+    if distributed:
+        if archive_only or reboot_archive or initial["report"] is None or initial["report"][1] != archive_sha256:
+            raise InstalledTransactionBlocked("distributed_terminal_reviewed_report_required")
+        if initial["archive"] is None:
+            archive_only = True
+            reboot_archive = (boot != initial["game_witness"][0]["snapshot"]["boot_id"])
+        else:
+            archive_sha256 = initial["archive"][1]
     if archive_only:
         _review_unarchived_controller_terminal(tx, archive_sha256, initial, now=int(time.time()), boot_id=boot,
                                                reboot=reboot_archive)
@@ -2133,7 +2141,7 @@ def finalize_archived_controller_recovery(tx, archive_sha256, *, archive_only=Fa
     with _installed_runtime_imports():
         lease = _load("game-uptime-local-scope-lease.py")
         from game_uptime_hold_coordinator import _check_installed_systemd_work, _installed_game_snapshot
-        from game_uptime_ssh_transport import inspect_ssh_agent_recovery
+        from game_uptime_ssh_transport import inspect_ssh_agent_recovery, retain_expired_ssh_agent_sessions
         with lease.retain_archived_controller_locks(uid) as lock_checkpoint:
             if read_all() != initial or read_boot() != boot:
                 raise InstalledTransactionBlocked("archived_controller_evidence_changed")
@@ -2212,7 +2220,14 @@ def finalize_archived_controller_recovery(tx, archive_sha256, *, archive_only=Fa
                 overrides = plan._reviewed_local_overlays(baseline)
                 actual = plan._inventory(INSTALLED, signed_paths=set(signed))
                 plan._reconcile_signed_baseline(INSTALLED, actual, signed, signed, overrides)
-                if reboot_rollback:
+                if distributed and decision["outcome"] != "verified":
+                    if (manifest["schema_version"] != 2
+                            or proof.get("verified_archive_sha256") != manifest["baseline_sha256"]):
+                        raise InstalledTransactionBlocked("distributed_terminal_original_baseline_unverified")
+                    if product_mode == "product_transaction":
+                        _verify_reboot_rollback_baseline(initial, product_journal, proof, signed, actual,
+                                                         metadata=_restored_product_metadata)
+                elif reboot_rollback:
                     _verify_reboot_rollback_baseline(initial, product_journal, proof, signed, actual,
                                                      metadata=_restored_product_metadata)
                 return proof
@@ -2269,12 +2284,46 @@ def finalize_archived_controller_recovery(tx, archive_sha256, *, archive_only=Fa
             checkpoint()
             if read_all() != initial:
                 raise InstalledTransactionBlocked("archived_controller_evidence_changed")
+            from game_uptime_hold_coordinator import _write_once
+            def persist(payload):
+                path, _ = paths["archive"]
+                _trusted(path.parent, directory=True)
+                _write_once(path, payload, 0, max_bytes=32768)
+            if distributed:
+                # Keep local and all standalone locks through terminal, archive,
+                # remote release, and the persistent Controller sentinel removal.
+                with retain_expired_ssh_agent_sessions(scope=scope, local_hybrid_agent_id=hybrid,
+                        recovery_binding_sha256=decision["journal_sha256"], decision=decision) as remote:
+                    def combined():
+                        checkpoint()
+                        remote["checkpoint"]()
+                        lock_checkpoint()
+                    def retained_remote_check():
+                        combined()
+                        _require_archived_remote_completion(remote["observations"](), scope["expected_agent_ids"], hybrid)
+                        if verify_product() != proof:
+                            raise InstalledTransactionBlocked("distributed_terminal_signed_baseline_changed")
+                    combined()
+                    if read_all() != initial or verify_product() != proof:
+                        raise InstalledTransactionBlocked("distributed_terminal_evidence_changed")
+                    def local_phase_checkpoint():
+                        checkpoint()
+                        if read_all() != initial:
+                            raise InstalledTransactionBlocked("distributed_terminal_evidence_changed")
+                    _require_archived_remote_completion(remote["finish"](local_phase_checkpoint),
+                                                        scope["expected_agent_ids"], hybrid)
+                    if read_all() != initial:
+                        raise InstalledTransactionBlocked("distributed_terminal_evidence_changed")
+                    if archive_only:
+                        created = _create_terminal_controller_archive(tx, archive_sha256, read=read_all, persist=persist,
+                            checkpoint=combined, remote_check=retained_remote_check, now=lambda: int(time.time()),
+                            boot_id=boot, reboot=reboot_archive)
+                        archive_sha256 = created["archive_sha256"]
+                    result = _complete_archived_controller_release(tx, archive_sha256, read=read_all, remove=remove,
+                        checkpoint=combined, remote_check=retained_remote_check, now=lambda: int(time.time()), boot_id=boot)
+                    return {**result, "status": "expired_distributed_terminal_reconciled",
+                            "remote_terminal_release_verified": True, "controller_archive_sha256": archive_sha256}
             if archive_only:
-                from game_uptime_hold_coordinator import _write_once
-                def persist(payload):
-                    path, _ = paths["archive"]
-                    _trusted(path.parent, directory=True)
-                    _write_once(path, payload, 0, max_bytes=32768)
                 return _create_terminal_controller_archive(tx, archive_sha256, read=read_all, persist=persist,
                     checkpoint=checkpoint, remote_check=remote_check, now=lambda: int(time.time()), boot_id=boot,
                     reboot=reboot_archive)
@@ -2286,6 +2335,8 @@ def main():
     try:
         if len(sys.argv) == 3 and sys.argv[1] in ("--inspect-recovery", "--inspect-distributed-recovery"):
             result = inspect_recovery(sys.argv[2], distributed=sys.argv[1] == "--inspect-distributed-recovery")
+        elif len(sys.argv) == 4 and sys.argv[1] == "--reconcile-expired-distributed-terminal":
+            result = finalize_archived_controller_recovery(sys.argv[2], sys.argv[3], distributed=True)
         elif len(sys.argv) == 4 and sys.argv[1] == "--finalize-archived-controller-recovery":
             result = finalize_archived_controller_recovery(sys.argv[2], sys.argv[3])
         elif len(sys.argv) == 4 and sys.argv[1] == "--archive-terminal-controller-recovery":
@@ -2314,7 +2365,7 @@ def main():
         print(json.dumps(result, sort_keys=True))
         return 0 if result["status"] in ("verified", "provisioned", "baseline_reconciled",
             "archived_controller_release_completed", "archived_controller_release_already_complete",
-            "terminal_controller_archive_created", "expired_admission_abort_recorded", "expired_restored_product_recorded", "expired_mixed_product_rollback_recorded") else 2
+            "terminal_controller_archive_created", "expired_admission_abort_recorded", "expired_restored_product_recorded", "expired_mixed_product_rollback_recorded", "expired_distributed_terminal_reconciled") else 2
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         print(json.dumps({"status": "blocked", "reason": str(exc)[:1000],
                           "ordinary_draining_fallback": False}, sort_keys=True))

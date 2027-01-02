@@ -261,8 +261,8 @@ def retain_ssh_agent_sessions(*, transaction_id, release_sha256, issued_at,
 
 @contextlib.contextmanager
 def retain_expired_ssh_agent_sessions(*, scope, local_hybrid_agent_id,
-                                      recovery_binding_sha256):
-    """Hold every authenticated standalone fence without effecting a release."""
+                                      recovery_binding_sha256, decision=None):
+    """Hold every authenticated standalone fence for rollback or an explicitly bound terminal decision."""
     _snapshot_trusted()
     if str(LIBEXEC) not in sys.path:
         raise SSHTransportBlocked("audited_snapshot_import_path_required")
@@ -280,7 +280,7 @@ def retain_expired_ssh_agent_sessions(*, scope, local_hybrid_agent_id,
         with retain_expired_distributed_agent_sessions(
                 scope=scope, local_hybrid_agent_id=local_hybrid_agent_id,
                 recovery_binding_sha256=recovery_binding_sha256,
-                session_openers=openers) as checkpoint:
+                session_openers=openers, decision=decision) as checkpoint:
             yield checkpoint
 
 

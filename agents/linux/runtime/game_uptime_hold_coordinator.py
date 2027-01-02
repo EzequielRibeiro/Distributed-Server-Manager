@@ -1469,8 +1469,8 @@ def inspect_agent_recovery_session(read_fd, write_fd, *, scope, agent_id, hybrid
 
 
 @contextmanager
-def _retain_expired_standalone_scope(scope, agent_id, hybrid):
-    """Retain existing fences only; never renew a lease or clear a sentinel."""
+def _retain_expired_standalone_scope(scope, agent_id, hybrid, decision=None):
+    """Retain existing fences; only explicit terminal mode may archive or release."""
     if os.geteuid() != 0 or time.time() < scope["expires_at"]:
         raise HoldPreparationBlocked("expired_recovery_root_or_window_required")
     paths = _standalone_recovery_paths(scope["transaction_id"])
@@ -1504,9 +1504,16 @@ def _retain_expired_standalone_scope(scope, agent_id, hybrid):
 
     with exclusive_update_admission(provision=False), exclusive_finalization_lock(), exclusive_privileged_helper_lock():
         records = read()
-        observation = _classify_standalone_recovery(scope, agent_id, hybrid, None, records)
-        if (observation["state"] != "sentinels_without_terminal"
-                or set(observation["sentinels"].values()) != {"matched"}):
+        observation = _classify_standalone_recovery(scope, agent_id, hybrid, decision, records)
+        confirmation = (_installed_confirmation(scope, hybrid, scope["expected_agent_ids"], **decision)
+                        if decision is not None else None)
+        confirmation_sha = (hashlib.sha256(_recovery_bytes(confirmation)).hexdigest()
+                            if confirmation is not None else None)
+        if observation["archive_matched"]:
+            _review_archived_recovery(tx, agent_id, confirmation_sha, records, now=int(time.time()))
+        elif (set(observation["sentinels"].values()) != {"matched"}
+                or observation["state"] not in ("sentinels_without_terminal",
+                    "terminal_recorded_without_confirmation", "terminal_confirmation_without_archive")):
             raise HoldPreparationBlocked("expired_recovery_original_sentinels_required")
         original = witnesses()
         expected_ack = {"kind": "DSM928AgentQuiescenceAck", "schema_version": 1,
@@ -1526,6 +1533,11 @@ def _retain_expired_standalone_scope(scope, agent_id, hybrid):
                         "snapshot": body["snapshot"], "live_no_drain_authorized": False})):
                 raise HoldPreparationBlocked("expired_recovery_original_witness_required")
 
+        games, daemon = _installed_game_snapshot(), _installed_agent_daemon_snapshot()
+        if not observation["archive_matched"] and (
+                games != original["games"]["snapshot"] or daemon != original["daemon"]["snapshot"]):
+            raise HoldPreparationBlocked("expired_recovery_original_process_identity_changed")
+
         def checkpoint():
             if (time.time() < scope["expires_at"]
                     or tuple(identity(path) for path in lock_paths) != pins
@@ -1533,21 +1545,74 @@ def _retain_expired_standalone_scope(scope, agent_id, hybrid):
                     or _recovery_bytes(witnesses()) != _recovery_bytes(original)):
                 raise HoldPreparationBlocked("expired_recovery_fence_or_evidence_changed")
             _check_installed_systemd_work()
-            # Conservative first admission: only the original boot/processes.
-            if (_installed_game_snapshot() != original["games"]["snapshot"]
-                    or _installed_agent_daemon_snapshot() != original["daemon"]["snapshot"]):
+            if (_installed_game_snapshot() != games or _installed_agent_daemon_snapshot() != daemon):
                 raise HoldPreparationBlocked("expired_recovery_original_process_identity_changed")
 
+        def persist(name, payload):
+            checkpoint()
+            path, _ = paths[name]
+            _persist_terminal_receipt(path, payload, 0)
+            records[name] = payload
+            checkpoint()
+
+        def terminal():
+            persist("terminal", _agent_terminal_payload(scope, agent_id, decision))
+
+        def archive():
+            checkpoint()
+            if records["terminal"] is None:
+                raise HoldPreparationBlocked("expired_terminal_record_required")
+            persist("confirmation", confirmation)
+            evidence = {}
+            for name, expected in _recovery_expected_sentinels(scope).items():
+                raw = _recovery_bytes(expected)
+                evidence[name] = {"content": raw.decode(), "sha256": hashlib.sha256(raw).hexdigest()}
+            persist("archive", {"kind": "DSM928ArchivedInstalledHold", "schema_version": 1,
+                "transaction_id": tx, **decision, "confirmation_sha256": confirmation_sha,
+                "evidence": evidence, "live_no_drain_authorized": False})
+
+        def remove(name, expected):
+            path, mode = paths[name]
+            before = identity(path)
+            if _recovery_bytes(_recovery_record(path, mode)) != _recovery_bytes(expected):
+                raise HoldPreparationBlocked("expired_terminal_sentinel_changed")
+            folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                actual = os.stat(path.name, dir_fd=folder, follow_symlinks=False)
+                found = (actual.st_dev, actual.st_ino, actual.st_uid, actual.st_gid, actual.st_mode,
+                         actual.st_nlink, actual.st_size, actual.st_mtime_ns, actual.st_ctime_ns)
+                if name not in _ARCHIVED_RELEASE_ORDER or found != before or identity(path) != before:
+                    raise HoldPreparationBlocked("expired_terminal_sentinel_changed")
+                os.unlink(path.name, dir_fd=folder)
+                os.fsync(folder)
+            finally:
+                os.close(folder)
+            records[name] = None
+
+        def release():
+            _complete_archived_release(tx, agent_id, confirmation_sha, read=read, remove=remove,
+                                       checkpoint=checkpoint, now=lambda: int(time.time()))
+
+        def state():
+            checkpoint()
+            return _classify_standalone_recovery(scope, agent_id, hybrid, decision, records)
+
         checkpoint()
-        yield checkpoint
+        if decision is None:
+            yield checkpoint
+        else:
+            yield {"checkpoint": checkpoint, "record": terminal, "archive": archive,
+                   "release": release, "state": state}
 
 
 def _expired_recovery_request(request, agent_id, clock):
     fields = {"transaction_id", "release_sha256", "issued_at", "expires_at", "expected_agent_ids"}
+    terminal_mode = request.get("action") == "retain_expired_terminal"
+    extra = {"decision"} if terminal_mode else set()
     if (set(request) != fields | {"protocol", "action", "agent_id", "challenge",
-                                 "local_hybrid_agent_id", "recovery_binding_sha256"}
+                                 "local_hybrid_agent_id", "recovery_binding_sha256"} | extra
             or request["protocol"] != _SESSION_PROTOCOL
-            or request["action"] != "retain_expired_recovery"
+            or request["action"] not in ("retain_expired_recovery", "retain_expired_terminal")
             or request["agent_id"] != agent_id
             or type(request["challenge"]) is not str or not _ID.fullmatch(request["challenge"])
             or type(request["recovery_binding_sha256"]) is not str
@@ -1561,10 +1626,20 @@ def _expired_recovery_request(request, agent_id, clock):
             or agent_id not in scope["expected_agent_ids"] or agent_id == hybrid
             or clock() < scope["expires_at"]):
         raise HoldPreparationBlocked("expired_recovery_inventory_or_window_invalid")
+    if terminal_mode:
+        decision = request["decision"]
+        if (type(decision) is not dict or set(decision) != {"outcome", "journal_sha256"}
+                or _terminal_decision(**decision) != decision
+                or request["recovery_binding_sha256"] != decision["journal_sha256"]):
+            raise HoldPreparationBlocked("expired_terminal_decision_invalid")
     return scope, hybrid
 
 
-def _expired_recovery_reply(frame, session_id):
+def _expired_recovery_reply(frame, session_id, observation=None):
+    if observation is not None:
+        return {**frame, "action": "expired_terminal_retained", "session_id": session_id,
+                "existing_lock_families_retained": 3, "observation": observation,
+                "live_no_drain_authorized": False}
     return {**frame, "action": "expired_recovery_retained", "session_id": session_id,
             "existing_lock_families_retained": 3, "persistent_evidence_changed": False,
             "live_no_drain_authorized": False}
@@ -1576,21 +1651,32 @@ def _serve_expired_recovery(read_fd, write_fd, request, agent_id, clock):
     end = time.monotonic() + 300
     session_id = secrets.token_hex(16)
     seen = {request["challenge"]}
-    with _retain_expired_standalone_scope(scope, agent_id, hybrid) as checkpoint:
-        _session_write(write_fd, _expired_recovery_reply(request, session_id),
+    decision = request.get("decision")
+    context = (_retain_expired_standalone_scope(scope, agent_id, hybrid) if decision is None
+               else _retain_expired_standalone_scope(scope, agent_id, hybrid, decision))
+    with context as owner:
+        checkpoint = owner if decision is None else owner["checkpoint"]
+        observation = None if decision is None else owner["state"]()
+        _session_write(write_fd, _expired_recovery_reply(request, session_id, observation),
                        min(end, time.monotonic() + 10))
         for _ in range(4096):
             frame = _session_read(read_fd, end)
             action = frame.get("action")
             challenge = frame.get("challenge")
             expected = {**request, "action": action, "challenge": challenge, "session_id": session_id}
-            if (action not in ("expired_recovery_checkpoint", "expired_recovery_close")
+            actions = {"expired_recovery_checkpoint", "expired_recovery_close"}
+            if decision is not None:
+                actions |= {"expired_terminal_record", "expired_terminal_archive", "expired_terminal_release"}
+            if (action not in actions
                     or type(challenge) is not str or not _ID.fullmatch(challenge)
                     or challenge in seen or _session_bytes(frame) != _session_bytes(expected)):
                 raise HoldPreparationBlocked("expired_recovery_frame_invalid")
             seen.add(challenge)
             checkpoint()
-            _session_write(write_fd, _expired_recovery_reply(frame, session_id),
+            if action.startswith("expired_terminal_"):
+                owner[action.removeprefix("expired_terminal_")]()
+            observation = None if decision is None else owner["state"]()
+            _session_write(write_fd, _expired_recovery_reply(frame, session_id, observation),
                            min(end, time.monotonic() + 10))
             if action == "expired_recovery_close":
                 return
@@ -1599,13 +1685,13 @@ def _serve_expired_recovery(read_fd, write_fd, request, agent_id, clock):
 
 @contextmanager
 def retain_expired_distributed_agent_sessions(*, scope, local_hybrid_agent_id,
-                                               recovery_binding_sha256, session_openers):
-    """All pinned sessions remain open concurrently; no terminal decision or mutation."""
+                                               recovery_binding_sha256, session_openers, decision=None):
+    """Retain all pinned sessions concurrently; terminal phases require a bound decision."""
     ids = [agent for agent in scope["expected_agent_ids"] if agent != local_hybrid_agent_id]
     if (not ids or type(session_openers) is not dict or set(ids) != set(session_openers)
             or any(not callable(opener) for opener in session_openers.values())):
         raise HoldPreparationBlocked("expired_recovery_session_inventory_incomplete")
-    sessions = {}
+    sessions, observations = {}, {}
     active = True
     end = time.monotonic() + 300
 
@@ -1616,6 +1702,8 @@ def retain_expired_distributed_agent_sessions(*, scope, local_hybrid_agent_id,
                    "challenge": secrets.token_hex(16),
                    "local_hybrid_agent_id": local_hybrid_agent_id,
                    "recovery_binding_sha256": recovery_binding_sha256}
+        if decision is not None:
+            request.update(action="retain_expired_terminal", decision=decision)
         _expired_recovery_request(request, agent, time.time)
         if session_id is not None:
             request.update(action=action, session_id=session_id)
@@ -1623,9 +1711,32 @@ def retain_expired_distributed_agent_sessions(*, scope, local_hybrid_agent_id,
         _session_write(write_fd, request, deadline)
         reply = _session_read(read_fd, deadline)
         returned = reply.get("session_id")
+        observation = reply.get("observation") if decision is not None else None
+        if decision is not None:
+            if (type(observation) is not dict or set(observation) != {
+                    "state", "sentinels", "terminal_matched", "confirmation_matched", "archive_matched"}
+                    or type(observation["sentinels"]) is not dict
+                    or set(observation["sentinels"]) != set(_recovery_expected_sentinels(scope))
+                    or any(v not in ("matched", "missing") for v in observation["sentinels"].values())
+                    or any(type(observation[k]) is not bool for k in
+                           ("terminal_matched", "confirmation_matched", "archive_matched"))):
+                raise HoldPreparationBlocked("expired_terminal_observation_invalid")
+            t, c, ar = (observation[k] for k in ("terminal_matched", "confirmation_matched", "archive_matched"))
+            states = list(observation["sentinels"].values())
+            expected_state = ("archive_matched_sentinels_absent" if all(v == "missing" for v in states)
+                              else "archive_matched_sentinels_remaining") if ar else (
+                              "terminal_confirmation_without_archive" if c else
+                              "terminal_recorded_without_confirmation" if t else "sentinels_without_terminal")
+            if (ar and not c or c and not t or observation["state"] != expected_state
+                    or not ar and any(v != "matched" for v in states)):
+                raise HoldPreparationBlocked("expired_terminal_observation_invalid")
+            remaining = [observation["sentinels"][name] == "matched" for name in _ARCHIVED_RELEASE_ORDER]
+            if ar and remaining != sorted(remaining):
+                raise HoldPreparationBlocked("expired_terminal_release_order_invalid")
+            observations[agent] = observation
         if (time.monotonic() >= end or type(returned) is not str or not _ID.fullmatch(returned)
                 or session_id is not None and returned != session_id
-                or _session_bytes(reply) != _session_bytes(_expired_recovery_reply(request, returned))):
+                or _session_bytes(reply) != _session_bytes(_expired_recovery_reply(request, returned, observation))):
             raise HoldPreparationBlocked("expired_recovery_response_invalid")
         sessions[agent] = (read_fd, write_fd, returned)
 
@@ -1640,6 +1751,32 @@ def retain_expired_distributed_agent_sessions(*, scope, local_hybrid_agent_id,
             active = False
             raise
 
+    def finish(local_checkpoint=lambda: None):
+        nonlocal active
+        if decision is None:
+            raise HoldPreparationBlocked("expired_terminal_decision_required")
+        if not active:
+            raise HoldPreparationBlocked("expired_recovery_sessions_not_retained")
+        try:
+            for action, field in (("record", "terminal_matched"), ("archive", "archive_matched"),
+                                  ("release", None)):
+                local_checkpoint()
+                checkpoint()
+                for agent in ids:
+                    local_checkpoint()
+                    exchange(agent, "expired_terminal_" + action)
+                local_checkpoint()
+                if field is not None:
+                    if not all(observations[agent][field] is True for agent in ids):
+                        raise HoldPreparationBlocked("expired_terminal_phase_incomplete")
+                elif not all(observations[agent]["state"] == "archive_matched_sentinels_absent" for agent in ids):
+                    raise HoldPreparationBlocked("expired_terminal_phase_incomplete")
+            checkpoint()
+            return {agent: observations[agent] for agent in ids}
+        except BaseException:
+            active = False
+            raise
+
     with ExitStack() as stack:
         try:
             for agent in ids:
@@ -1647,7 +1784,8 @@ def retain_expired_distributed_agent_sessions(*, scope, local_hybrid_agent_id,
                 sessions[agent] = (read_fd, write_fd, None)
                 exchange(agent, "retain_expired_recovery")
             checkpoint()
-            yield checkpoint
+            yield checkpoint if decision is None else {"checkpoint": checkpoint, "finish": finish,
+                "observations": lambda: dict(observations)}
             checkpoint()
             for agent in ids:
                 exchange(agent, "expired_recovery_close")
@@ -1686,7 +1824,7 @@ def serve_prepared_agent_session(read_fd: int, write_fd: int, *,
             "remote_agents_acked": False, "live_no_drain_authorized": False,
         }, deadline)
         return
-    if request.get("action") == "retain_expired_recovery":
+    if request.get("action") in ("retain_expired_recovery", "retain_expired_terminal"):
         _serve_expired_recovery(read_fd, write_fd, request, local_agent_id, clock)
         return
     if request.get("action") == "inspect_recovery":

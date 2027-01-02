@@ -1332,6 +1332,84 @@ class RecoveryInspectionTest(unittest.TestCase):
             with self.assertRaisesRegex(c.HoldPreparationBlocked, "not_retained"):
                 checkpoint()
 
+    def test_expired_terminal_retains_all_agents_and_resumes_partial_release(self):
+        import socket
+        from contextlib import contextmanager
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        c = self.recovery_coordinator()
+        agents = ("remote2", "vps")
+        scope = {**self.scope, "expected_agent_ids": ["hybrid", *agents]}
+        decision = {"outcome": "recovered_rollback", "journal_sha256": "f"*64}
+        history, held = [], set()
+        stages = {agent: 0 for agent in agents}
+        sentinels = c._recovery_expected_sentinels(scope)
+        fail = {"vps": True}
+
+        @contextmanager
+        def fence(scope, agent, hybrid, decision):
+            held.add(agent)
+            def checkpoint():
+                self.assertIn(agent, held)
+            def transition(stage):
+                self.assertEqual(held, set(agents))
+                self.assertTrue(all(value >= stage-1 for value in stages.values()))
+                if stage == 3 and fail.get(agent):
+                    raise c.HoldPreparationBlocked("fixture_interrupted_release")
+                stages[agent] = max(stages[agent], stage)
+                history.append((agent, stage))
+            def state():
+                stage = stages[agent]
+                return {"state": ("sentinels_without_terminal", "terminal_recorded_without_confirmation",
+                                  "archive_matched_sentinels_remaining", "archive_matched_sentinels_absent")[stage],
+                        "sentinels": {name: "missing" if stage == 3 else "matched" for name in sentinels},
+                        "terminal_matched": stage >= 1, "confirmation_matched": stage >= 2,
+                        "archive_matched": stage >= 2}
+            try:
+                yield {"checkpoint": checkpoint, "state": state, "record": lambda: transition(1),
+                       "archive": lambda: transition(2), "release": lambda: transition(3)}
+            finally:
+                held.remove(agent)
+
+        with ThreadPoolExecutor(max_workers=2) as pool, patch.object(
+                c, "_retain_expired_standalone_scope", side_effect=fence):
+            @contextmanager
+            def opener(agent):
+                left, right = socket.socketpair()
+                def serve():
+                    with right:
+                        try:
+                            c.serve_prepared_agent_session(right.fileno(), right.fileno(), local_agent_id=agent)
+                        except (OSError, c.HoldPreparationBlocked):
+                            pass
+                with left:
+                    future = pool.submit(serve)
+                    try:
+                        yield left.fileno(), left.fileno()
+                    finally:
+                        left.shutdown(socket.SHUT_RDWR)
+                        future.result(timeout=5)
+            def session():
+                return c.retain_expired_distributed_agent_sessions(
+                    scope=scope, local_hybrid_agent_id="hybrid",
+                    recovery_binding_sha256=decision["journal_sha256"],
+                    decision=decision,
+                    session_openers={agent: lambda a=agent: opener(a) for agent in agents})
+            with self.assertRaises((OSError, c.HoldPreparationBlocked)):
+                with session() as owner:
+                    owner["finish"]()
+            self.assertEqual(stages, {"remote2": 3, "vps": 2})
+            self.assertEqual(held, set())
+            fail.clear()
+            with session() as owner:
+                result = owner["finish"]()
+                self.assertTrue(all(v["state"] == "archive_matched_sentinels_absent" for v in result.values()))
+                self.assertEqual(held, set(agents))
+            self.assertEqual(held, set())
+            self.assertEqual(stages, {"remote2": 3, "vps": 3})
+            self.assertEqual(history[:5], [("remote2", 1), ("vps", 1),
+                ("remote2", 2), ("vps", 2), ("remote2", 3)])
+
     def test_expired_retention_refuses_missing_endpoint_or_active_window(self):
         c = self.recovery_coordinator()
         with self.assertRaisesRegex(c.HoldPreparationBlocked, "inventory_incomplete"):
