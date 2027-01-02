@@ -276,6 +276,31 @@ def retain_expired_ssh_agent_sessions(*, scope, local_hybrid_agent_id,
     if _root_file(LOCAL_ID, 192) != (local_hybrid_agent_id + "\n").encode("ascii"):
         raise SSHTransportBlocked("pinned_local_hybrid_identity_mismatch")
     ids = [agent for agent in scope["expected_agent_ids"] if agent != local_hybrid_agent_id]
+    if not ids:
+        # No remote participants: the validated complete inventory consists
+        # only of the pinned local Hybrid. Caller still owns local fences.
+        if type(recovery_binding_sha256) is not str or not re.fullmatch(r"[0-9a-f]{64}", recovery_binding_sha256):
+            raise SSHTransportBlocked("invalid_expired_recovery_binding")
+        if decision is not None:
+            from game_uptime_hold_coordinator import _terminal_decision
+            if _terminal_decision(**decision) != decision or decision["journal_sha256"] != recovery_binding_sha256:
+                raise SSHTransportBlocked("invalid_expired_recovery_decision")
+        active = True
+        def checkpoint():
+            if not active or time.time() < scope["expires_at"]:
+                raise SSHTransportBlocked("expired_local_only_scope_not_retained")
+        def finish(local_checkpoint=lambda: None):
+            checkpoint()
+            local_checkpoint()
+            return {}
+        try:
+            checkpoint()
+            yield checkpoint if decision is None else {"checkpoint": checkpoint, "finish": finish,
+                                                       "observations": lambda: {}}
+            checkpoint()
+        finally:
+            active = False
+        return
     with _pinned_ssh_openers(ids) as openers:
         with retain_expired_distributed_agent_sessions(
                 scope=scope, local_hybrid_agent_id=local_hybrid_agent_id,

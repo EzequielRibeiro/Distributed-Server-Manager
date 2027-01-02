@@ -710,8 +710,7 @@ def _run_installed():
                   "product_file_journal_sha256": engine.journal_digest(),
                   "product_identity": [uid, gid], "recovery_mode": "product_transaction",
                   "live_no_drain_authorized": False}
-        if admission_digest != hashlib.sha256(
-                (json.dumps(admission, sort_keys=True, separators=(",", ":")) + "\n").encode()).hexdigest():
+        if _read_inspection_json(workspace / "admission.json") != (admission, admission_digest):
             raise InstalledTransactionBlocked("durable_admission_record_changed")
         _write_status(workspace, report, "prepared")
         try:
@@ -721,10 +720,11 @@ def _run_installed():
             _write_status(workspace, report, "manual_recovery_required")
             raise
         terminal = _write_status(workspace, report, outcome)
-    # The persistent hold spans the transition to local terminal verification.
-    with lease.retain_installed_host_scope(**options, recover_existing=True) as scope:
+        # Finalize within the SAME admission and retained SSH sessions.
+        # Never drop the HTTP/Worker/Agent barriers merely to change mode.
         _require_retained_admission(scope, options)
-        engine = _engine(module, workspace, (uid, gid), scope, digest, tx)
+        if _read_inspection_json(workspace / "admission.json") != (admission, admission_digest):
+            raise InstalledTransactionBlocked("durable_admission_record_changed")
         if engine.journal_digest() != report["product_file_journal_sha256"]:
             raise InstalledTransactionBlocked("product_file_journal_changed")
         if engine.requires_control_plane_restart() is not restart_required:

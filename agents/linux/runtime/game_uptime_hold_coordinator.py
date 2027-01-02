@@ -759,7 +759,7 @@ def prepare_standalone_agent_scope(
     """
     from game_uptime_privileged_flock import (
         LOCK_PATH as HELPER_LOCK, exclusive_privileged_helper_lock,
-        exclusive_update_admission,
+        UPDATE_ADMISSION_LOCK, exclusive_update_admission,
     )
     from game_uptime_finalization_flock import (
         LOCK_PATH as CHILD_LOCK, exclusive_finalization_lock,
@@ -816,7 +816,8 @@ def prepare_standalone_agent_scope(
     with ExitStack() as stack:
         try:
             if fixture_root is None:
-                stack.enter_context(exclusive_update_admission())
+                stack.enter_context(exclusive_update_admission(provision=False))
+                admission_pin = identity(UPDATE_ADMISSION_LOCK)
             locks = (identity(helper), identity(child))
             # Same acquisition order as the existing two-family witness.
             stack.enter_context(exclusive_finalization_lock(path=child, **child_identity))
@@ -872,6 +873,8 @@ def prepare_standalone_agent_scope(
             def checkpoint():
                 if not retained:
                     raise HoldPreparationBlocked("agent_scope_no_longer_retained")
+                if fixture_root is None and identity(UPDATE_ADMISSION_LOCK) != admission_pin:
+                    raise HoldPreparationBlocked("agent_update_admission_lock_changed")
                 current = int(time.time()) if now is None else now
                 expected = (transaction_id, issued_at, expires_at)
                 if _verify_snapshot(
@@ -933,8 +936,10 @@ def prepare_standalone_agent_scope(
             released = True
             return result
 
+        released_confirmation = None
+
         def release_installed(confirmation):
-            nonlocal released
+            nonlocal released, released_confirmation
             if fixture_root is not None or released or terminal_recorded is None:
                 raise HoldPreparationBlocked("reviewed_installed_terminal_release_required")
             if confirmation.get("local_hybrid_agent_id") == local_agent_id:
@@ -944,7 +949,29 @@ def prepare_standalone_agent_scope(
                 confirmation=confirmation, decision=terminal_recorded,
                 checkpoint=checkpoint)
             released = True
+            released_confirmation = confirmation
             return result
+
+        def checkpoint_released():
+            # The session still owns the same three locks; only the four
+            # sentinels have been removed. Verify immutable archive plus
+            # original game/daemon witnesses rather than the removed hold.
+            if (fixture_root is not None or not retained or not released
+                    or terminal_recorded is None or released_confirmation is None
+                    or not issued_at <= time.time() < expires_at
+                    or identity(UPDATE_ADMISSION_LOCK) != admission_pin
+                    or (identity(helper), identity(child)) != locks
+                    or identity(ack_path) != pins[-1]):
+                raise HoldPreparationBlocked("installed_released_fence_unverified")
+            game_checkpoint()
+            daemon_checkpoint()
+            _check_installed_systemd_work()
+            records = {name: _recovery_record(path, mode) for name, (path, mode)
+                       in _standalone_recovery_paths(transaction_id).items()}
+            state = _classify_standalone_recovery(terminal_scope, local_agent_id,
+                released_confirmation["local_hybrid_agent_id"], terminal_recorded, records)
+            if state["state"] != "archive_matched_sentinels_absent":
+                raise HoldPreparationBlocked("installed_released_archive_unverified")
 
         try:
             yield {
@@ -961,6 +988,7 @@ def prepare_standalone_agent_scope(
                 "checkpoint": checkpoint, "record_terminal": record_terminal,
                 "release_fixture": release_fixture,
                 "release_installed": release_installed,
+                "checkpoint_released": checkpoint_released,
                 "remote_agents_acked": False, "external_jobs_acked": False,
                 "live_no_drain_authorized": False,
             }
@@ -1736,6 +1764,7 @@ def retain_expired_distributed_agent_sessions(*, scope, local_hybrid_agent_id,
             observations[agent] = observation
         if (time.monotonic() >= end or type(returned) is not str or not _ID.fullmatch(returned)
                 or session_id is not None and returned != session_id
+                or session_id is None and any(old == returned for _, _, old in sessions.values())
                 or _session_bytes(reply) != _session_bytes(_expired_recovery_reply(request, returned, observation))):
             raise HoldPreparationBlocked("expired_recovery_response_invalid")
         sessions[agent] = (read_fd, write_fd, returned)
@@ -1779,9 +1808,16 @@ def retain_expired_distributed_agent_sessions(*, scope, local_hybrid_agent_id,
 
     with ExitStack() as stack:
         try:
+            used_fds = set()
             for agent in ids:
-                read_fd, write_fd = stack.enter_context(session_openers[agent]())
-                sessions[agent] = (read_fd, write_fd, None)
+                pair = stack.enter_context(session_openers[agent]())
+                if (not isinstance(pair, tuple) or len(pair) != 2
+                        or any(type(fd) is not int or fd < 0 for fd in pair)
+                        or used_fds.intersection(pair)):
+                    raise HoldPreparationBlocked("expired_recovery_agent_channel_invalid")
+                used_fds.update(pair)
+                sessions[agent] = (*pair, None)
+            for agent in ids:
                 exchange(agent, "retain_expired_recovery")
             checkpoint()
             yield checkpoint if decision is None else {"checkpoint": checkpoint, "finish": finish,
@@ -1898,9 +1934,12 @@ def serve_prepared_agent_session(read_fd: int, write_fd: int, *,
             .encode("utf-8")).hexdigest()
         if ack != {**ack_payload, "sha256": ack_digest}:
             raise HoldPreparationBlocked("agent_session_quiescence_ack_invalid")
+        released_retained = False
         def answer(action, challenge, decision=None):
             frame_deadline()
-            if action not in ("fixture_released", "installed_released"):
+            if released_retained:
+                lease["checkpoint_released"]()
+            elif action not in ("fixture_released", "installed_released"):
                 lease["checkpoint"]()
             _session_write(write_fd, {
                 **scope, "protocol": _SESSION_PROTOCOL, "action": action,
@@ -1920,7 +1959,7 @@ def serve_prepared_agent_session(read_fd: int, write_fd: int, *,
             challenge = req.get("challenge")
             terminal = req.get("action") == "record_terminal"
             release = req.get("action") == "release_fixture"
-            installed_release = req.get("action") == "release_installed"
+            installed_release = req.get("action") in ("release_installed", "release_installed_retained")
             extra = {"outcome", "journal_sha256"} if terminal or release else set()
             if release:
                 extra.add("confirmation_sha256")
@@ -1931,13 +1970,18 @@ def serve_prepared_agent_session(read_fd: int, write_fd: int, *,
                     or req.get("session_id") != session
                     or req.get("action") not in (
                         "checkpoint", "close", "record_terminal", "release_fixture",
-                        "release_installed")
+                        "release_installed", "release_installed_retained",
+                        "checkpoint_released", "close_released")
+                    or ((req.get("action") in ("checkpoint_released", "close_released")) != released_retained)
                     or type(challenge) is not str or not _ID.fullmatch(challenge)
                     or challenge in seen or len(seen) >= 4096):
                 raise HoldPreparationBlocked("agent_session_challenge_invalid")
             seen.add(challenge)
             if installed_release:
-                if not recovering or not callable(lease.get("release_installed")):
+                retained_release = req["action"] == "release_installed_retained"
+                if ((not retained_release and not recovering)
+                        or not callable(lease.get("release_installed"))
+                        or (retained_release and not callable(lease.get("checkpoint_released")))):
                     raise HoldPreparationBlocked("installed_terminal_release_unavailable")
                 confirmation = req["confirmation"]
                 if type(confirmation) is not dict:
@@ -1948,6 +1992,10 @@ def serve_prepared_agent_session(read_fd: int, write_fd: int, *,
                 result = lease["release_installed"](confirmation)
                 if result != {"installed_hold_released": True, "live_no_drain_authorized": False}:
                     raise HoldPreparationBlocked("installed_release_receipt_invalid")
+                if retained_release:
+                    released_retained = True
+                    answer("installed_released_retained", challenge, {"confirmation_sha256": digest})
+                    continue
                 answer("installed_released", challenge, {"confirmation_sha256": digest})
                 return
             if release:
@@ -1969,8 +2017,9 @@ def serve_prepared_agent_session(read_fd: int, write_fd: int, *,
                     raise HoldPreparationBlocked("terminal_decision_receipt_invalid")
                 answer("terminal_recorded", challenge, decision)
             else:
-                answer("closed" if req["action"] == "close" else "retained", challenge)
-            if req["action"] == "close":
+                answer({"close": "closed", "close_released": "closed_released",
+                        "checkpoint_released": "released_retained"}.get(req["action"], "retained"), challenge)
+            if req["action"] in ("close", "close_released"):
                 return
 
 
@@ -2083,7 +2132,7 @@ def retain_distributed_agent_sessions(*, transaction_id: str, release_sha256: st
                 or type(recovering_this_agent) is not bool):
             raise HoldPreparationBlocked("distributed_quiescence_ack_invalid")
         response_decision = decision
-        if action == "release_installed":
+        if action in ("release_installed", "release_installed_retained"):
             confirmation = decision["confirmation"]
             response_decision = {"confirmation_sha256": _validate_installed_confirmation(
                 confirmation, scope, terminal_recorded)}
@@ -2093,6 +2142,8 @@ def retain_distributed_agent_sessions(*, transaction_id: str, release_sha256: st
             "record_terminal": "terminal_recorded",
             "release_fixture": "fixture_released",
             "release_installed": "installed_released",
+            "release_installed_retained": "installed_released_retained",
+            "checkpoint_released": "released_retained", "close_released": "closed_released",
         }[action]
         expected = {
             **scope, "protocol": _SESSION_PROTOCOL,
@@ -2127,7 +2178,7 @@ def retain_distributed_agent_sessions(*, transaction_id: str, release_sha256: st
             raise HoldPreparationBlocked("distributed_agent_session_not_retained")
         try:
             for agent in ids:
-                exchange(agent, "checkpoint")
+                exchange(agent, "checkpoint_released" if retained_release_complete else "checkpoint")
         except (OSError, ValueError, RuntimeError) as exc:
             active = False
             raise HoldPreparationBlocked("distributed_agent_checkpoint_blocked") from exc
@@ -2148,6 +2199,7 @@ def retain_distributed_agent_sessions(*, transaction_id: str, release_sha256: st
                 "pending_evidence_retained": True, "live_no_drain_authorized": False}
 
     released = False
+    retained_release_complete = False
     terminal_recorded = None
 
     def release_fixture(outcome, journal_sha256, confirmation_sha256):
@@ -2170,8 +2222,8 @@ def retain_distributed_agent_sessions(*, transaction_id: str, release_sha256: st
         active = False
         return {"released_agent_ids": ids.copy(), "live_no_drain_authorized": False}
 
-    def release_installed(confirmation):
-        nonlocal active, released
+    def release_installed(confirmation, *, retain_after_release=False):
+        nonlocal active, released, retained_release_complete
         if terminal_recorded is None or local_hybrid_agent_id is None:
             raise HoldPreparationBlocked("reviewed_installed_terminal_release_required")
         if type(confirmation) is not dict or confirmation.get("local_hybrid_agent_id") != local_hybrid_agent_id:
@@ -2180,12 +2232,16 @@ def retain_distributed_agent_sessions(*, transaction_id: str, release_sha256: st
         checkpoint()
         try:
             for agent in ids:
-                exchange(agent, "release_installed", {"confirmation": confirmation})
+                exchange(agent, "release_installed_retained" if retain_after_release else "release_installed",
+                         {"confirmation": confirmation})
         except (OSError, RuntimeError, ValueError) as exc:
             active = False
             raise HoldPreparationBlocked("partial_installed_release_requires_review") from exc
         released = True
-        active = False
+        retained_release_complete = retain_after_release
+        active = retain_after_release
+        if retain_after_release:
+            checkpoint()
         return {"released_agent_ids": ids.copy(), "confirmation_sha256": digest,
                 "live_no_drain_authorized": False}
 
@@ -2215,15 +2271,16 @@ def retain_distributed_agent_sessions(*, transaction_id: str, release_sha256: st
                 "checkpoint": checkpoint, "record_terminal": record_terminal,
                 "release_fixture": release_fixture,
                 "release_installed": release_installed,
+                "release_installed_retained": lambda confirmation: release_installed(confirmation, retain_after_release=True),
                 "transport_authentication_independently_verified": True,
                 "remote_agents_acked": all(bool(durable_acks.get(agent)) for agent in ids),
                 "external_jobs_acked": all(bool(durable_acks.get(agent)) for agent in ids),
                 "live_no_drain_authorized": False,
             }
-            if not released:
+            if not released or retained_release_complete:
                 checkpoint()
                 for agent in ids:
-                    exchange(agent, "close")
+                    exchange(agent, "close_released" if retained_release_complete else "close")
         except (OSError, ValueError, RuntimeError) as exc:
             raise HoldPreparationBlocked("distributed_agent_coordination_blocked") from exc
         finally:
