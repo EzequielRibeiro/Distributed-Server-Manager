@@ -1910,6 +1910,59 @@ class RecoveryInspectionTest(unittest.TestCase):
             witness.assert_not_called()
             write.assert_not_called()
 
+    def test_mixed_product_plan_authenticates_both_states_and_exact_reverse_order(self):
+        import base64
+        from importlib.machinery import SourceFileLoader
+        import importlib.util
+        from pathlib import Path
+        self.expired_restored_product_fixture()
+        loader = SourceFileLoader("mixed_plan_fixture", str(ROOT / "update-manager/game-uptime-plan.py"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        plan = importlib.util.module_from_spec(spec)
+        loader.exec_module(plan)
+        names = ["dashboard/web/test.css", "release-manifest.json", "version"]
+        self.put("admission", {**self.records["admission"][0], "planned_paths": names})
+        def snapshot(raw):
+            return {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": base64.b64encode(raw).decode(),
+                    "mode": 0o644, "uid": 1000, "gid": 1000}
+        value = self.records["product"][0]
+        value["entries"] = [{"path": name, "before": snapshot(("old"+name).encode()),
+                             "after": snapshot(("new"+name).encode())} for name in names]
+        self.records["product"] = (value, "c"*64)
+        signed = {e["path"]: (e["before"]["mode"], e["before"]["sha256"]) for e in value["entries"]}
+        target = {e["path"]: (e["after"]["mode"], e["after"]["sha256"]) for e in value["entries"]}
+        proof = {"artifact_origin_verified": True, "target_tree_bound_to_signed_tar": True,
+                 "verified_archive_sha256": "d"*64}
+        candidate = {**proof, "verified_archive_sha256": self.digest}
+        actual = {**signed, names[0]: target[names[0]], names[2]: target[names[2]]}
+        def reconcile(projected, old, new):
+            return plan._reconcile_signed_baseline(Path("/not-used"), projected, old, new, {})[0]
+        kw = dict(metadata=lambda _: (0o644, 1000, 1000), reconcile=reconcile)
+        result = self.owner._classify_expired_mixed_product(self.records, proof, candidate, signed, target, actual, **kw)
+        self.assertEqual(result["product_state"], "mixed")
+        self.assertEqual(result["rollback_order"], ["version", "dashboard/web/test.css"])
+        self.assertEqual(result["file_states"], {names[0]: "after", names[1]: "before", names[2]: "after"})
+        self.assertEqual(result, self.owner._classify_expired_mixed_product(
+            self.records, proof, candidate, signed, target, actual, **kw))
+        self.assertNotIn("bytes", str(result))
+        for state, inventory in (("all_before", signed), ("all_after", target)):
+            self.assertEqual(self.owner._classify_expired_mixed_product(self.records, proof, candidate,
+                signed, target, inventory, **kw)["product_state"], state)
+        for observed, destination, signed_proof in (
+                ({**actual, "version": (0o644, "f"*64)}, target, candidate),
+                ({**actual, "unplanned": (0o644, "f"*64)}, target, candidate),
+                (actual, {**target, "unexpected": (0o644, "f"*64)}, candidate),
+                (actual, target, {**candidate, "verified_archive_sha256": "f"*64})):
+            with self.assertRaises((ValueError, self.owner.InstalledTransactionBlocked)):
+                self.owner._classify_expired_mixed_product(self.records, proof, signed_proof,
+                    signed, destination, observed, **kw)
+        with self.assertRaises(self.owner.InstalledTransactionBlocked):
+            self.owner._classify_expired_mixed_product(self.records, proof, candidate, signed, target, actual,
+                metadata=lambda _: (0o644, 0, 0), reconcile=reconcile)
+        value["entries"][0]["after"]["bytes"] = "YQ=="
+        with self.assertRaises(self.owner.InstalledTransactionBlocked):
+            self.owner._classify_expired_mixed_product(self.records, proof, candidate, signed, target, actual, **kw)
+
     def test_controller_archived_release_retries_each_interrupted_step(self):
         digest = self.archived_controller_fixture()
         historical = {key: self.copy(value) for key, value in self.records.items()

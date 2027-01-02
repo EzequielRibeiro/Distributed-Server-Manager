@@ -706,6 +706,35 @@ lease e não comprova continuidade de uptime pré-reboot. A recuperação
 de produto efetivamente misto ou aplicado e a liberação remota
 pós-expiração continuam bloqueadas. Não autoriza implantação.
 
+#### Plano verificável para produto parcialmente aplicado
+
+A inspeção explícita `--inspect-expired-mixed-product <id> <prepared-report-sha256>`
+usa as mesmas evidências do cenário file-only com apply iniciado,
+relatório preparado, ausência de intent/receipt de restart e admissão
+schema 2. Exige autenticação independente do baseline anterior e do
+alvo original, ambos vinculados aos digests do histórico, com inventário
+completo. Cada entrada do journal deve ter bytes e mode iguais ao
+respectivo lado assinado, UID/GID e metadados atuais íntegros, ordem
+original e caminho permitido. O estado instalado deve corresponder
+exatamente a before ou after para cada entrada; terceiros estados,
+mudanças não previstas e substituição do alvo bloqueiam.
+
+A reconciliação verifica uma projeção do estado original apenas em
+memória, sem substituir qualquer arquivo. A diferença projetada para
+o alvo precisa ser exatamente o conjunto admitido. Retém os 14 locks
+locais existentes e revalida observações SSH de todos os Agents
+originais, estabilidade corrente e evidências; retorna classificação
+`all_before`, `mixed` ou `all_after`, ordem inversa restrita às
+entradas ainda after, e digest determinístico do plano vinculado;
+nenhum byte de arquivo é divulgado. Retorno `mixed_product_rollback_plan_only`
+continua usando código de saída 2 (inspeção, não autorização), com
+`rollback_authorized=false` e `current_remote_fences_retained=false`.
+Não modifica produto, journal, sentinelas ou lease. Uma observação
+SSH sequencial não é fencing simultâneo: a execução real do rollback
+continua bloqueada até haver protocolo de retenção distribuída,
+checkpoint e prova operacional equivalente, sem renovar a lease.
+Nenhuma alteração em hosts reais integra este ensaio.
+
 #### Homologação Controller/Hybrid em chroot
 
 O mesmo ensaio opt-in valida o owner do Controller em diretório privado com
