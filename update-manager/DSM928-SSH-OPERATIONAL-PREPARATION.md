@@ -676,6 +676,36 @@ original ainda requer uma operação separada; transações com
 aplicação iniciada continuam bloqueadas. Sem autorização de
 publicação ou implantação.
 
+#### Reconciliação de aplicação iniciada e produto já integralmente restaurado
+
+A operação explícita `--record-expired-restored-product <id> <prepared-report-sha256>`
+atende uma transação file-only em fase `apply_started`, com relatório
+original `prepared`, journal de produto correspondente, admissão schema 2
+e lease expirado. O digest revisado do relatório é retornado pela inspeção
+em `local_report_sha256`. Exige as proteções históricas e correntes do
+aborto de admissão, mas aqui o apply e o journal devem existir. Não
+aceita restart requerido, intent/receipt de restart, estado manual,
+journal incompatível, sentinela faltante ou conflito remoto.
+
+O baseline original assinado deve corresponder à árvore instalada
+inteira; cada estado `before` do journal deve coincidir com o baseline
+e a instalação (bytes, mode, UID/GID, metadados). Um produto misto,
+parcialmente aplicado, integralmente atualizado ou divergente bloqueia.
+Sob os 14 locks preexistentes, após confirmação SSH corrente de todos
+os Agents originais ainda pendentes, preserva em arquivo exclusivo
+`expired-restored-product-witness.json` o relatório preparado exato e
+os digests da admissão, baseline, journal e relatório terminal pretendido.
+Revalida o estado e os Agents antes de substituir atomicamente o
+relatório pelo resultado local `recovered_rollback`. Se houver
+interrupção após gravar o testemunho, uma nova execução exige que
+ele corresponda exatamente e revalida tudo; não o sobrescreve.
+
+O retorno `expired_restored_product_recorded` não executa rollback de
+arquivos, não remove sentinelas, não emite decisão remota, não renova
+lease e não comprova continuidade de uptime pré-reboot. A recuperação
+de produto efetivamente misto ou aplicado e a liberação remota
+pós-expiração continuam bloqueadas. Não autoriza implantação.
+
 #### Homologação Controller/Hybrid em chroot
 
 O mesmo ensaio opt-in valida o owner do Controller em diretório privado com

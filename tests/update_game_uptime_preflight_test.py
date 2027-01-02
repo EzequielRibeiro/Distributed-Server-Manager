@@ -1821,6 +1821,95 @@ class RecoveryInspectionTest(unittest.TestCase):
             with self.assertRaises(self.owner.InstalledTransactionBlocked):
                 self.owner._require_remote_admission_pending(observations, ["hybrid", "vps"], "hybrid")
 
+    def expired_restored_product_fixture(self):
+        self.expired_admission_fixture()
+        self.put("apply", {**self.phase, "phase": "apply_started"})
+        self.put("report", self.report)
+        product = {"kind": "DSM928ProductFileTransaction", "schema_version": 1,
+                   "transaction_id": self.tx, "release_sha256": self.digest,
+                   "product_identity": self.admission["product_identity"], "installed_execution": True,
+                   "entries": [{"path": "version", "before": {}, "after": {}}],
+                   "live_no_drain_authorized": False}
+        self.records.update(product_present=True, product=(product, self.report["product_file_journal_sha256"]),
+                            prior_report_witness=None)
+        return self.records["report"][1]
+
+    def test_expired_restored_product_preserves_prepared_report_and_retries_after_witness_write(self):
+        review = self.expired_restored_product_fixture()
+        original = self.copy(self.records)
+        boot = "22222222-2222-2222-2222-222222222222"
+        self.records["hold"] = None
+        seen = []
+        def witness(payload):
+            if self.records["prior_report_witness"] is None:
+                self.put("prior_report_witness", payload)
+            else:
+                self.assertEqual(self.records["prior_report_witness"][0], payload)
+            seen.append("witness")
+        def remote():
+            seen.append("remote")
+            if seen == ["remote", "witness", "remote"]:
+                raise self.owner.InstalledTransactionBlocked("remote unavailable")
+        def persist(payload):
+            seen.append("report")
+            self.put("report", payload)
+        kw = dict(read=lambda: self.copy(self.records), persist_witness=witness, persist_report=persist,
+                  checkpoint=lambda: None, remote_check=remote, now=lambda: 2000, boot_id=boot)
+        with self.assertRaisesRegex(self.owner.InstalledTransactionBlocked, "remote unavailable"):
+            self.owner._record_expired_restored_product(self.tx, review, **kw)
+        self.assertEqual(self.records["report"], original["report"])
+        retained = self.copy(self.records["prior_report_witness"])
+        result = self.owner._record_expired_restored_product(self.tx, review, **kw)
+        self.assertEqual(self.records["prior_report_witness"], retained)
+        self.assertEqual(retained[0]["prepared_report"], original["report"][0])
+        self.assertEqual(retained[0]["prepared_report_sha256"], review)
+        self.assertEqual(retained[0]["terminal_report_sha256"], self.records["report"][1])
+        self.assertEqual(self.records["report"][0]["status"], "recovered_rollback")
+        for key in ("product_changed", "hold_release_performed", "remote_terminal_written",
+                    "lease_renewed", "original_game_uptime_verified", "global_release_verified",
+                    "live_no_drain_authorized"):
+            self.assertFalse(result[key])
+        self.assertEqual(seen, ["remote", "witness", "remote", "remote", "witness", "remote", "report"])
+        self.assertEqual({**self.records, "report": original["report"], "prior_report_witness": None,
+                          "hold": original["hold"]}, original)
+
+    def test_expired_restored_product_rejects_unbound_or_ambiguous_transaction(self):
+        from unittest.mock import Mock
+        review = self.expired_restored_product_fixture()
+        original = self.copy(self.records)
+        for case in ("wrong-digest", "no-product", "product-digest", "no-apply", "restart-required",
+                     "restart-evidence", "manual", "witness-conflict", "missing-hold", "missing-ack"):
+            self.records = self.copy(original)
+            digest = review
+            if case == "wrong-digest":
+                digest = "f"*64
+            elif case == "no-product":
+                self.records.update(product_present=False, product=None)
+            elif case == "product-digest":
+                self.records["product"] = (self.records["product"][0], "f"*64)
+            elif case == "no-apply":
+                self.records["apply"] = None
+            elif case == "restart-required":
+                self.put("admission", {**self.records["admission"][0], "restart_required": True})
+            elif case == "restart-evidence":
+                self.records["restart_evidence_present"] = True
+            elif case == "manual":
+                self.put("report", {**self.report, "status": "manual_recovery_required"})
+                digest = self.records["report"][1]
+            elif case == "witness-conflict":
+                self.put("prior_report_witness", {"kind": "conflict"})
+            elif case == "missing-hold":
+                self.records["hold"] = None
+            elif case == "missing-ack":
+                self.records["quiescence_receipts"]["vps"] = None
+            write, witness = Mock(), Mock()
+            with self.subTest(case=case), self.assertRaises(self.owner.InstalledTransactionBlocked):
+                self.owner._record_expired_restored_product(self.tx, digest,
+                    read=lambda: self.copy(self.records), persist_witness=witness, persist_report=write,
+                    checkpoint=lambda: None, remote_check=lambda: None, now=lambda: 2000, boot_id=self.boot)
+            witness.assert_not_called()
+            write.assert_not_called()
+
     def test_controller_archived_release_retries_each_interrupted_step(self):
         digest = self.archived_controller_fixture()
         historical = {key: self.copy(value) for key, value in self.records.items()

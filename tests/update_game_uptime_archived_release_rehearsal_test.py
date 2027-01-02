@@ -373,7 +373,7 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
     def remaining(self):
         return [name for name in self.c._ARCHIVED_RELEASE_ORDER if self.path(self.sentinel_paths[name]).exists()]
 
-    def invoke(self, *, crash_after=None, close_fd=None, remote_lost=False, signature_bad=False, protocol_channels=None, archive_only=False, reboot_archive=False, baseline_digest=None, admission_abort=False):
+    def invoke(self, *, crash_after=None, close_fd=None, remote_lost=False, signature_bad=False, protocol_channels=None, archive_only=False, reboot_archive=False, baseline_digest=None, admission_abort=False, restored_product=False):
         from contextlib import nullcontext, contextmanager
         import time
         from types import SimpleNamespace
@@ -423,7 +423,7 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
                 observation = {"state": "archive_matched_sentinels_absent",
                                "sentinels": {name: "missing" for name in self.sentinels},
                                "terminal_matched": True, "confirmation_matched": True, "archive_matched": True}
-                if admission_abort:
+                if admission_abort or restored_product:
                     observation = {"state": "sentinels_without_terminal",
                         "sentinels": {name: "matched" for name in self.sentinels},
                         "terminal_matched": False, "confirmation_matched": False, "archive_matched": False}
@@ -466,8 +466,9 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
                         if calls == crash_after:
                             os._exit(97)
                     os.fsync = interrupt
-                if admission_abort:
-                    result = self.owner.record_expired_admission_abort(self.tx, self.digest)
+                if admission_abort or restored_product:
+                    result = self.owner.record_expired_admission_abort(self.tx, self.digest,
+                                                                        restored_product=restored_product)
                 else:
                     result = self.owner.finalize_archived_controller_recovery(
                         self.tx, self.decision["journal_sha256"] if archive_only else self.digest,
@@ -647,6 +648,58 @@ class ArchivedControllerChrootRehearsal(unittest.TestCase):
         code, result = self.invoke(admission_abort=True, baseline_digest=previous)
         self.assertEqual(code, 2, result)  # no overwrite or repeat
         self.assertEqual(report.read_bytes(), self.c._recovery_bytes(value))
+
+    def test_expired_restored_product_rejects_drift_and_retains_original_prepared_report(self):
+        import base64
+        if self.mapped:
+            self.skipTest("requires real distinct product UID for file metadata")
+        archive = self.path(self.state + "/released-" + self.tx + ".json")
+        archive.unlink()
+        self.path(self.sentinel_paths["no-drain-maintenance.json"]).unlink()
+        workspace = self.state + "/transaction-" + self.tx
+        admission = workspace + "/admission.json"
+        product = workspace + "/dsm928-product-files.json"
+        report = workspace + "/game-uptime-transaction.json"
+        witness = self.path(workspace + "/expired-restored-product-witness.json")
+        previous = "d"*64
+        body = json.loads(self.path(admission).read_bytes())
+        body.update(schema_version=2, baseline_sha256=previous)
+        self.write(admission, body, 0o600)
+        file = self.path("/opt/dsm/version")
+        os.chown(file, self.uid, self.uid)
+        original = file.read_bytes()
+        journal = json.loads(self.path(product).read_bytes())
+        journal["entries"][0]["before"] = {"sha256": hashlib.sha256(original).hexdigest(),
+            "bytes": base64.b64encode(original).decode(), "mode": 0o644, "uid": self.uid, "gid": self.uid}
+        self.write(product, journal, 0o600)
+        prepared = json.loads(self.path(report).read_bytes())
+        prepared.update(status="prepared", product_file_journal_sha256=hashlib.sha256(self.c._recovery_bytes(journal)).hexdigest())
+        self.write(report, prepared, 0o600)
+        self.digest = hashlib.sha256(self.c._recovery_bytes(prepared)).hexdigest()
+        file.write_bytes(b"mixed or drifted\n")
+        code, result = self.invoke(restored_product=True, baseline_digest=previous)
+        self.assertEqual(code, 2, result)
+        self.assertFalse(witness.exists())
+        file.write_bytes(original)
+        code, result = self.invoke(restored_product=True, baseline_digest=previous, remote_lost=True)
+        self.assertEqual(code, 2, result)
+        self.assertTrue(witness.exists())
+        self.assertEqual(self.path(report).read_bytes(), self.c._recovery_bytes(prepared))
+        saved = witness.read_bytes()
+        sentinels = {name: self.path(path).read_bytes() for name, path in self.sentinel_paths.items()
+                     if self.path(path).exists()}
+        code, result = self.invoke(restored_product=True, baseline_digest=previous)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["status"], "expired_restored_product_recorded")
+        self.assertFalse(result["product_changed"])
+        self.assertFalse(result["hold_release_performed"])
+        self.assertEqual(witness.read_bytes(), saved)
+        self.assertEqual(json.loads(saved)["prepared_report"], prepared)
+        self.assertEqual(json.loads(self.path(report).read_bytes())["status"], "recovered_rollback")
+        self.assertEqual(file.read_bytes(), original)
+        self.assertEqual({name: self.path(path).read_bytes() for name, path in self.sentinel_paths.items()
+                          if self.path(path).exists()}, sentinels)
+        self.assertFalse(archive.exists())
 
     def test_controller_all_fourteen_locks_contended_independently(self):
         self.assertEqual(len(self.lock_paths), 14)
