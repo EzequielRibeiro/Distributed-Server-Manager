@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""DSM #928: optional cross-process flock barrier for THREE Agent HTTP routes.
+"""DSM #928: optional cross-process flock barrier for tracked Agent HTTP routes.
 
-This protects only enroll, heartbeat and uninstall-result dispatchers when
-opted in. It is NOT a cross-host fence, a transaction coordinator or a release
+This protects enroll, heartbeat, uninstall-result and the opt-in interactive
+file exchange dispatchers when enabled. The legacy exclusive receipt name is
+retained for compatibility; it does not prove distributed admission. It is NOT a cross-host fence, a transaction coordinator or a release
 gate. An exclusive lock is a local NEGATIVE observation, never permission to
 run update.sh --no-drain. Other Controller APIs and background jobs remain
 outside this contract.

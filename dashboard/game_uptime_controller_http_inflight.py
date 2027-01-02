@@ -17,7 +17,7 @@ from game_uptime_controller_agent_http_flock import (
     ControllerHttpLockUnavailable, shared_controller_agent_http_lock,
 )
 
-_OPERATIONS = ("enroll", "heartbeat", "uninstall_result")
+_OPERATIONS = ("enroll", "heartbeat", "uninstall_result", "file_interactive")
 _LOCK = Lock()
 _ACTIVE = {name: 0 for name in _OPERATIONS}
 _GENERATION = 0
@@ -65,7 +65,7 @@ def observe_controller_agent_inflight() -> dict[str, Any]:
         generation = _GENERATION
     return {
         "status": "process_local_observation_only",
-        "scope": "three_agent_http_dispatchers_in_this_pid_only",
+        "scope": "agent_http_dispatchers_in_this_pid_only",
         "pid": os.getpid(),
         "generation": generation,
         "inflight": active,

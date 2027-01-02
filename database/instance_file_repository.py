@@ -9,6 +9,7 @@ from typing import Any, Iterator
 import uuid
 
 from alert_repository import AlertSession, dialect_for_backend
+from instance_file_wake import notify_file_queue
 
 VALID_ACTIONS = {
     "list", "usage", "read_text", "write_text", "download", "upload",
@@ -129,6 +130,7 @@ class InstanceFileRepository:
                     self._json(payload), self._json(policy), "queued", requested_by,
                 ),
             )
+        notify_file_queue(agent_id)
         return self.snapshot(command_id)
 
     def snapshot(self, command_id: str) -> dict[str, Any]:
@@ -179,6 +181,116 @@ class InstanceFileRepository:
             "policy": state.get("policy") or {},
         }
 
+    def interactive_work_ready(self, agent_id: str) -> bool:
+        """Non-claiming readiness hint; the serialized claim rechecks it."""
+        ph = self.dialect.placeholder
+        with self.session() as session:
+            pending = session.execute(
+                "SELECT action FROM instance_file_commands "
+                f"WHERE agent_id={ph} AND status='delivered' LIMIT 2", (agent_id,),
+            ).fetchall()
+            if pending:
+                return len(pending) == 1 and pending[0]["action"] in _INTERACTIVE_READS
+            rows = session.execute(
+                f"SELECT command_id,action,created_at,{self.dialect.current_timestamp} AS queue_now "
+                "FROM instance_file_commands "
+                f"WHERE agent_id={ph} AND status='queued' "
+                f"ORDER BY created_at ASC,command_id ASC LIMIT {_QUEUE_LOOKAHEAD}",
+                (agent_id,),
+            ).fetchall()
+        candidate = _select_file_command(rows)
+        return candidate is not None and candidate["action"] in _INTERACTIVE_READS
+
+    def command_for_interactive_agent(
+        self, agent_id: str, *, reads_only: bool = True,
+    ) -> dict[str, Any] | None:
+        """Opt-in serialized file exchange for the future interactive transport.
+
+        Both interactive polls AND ordinary file exchanges of a negotiated
+        Agent must use this method, from one Agent executor. Never enable it
+        on one of two competing delivery paths. On response loss, the same
+        delivered read ID is replayable; the Agent's existing durable result
+        history handles the retry. Non-read deliveries are never replayed here.
+        """
+        ph = self.dialect.placeholder
+        with self.session(transaction=True) as session:
+            # SQLiteBackend.transaction uses BEGIN IMMEDIATE. On row-locking
+            # backends acquire the same Agent row before selecting any command.
+            lock_suffix = "" if self.backend.name == "sqlite" else " FOR UPDATE"
+            owner = session.execute(
+                f"SELECT id FROM agents WHERE id={ph}{lock_suffix}", (agent_id,),
+            ).fetchone()
+            if owner is None:
+                return None
+            pending = session.execute(
+                "SELECT command_id,action FROM instance_file_commands "
+                f"WHERE agent_id={ph} AND status='delivered' "
+                "ORDER BY delivered_at,command_id LIMIT 2",
+                (agent_id,),
+            ).fetchall()
+            if pending:
+                # Ambiguous historical state or an in-flight write is a
+                # barrier, not permission to execute another command.
+                if len(pending) != 1 or pending[0]["action"] not in _INTERACTIVE_READS:
+                    return None
+                command_id = str(pending[0]["command_id"])
+            else:
+                rows = session.execute(
+                    f"SELECT command_id,action,created_at,{self.dialect.current_timestamp} AS queue_now "
+                    "FROM instance_file_commands "
+                    f"WHERE agent_id={ph} AND status='queued' "
+                    f"ORDER BY created_at ASC,command_id ASC LIMIT {_QUEUE_LOOKAHEAD}",
+                    (agent_id,),
+                ).fetchall()
+                row = _select_file_command(rows)
+                if row is None or (reads_only and row["action"] not in _INTERACTIVE_READS):
+                    return None
+                command_id = str(row["command_id"])
+                claimed = session.execute(
+                    f"UPDATE instance_file_commands SET status='delivered',delivered_at={self.dialect.current_timestamp},updated_at={self.dialect.current_timestamp} "
+                    f"WHERE command_id={ph} AND agent_id={ph} AND status='queued'",
+                    (command_id, agent_id),
+                )
+                if claimed.rowcount != 1:
+                    return None
+        state = self.snapshot(command_id)
+        if state["status"] != "delivered" or str(state["agent_id"]) != str(agent_id):
+            return None
+        return {
+            "command_id": state["command_id"],
+            "instance_id": state["instance_id"],
+            "action": state["action"],
+            "path": state.get("path"),
+            "target_path": state.get("target_path"),
+            "payload": state.get("payload") or {},
+            "policy": state.get("policy") or {},
+        }
+
+    def apply_interactive_result(
+        self, agent_id: str, report: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Apply only results for previously delivered interactive reads.
+
+        The regular applying method validates Agent, instance, action and
+        final status. A repeat result may ACK an already committed read.
+        """
+        if (not isinstance(report, dict) or not isinstance(report.get("action"), str)
+                or report["action"] not in _INTERACTIVE_READS):
+            raise ValueError("interactive result must be list or read_text")
+        command_id = str(report.get("command_id") or "").strip()
+        if not command_id:
+            raise ValueError("interactive result command_id is required")
+        state = self.snapshot(command_id)
+        if (
+            str(state.get("agent_id")) != str(agent_id)
+            or str(state.get("instance_id")) != str(report.get("instance_id"))
+            or state.get("action") != report.get("action")
+        ):
+            raise PermissionError("interactive result ownership mismatch")
+        if state.get("status") not in {"delivered", *FINAL_STATES}:
+            raise ValueError("interactive result was not delivered")
+        return self.apply_result(agent_id, report)
+
     def apply_result(self, agent_id: str, report: dict[str, Any] | None) -> dict[str, Any] | None:
         if not isinstance(report, dict):
             return None
@@ -204,6 +316,7 @@ class InstanceFileRepository:
                 f"WHERE command_id={ph} AND status IN ('queued','delivered')",
                 (status, result_json, error, command_id),
             )
+        notify_file_queue(agent_id)
         return self.snapshot(command_id)
 
 

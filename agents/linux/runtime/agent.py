@@ -30,6 +30,7 @@ for common_dir in (RUNTIME_DIR.parent / "common", RUNTIME_DIR.parent.parent / "c
     if common_dir.is_dir() and str(common_dir) not in sys.path:
         sys.path.append(str(common_dir))
 from client_latency_probe import start_probe
+from instance_file_interactive_scheduler import FileInteractiveScheduler
 
 from capabilities import detect_capabilities
 from configuration_client import apply_configuration_commands, configuration_state
@@ -244,6 +245,8 @@ def _inventory(config):
         if value:payload[key]=value
     if client_latency_probe is not None:
         payload["client_latency_probe_v1"] = client_latency_probe.url
+    if config.get("interactive_file_exchange") is True:
+        payload["file_interactive_version"] = 1
     return payload
 
 
@@ -511,12 +514,14 @@ def run_forever():
     heartbeat_interval=max(10,int(config.get("heartbeat_interval_seconds",DEFAULT_HEARTBEAT_SECONDS)));reconcile_interval=max(5,int(config.get("reconcile_interval_seconds",DEFAULT_RECONCILE_SECONDS)));next_heartbeat=next_reconcile=0.0
     finalization_supervisor=FinalizationWorkerSupervisor()
     next_fence_observation=0.0
+    file_scheduler=FileInteractiveScheduler()
     while True:
         if observe_no_drain_hold()["active"]:
             # No reconcile or Controller command processing while this local
             # host's hold exists. Background workers are NOT covered by this
             # boundary; full no-drain authorization remains unavailable.
             next_heartbeat=next_reconcile=0.0
+            file_scheduler.configure(None,None)
             if os.environ.get("DSM928_REMOTE_FENCE_DIAGNOSTIC") == "1":
                 observed_now = time.monotonic()
                 if observed_now >= next_fence_observation:
@@ -576,11 +581,18 @@ def run_forever():
                 if now>=next_heartbeat:
                     try:
                         result=heartbeat(config);_log(f"heartbeat ok agent={result.get('agent_id')} health={result.get('health_status')} status={result.get('status')}")
-                    except Exception as exc:_log(f"heartbeat failed: {exc}",True)
+                        file_scheduler.configure(config,result.get("file_interactive_version"),host_identity=_host_identity())
+                    except Exception as exc:
+                        file_scheduler.configure(None,None)
+                        _log(f"heartbeat failed: {exc}",True)
                     next_heartbeat=now+heartbeat_interval
+                if observe_no_drain_hold()["active"] is False:
+                    try:file_scheduler.process_ready(config=config,handle_command=handle_file_command,read_result=read_file_result,clear_result=clear_file_result)
+                    except Exception as exc:_log("interactive file exchange failed: "+type(exc).__name__,True)
             else:
+                file_scheduler.configure(None,None)
                 next_heartbeat=next_reconcile=0.0
-        time.sleep(min(max(0.25,min(next_reconcile,next_heartbeat)-time.monotonic()),1.0))
+        file_scheduler.wait(min(max(0.25,min(next_reconcile,next_heartbeat)-time.monotonic()),1.0))
 
 
 if __name__=="__main__":run_forever()

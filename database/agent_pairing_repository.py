@@ -298,8 +298,9 @@ class AgentPairingRepository:
         """Verify permanent Agent credential using SELECT only.
 
         Unlike authenticate(), this never updates last_used_at, agent state
-        or an incident record. Reserved for #928 observation during hold;
-        the ordinary heartbeat still uses authenticate().
+        or an incident record. Used by #928 observations and the non-claiming
+        interactive file wake hint. The ordinary heartbeat and the mutating
+        interactive exchange still use authenticate().
         """
         credential_id = str(credential_id).strip()
         secret = str(credential_secret).strip()

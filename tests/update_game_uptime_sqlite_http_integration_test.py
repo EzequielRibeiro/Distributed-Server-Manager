@@ -238,6 +238,10 @@ class ActualDispatcherSqliteHttpTests(unittest.TestCase):
             "HEARTBEAT_PATH": "/api/agent/heartbeat",
             "NO_DRAIN_OBSERVE_PATH": "/api/agent/no-drain/observe",
             "UNINSTALL_RESULT_PATH": "/api/agent/uninstall/result",
+            "WAKE_PATH": "/api/agent/files/v1/wake",
+            "EXCHANGE_PATH": "/api/agent/files/v1/exchange",
+            "dispatch_file_wake": lambda *_args, **_kw: self.fail("unexpected file wake"),
+            "dispatch_file_exchange": lambda *_args, **_kw: self.fail("unexpected file exchange"),
             "_previous_post": lambda handler: handler.send_error(404),
             "legacy": SimpleNamespace(
                 DATABASE_FILE=self.db_path,
@@ -578,12 +582,12 @@ class ActualDispatcherSqliteHttpTests(unittest.TestCase):
                 while_running = observe_controller_agent_inflight()
                 self.assertEqual(while_running["inflight_total"], 3)
                 self.assertEqual(while_running["inflight"], {
-                    "enroll": 1, "heartbeat": 1, "uninstall_result": 1,
+                    "enroll": 1, "heartbeat": 1, "uninstall_result": 1, "file_interactive": 0,
                 })
                 self.assertFalse(while_running["controller_http_acked"])
                 self.assertFalse(while_running["live_no_drain_authorized"])
                 self.assertEqual(while_running["scope"],
-                                 "three_agent_http_dispatchers_in_this_pid_only")
+                                 "agent_http_dispatchers_in_this_pid_only")
         finally:
             release.set()
             for thread in threads:

@@ -1,0 +1,87 @@
+name: Interactive File Exchange Network E2E
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/interactive-file-network-e2e.yml'
+      - 'tests/instance_file_network_e2e.py'
+      - 'dashboard/**'
+      - 'database/instance_file*'
+      - 'agents/common/instance_file_interactive*'
+      - 'agents/linux/runtime/instance_files_client.py'
+
+permissions:
+  contents: read
+
+jobs:
+  private-network-e2e:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: capivara_1233_test
+          POSTGRES_PASSWORD: capivara1233_fixture_only
+          POSTGRES_DB: capivara_1233_network_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U capivara_1233_test -d capivara_1233_network_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    env:
+      CAPIVARA_ALLOW_ISOLATED_DB_TEST: '1'
+      CAPIVARA_RUN_1233_NETWORK_E2E: '1'
+      DSM_DATABASE_DRIVER: postgresql
+      DSM_DATABASE_HOST: 127.0.0.1
+      DSM_DATABASE_PORT: '5432'
+      DSM_DATABASE_NAME: capivara_1233_network_test
+      DSM_DATABASE_USER: capivara_1233_test
+      DSM_DATABASE_TLS: disable
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install isolated PostgreSQL test dependencies
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(id -u)" != 0
+          test ! -e /opt/dsm
+          python3 -m venv "$RUNNER_TEMP/1233-network-venv"
+          "$RUNNER_TEMP/1233-network-venv/bin/python" -m pip install 'psycopg[binary]>=3.1,<4'
+          python3 -m py_compile tests/instance_file_network_e2e.py
+      - name: Run authenticated exchange across separate network namespaces
+        shell: bash
+        run: |
+          set -euo pipefail
+          LAB=$(mktemp -d /tmp/dsm-1233-network.XXXXXX)
+          cleanup() {
+            for file in "$LAB/controller-network.log" "$LAB/agent-network.log"; do
+              if test -f "$file"; then tail -n 100 "$file"; fi
+            done
+            sudo ip netns del dsm1233-agent 2>/dev/null || true
+            sudo ip link del dsm1233-host 2>/dev/null || true
+            case "$LAB" in /tmp/dsm-1233-network.*) rm -rf -- "$LAB";; esac
+          }
+          trap cleanup EXIT
+          git archive HEAD | tar -xf - -C "$LAB"
+          export DSM_ROOT="$LAB"
+          export DSM_DATABASE_PASSWORD_FILE="$LAB/fixture-password"
+          (umask 077; printf '%s\n' capivara1233_fixture_only > "$DSM_DATABASE_PASSWORD_FILE")
+          sudo ip netns add dsm1233-agent
+          sudo ip link add dsm1233-host type veth peer name dsm1233-peer
+          sudo ip link set dsm1233-peer netns dsm1233-agent
+          sudo ip addr add 10.203.123.1/24 dev dsm1233-host
+          sudo ip link set dsm1233-host up
+          sudo ip netns exec dsm1233-agent ip addr add 10.203.123.2/24 dev dsm1233-peer
+          sudo ip netns exec dsm1233-agent ip link set dsm1233-peer up
+          sudo ip netns exec dsm1233-agent ip link set lo up
+          sudo tc qdisc replace dev dsm1233-host root netem delay 75ms
+          sudo ip netns exec dsm1233-agent tc qdisc replace dev dsm1233-peer root netem delay 75ms
+          sudo ip netns exec dsm1233-agent ping -c 5 -i 0.2 10.203.123.1
+          "$RUNNER_TEMP/1233-network-venv/bin/python" -u "$LAB/tests/instance_file_network_e2e.py"

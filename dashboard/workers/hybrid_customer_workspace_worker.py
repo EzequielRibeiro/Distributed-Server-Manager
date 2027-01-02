@@ -80,7 +80,10 @@ def process_hybrid_file_cycle(backend, root: Path, agent_id: str) -> dict[str, A
         return {"status": "unavailable", "reason": "config_unavailable"}
     repository = InstanceFileRepository(backend)
     repository.initialize()
-    command = repository.command_for_agent(agent_id)
+    # Hybrid retains its sole canonical local executor, never a remote lane.
+    command = (repository.command_for_interactive_agent(agent_id, reads_only=False)
+               if os.environ.get("DSM_FILE_INTERACTIVE_HYBRID") == "1"
+               else repository.command_for_agent(agent_id))
     if not isinstance(command, dict):
         return {"status": "idle"}
 
