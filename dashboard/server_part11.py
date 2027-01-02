@@ -8,6 +8,8 @@ from urllib.parse import urlparse
 
 import server_part10 as integration
 from agent_console_push import CONSOLE_PUSH_PATH, serve_agent_console_stream
+from instance_file_interactive_http import (WAKE_PATH, EXCHANGE_PATH,
+    dispatch_file_wake, dispatch_file_exchange)
 from agent_remote_http import (
     ENROLL_PATH,
     HEARTBEAT_PATH,
@@ -55,9 +57,20 @@ def integrated_post(self):
         HEARTBEAT_PATH,
         NO_DRAIN_OBSERVE_PATH,
         UNINSTALL_RESULT_PATH,
+        WAKE_PATH, EXCHANGE_PATH,
     }:
         return _previous_post(self)
 
+    if path in {WAKE_PATH, EXCHANGE_PATH}:
+        try:
+            limit = 4096 if path == WAKE_PATH else 16 * 1024 * 1024
+            length = int(self.headers.get("Content-Length", "0"))
+            if self.headers.get("Transfer-Encoding") or not 0 < length <= limit:
+                raise ValueError("invalid file exchange body length")
+        except (ValueError, TypeError):
+            self.close_connection = True
+            self.send_json(413, {"error": "invalid_interactive_file_body"})
+            return
     try:
         payload = self.read_json_body()
     except ValueError:
@@ -76,6 +89,9 @@ def integrated_post(self):
             headers=self.headers,
             backend=backend,
         )
+    elif path in {WAKE_PATH, EXCHANGE_PATH}:
+        dispatcher = dispatch_file_wake if path == WAKE_PATH else dispatch_file_exchange
+        status, body = dispatcher(payload, headers=self.headers, backend=backend)
     elif path == NO_DRAIN_OBSERVE_PATH:
         status, body = dispatch_fence_observation(
             payload,

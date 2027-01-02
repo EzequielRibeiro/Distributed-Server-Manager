@@ -15,6 +15,7 @@ for common_dir in (RUNTIME_DIR.parent / "common", RUNTIME_DIR.parent.parent / "c
     if common_dir.is_dir() and str(common_dir) not in sys.path:
         sys.path.append(str(common_dir))
 from client_latency_probe import start_probe
+from instance_file_interactive_scheduler import FileInteractiveScheduler
 
 from capabilities import detect_capabilities
 from configuration_client import apply_configuration_commands,configuration_state
@@ -88,6 +89,7 @@ def _inventory(config):
   if value:payload[key]=value
  if client_latency_probe is not None:
      payload["client_latency_probe_v1"] = client_latency_probe.url
+ if config.get("interactive_file_exchange") is True:payload["file_interactive_version"]=1
  return payload
 def enroll(config):
  token=str(config.get("pairing_token","")).strip()
@@ -147,6 +149,7 @@ def run_forever():
  if not config.get("credential_id") or not config.get("credential_secret"):config=enroll(config)
  client_latency_probe = start_probe(config.get("client_latency_probe"))
  recover_interrupted_operations(config);start_console_stream(config);start_content_update_inventory(config,logger=lambda message:print(message,file=sys.stderr,flush=True));heartbeat_interval=max(10,int(config.get("heartbeat_interval_seconds",DEFAULT_HEARTBEAT_SECONDS)));reconcile_interval=max(5,int(config.get("reconcile_interval_seconds",DEFAULT_RECONCILE_SECONDS)));next_hb=next_rec=0.0
+ file_scheduler=FileInteractiveScheduler()
  while True:
   now=time.monotonic()
   if now>=next_rec:
@@ -154,12 +157,17 @@ def run_forever():
    except Exception as exc:print(f"reconcile loop failed: {exc}",file=sys.stderr,flush=True)
    next_rec=now+reconcile_interval
   if now>=next_hb:
-   try:result=heartbeat(config);print(f"heartbeat ok agent={result.get('agent_id')} health={result.get('health_status')} status={result.get('status')}",flush=True)
+   try:
+    result=heartbeat(config);print(f"heartbeat ok agent={result.get('agent_id')} health={result.get('health_status')} status={result.get('status')}",flush=True)
+    file_scheduler.configure(config,result.get("file_interactive_version"))
    except SystemExit:raise
    except Exception as exc:
+    file_scheduler.configure(None,None)
     try:_publish_gui_snapshot(config,_inventory(config),{"health_status":"offline"})
     except Exception:pass
     print(f"heartbeat failed: {exc}",file=sys.stderr,flush=True)
    next_hb=now+heartbeat_interval
-  time.sleep(min(max(.25,min(next_rec,next_hb)-time.monotonic()),1.0))
+  try:file_scheduler.process_ready(config=config,handle_command=handle_file_command,read_result=read_file_result,clear_result=clear_file_result)
+  except Exception as exc:print("interactive file exchange failed: "+type(exc).__name__,file=sys.stderr,flush=True)
+  file_scheduler.wait(min(max(.25,min(next_rec,next_hb)-time.monotonic()),1.0))
 if __name__=="__main__":run_forever()

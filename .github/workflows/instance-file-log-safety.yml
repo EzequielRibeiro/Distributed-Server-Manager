@@ -5,12 +5,14 @@ on:
     paths:
       - '.github/workflows/instance-file-log-safety.yml'
       - 'agents/linux/runtime/**'
+      - 'agents/common/instance_file_interactive*'
       - 'agents/linux/services/capivara-dayz-log-policy*'
       - 'update-manager/provision-dayz-log-policy.py'
       - 'update-manager/game-uptime-release-provenance.py'
       - 'agents/windows/runtime/**'
       - 'dashboard/**'
       - 'database/instance_file_repository.py'
+      - 'database/instance_file_wake.py'
       - 'tests/instance_file_*'
       - 'tests/customer_instance_file_security_test.py'
       - 'tests/dayz_log_*'
@@ -19,12 +21,14 @@ on:
     paths:
       - '.github/workflows/instance-file-log-safety.yml'
       - 'agents/linux/runtime/**'
+      - 'agents/common/instance_file_interactive*'
       - 'agents/linux/services/capivara-dayz-log-policy*'
       - 'update-manager/provision-dayz-log-policy.py'
       - 'update-manager/game-uptime-release-provenance.py'
       - 'agents/windows/runtime/**'
       - 'dashboard/**'
       - 'database/instance_file_repository.py'
+      - 'database/instance_file_wake.py'
       - 'tests/instance_file_*'
       - 'tests/customer_instance_file_security_test.py'
       - 'tests/dayz_log_*'
@@ -70,6 +74,7 @@ jobs:
           "$PY" -m pytest -q tests/customer_instance_file_security_test.py
           "$PY" -m pytest -q tests/instance_file_queue_priority_test.py
           "$PY" -m pytest -q tests/instance_file_interactive_queue_test.py
+          "$PY" -m pytest -q tests/instance_file_interactive_http_test.py
       - name: Exercise read-only diagnostics, holds and retention planning
         run: |
           PY="$RUNNER_TEMP/dsm-file-tests/bin/python"

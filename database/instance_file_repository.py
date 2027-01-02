@@ -9,6 +9,7 @@ from typing import Any, Iterator
 import uuid
 
 from alert_repository import AlertSession, dialect_for_backend
+from instance_file_wake import notify_file_queue
 
 VALID_ACTIONS = {
     "list", "usage", "read_text", "write_text", "download", "upload",
@@ -129,6 +130,7 @@ class InstanceFileRepository:
                     self._json(payload), self._json(policy), "queued", requested_by,
                 ),
             )
+        notify_file_queue(agent_id)
         return self.snapshot(command_id)
 
     def snapshot(self, command_id: str) -> dict[str, Any]:
@@ -178,6 +180,26 @@ class InstanceFileRepository:
             "payload": state.get("payload") or {},
             "policy": state.get("policy") or {},
         }
+
+    def interactive_work_ready(self, agent_id: str) -> bool:
+        """Non-claiming readiness hint; the serialized claim rechecks it."""
+        ph = self.dialect.placeholder
+        with self.session() as session:
+            pending = session.execute(
+                "SELECT action FROM instance_file_commands "
+                f"WHERE agent_id={ph} AND status='delivered' LIMIT 2", (agent_id,),
+            ).fetchall()
+            if pending:
+                return len(pending) == 1 and pending[0]["action"] in _INTERACTIVE_READS
+            rows = session.execute(
+                f"SELECT command_id,action,created_at,{self.dialect.current_timestamp} AS queue_now "
+                "FROM instance_file_commands "
+                f"WHERE agent_id={ph} AND status='queued' "
+                f"ORDER BY created_at ASC,command_id ASC LIMIT {_QUEUE_LOOKAHEAD}",
+                (agent_id,),
+            ).fetchall()
+        candidate = _select_file_command(rows)
+        return candidate is not None and candidate["action"] in _INTERACTIVE_READS
 
     def command_for_interactive_agent(
         self, agent_id: str, *, reads_only: bool = True,
@@ -294,6 +316,7 @@ class InstanceFileRepository:
                 f"WHERE command_id={ph} AND status IN ('queued','delivered')",
                 (status, result_json, error, command_id),
             )
+        notify_file_queue(agent_id)
         return self.snapshot(command_id)
 
 
