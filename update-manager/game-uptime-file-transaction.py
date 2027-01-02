@@ -244,6 +244,8 @@ class FileTransaction:
         root = self.workspace
         self.installed_execution = _installed_scope is not None
         self._installed_restart_owner = None
+        self._expired_rollback_journal = None
+        self._expired_rollback_order = None
         if not self.installed_execution:
             tmp = Path(tempfile.gettempdir()).resolve(strict=True)
             if (tmp not in root.parents or root.resolve(strict=True) != root
@@ -257,13 +259,18 @@ class FileTransaction:
             # Internal installed owner only. These are necessary retained
             # guarantees, not an operator override or a standalone CLI.
             state = Path("/var/lib/capivara-dsm-928")
+            recovery = (type(_installed_scope) is dict
+                        and _installed_scope.get("kind") == "DSM928ExpiredRollbackOnlyScope")
             if (os.geteuid() != 0 or type(_installed_scope) is not dict
-                    or _installed_scope.get("kind") != "DSM928InstalledHostScope"
+                    or _installed_scope.get("kind") not in ("DSM928InstalledHostScope", "DSM928ExpiredRollbackOnlyScope")
                     or _installed_scope.get("transaction_id") != transaction_id
                     or _installed_scope.get("release_sha256") != release_sha256
                     or _installed_scope.get("checkpoint") is not checkpoint
-                    or _installed_scope.get("all_mutators_fenced") is not True
-                    or _installed_scope.get("external_jobs_acked") is not True
+                    or (not recovery and (_installed_scope.get("all_mutators_fenced") is not True
+                                         or _installed_scope.get("external_jobs_acked") is not True))
+                    or (recovery and (_installed_scope.get("existing_controller_locks_retained") is not True
+                                      or _installed_scope.get("existing_remote_locks_retained") is not True
+                                      or _installed_scope.get("restart_control_plane") is not None))
                     or root != state / ("transaction-" + transaction_id)
                     or self.installed != Path("/opt/dsm")
                     or self.target != state / "reviewed-release/payload"
@@ -276,6 +283,16 @@ class FileTransaction:
                 raise FileTransactionBlocked("installed_transaction_workspace_not_private")
             checkpoint()
             self._installed_restart_owner = _installed_scope.get("restart_control_plane")
+            if recovery:
+                digest = _installed_scope.get("product_journal_sha256")
+                order = _installed_scope.get("rollback_order")
+                if (type(digest) is not str or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                        or type(order) is not list or len(order) > _COUNT
+                        or any(not _approved_path(name) or name.endswith(".py") for name in order)
+                        or len(order) != len(set(order))):
+                    raise FileTransactionBlocked("invalid_expired_rollback_scope")
+                self._expired_rollback_journal = digest
+                self._expired_rollback_order = tuple(order)
         if product_identity is not None and (
                 os.geteuid() != 0 or type(product_identity) is not tuple
                 or len(product_identity) != 2
@@ -491,6 +508,8 @@ class FileTransaction:
         self.prepare(paths, _validate_python=True)
 
     def prepare(self, changed_paths, *, _validate_python=False):
+        if self._expired_rollback_journal is not None:
+            raise FileTransactionBlocked("expired_recovery_rollback_only")
         if (type(changed_paths) is not list or not 1 <= len(changed_paths) <= _COUNT
                 or any(not _approved_path(x) for x in changed_paths)
                 or len(set(changed_paths)) != len(changed_paths)):
@@ -530,6 +549,9 @@ class FileTransaction:
 
     def _entries(self):
         report = _read_journal(self.journal)
+        if (self._expired_rollback_journal is not None
+                and hashlib.sha256(_encode(report)).hexdigest() != self._expired_rollback_journal):
+            raise FileTransactionBlocked("expired_rollback_journal_changed")
         if (type(report) is not dict or report.get("kind") != "DSM928ProductFileTransaction"
                 or report.get("schema_version") != 1
                 or report.get("transaction_id") != self.transaction_id
@@ -545,21 +567,36 @@ class FileTransaction:
         names = [entry["path"] for entry in entries]
         if (any(not _approved_path(x) for x in names) or len(set(names)) != len(names)):
             raise FileTransactionBlocked("invalid_durable_product_file_plan")
+        if self._expired_rollback_journal is not None and any(name.endswith(".py") for name in names):
+            raise FileTransactionBlocked("expired_rollback_restart_candidate_forbidden")
         return entries
 
     def _transition(self, direction):
+        if self._expired_rollback_journal is not None and direction != "before":
+            raise FileTransactionBlocked("expired_recovery_rollback_only")
         with self._exclusive():
             entries = self._entries()
             # Validate every recorded destination before touching any of them.
             # On recovery the installed state can legitimately be mixed.
+            observed_after = []
             for entry in entries:
-                if self._installed_read(entry["path"]) not in (entry["before"], entry["after"]):
+                found = self._installed_read(entry["path"])
+                if found not in (entry["before"], entry["after"]):
                     raise FileTransactionBlocked("unexpected_product_file_state")
+                if found == entry["after"]:
+                    observed_after.append(entry["path"])
+            if (self._expired_rollback_journal is not None
+                    and tuple(reversed(observed_after)) != self._expired_rollback_order):
+                raise FileTransactionBlocked("expired_rollback_reviewed_order_changed")
             if direction == "before":
                 entries = list(reversed(entries))
             for entry in entries:
                 self.checkpoint()
                 found = self._installed_read(entry["path"])
+                if self._expired_rollback_journal is not None:
+                    expected_state = "after" if entry["path"] in self._expired_rollback_order else "before"
+                    if found != entry[expected_state]:
+                        raise FileTransactionBlocked("expired_rollback_reviewed_state_changed")
                 if found != entry[direction]:
                     self._installed_replace(entry["path"], entry[direction], entry[
                         "before" if direction == "after" else "after"])

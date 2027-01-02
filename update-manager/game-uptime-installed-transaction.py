@@ -1690,12 +1690,57 @@ def _classify_expired_mixed_product(records, baseline_proof, target_proof, signe
     return {**result, "rollback_plan_sha256": digest}
 
 
-def record_expired_admission_abort(tx, admission_sha256, *, restored_product=False, inspect_mixed=False):
-    """Root-only local terminal record or mixed-state inspection; no new remote decision or fence."""
+def _review_expired_rollback_intent(current, reviewed_sha256, existing):
+    """Resume only the untouched suffix of the originally reviewed reverse plan."""
+    if type(reviewed_sha256) is not str or not re.fullmatch(r"[0-9a-f]{64}", reviewed_sha256):
+        raise InstalledTransactionBlocked("expired_rollback_plan_digest_invalid")
+    if existing is None:
+        if current["rollback_plan_sha256"] != reviewed_sha256 or not current["rollback_order"]:
+            raise InstalledTransactionBlocked("expired_rollback_original_plan_required")
+        intent = {"kind": "DSM928ExpiredMixedRollbackIntent", "schema_version": 1,
+                  "reviewed_plan": current, "live_no_drain_authorized": False}
+    else:
+        intent = existing
+    if (type(intent) is not dict or set(intent) != {"kind", "schema_version", "reviewed_plan", "live_no_drain_authorized"}
+            or intent["kind"] != "DSM928ExpiredMixedRollbackIntent"
+            or type(intent["schema_version"]) is not int or intent["schema_version"] != 1
+            or intent["live_no_drain_authorized"] is not False or type(intent["reviewed_plan"]) is not dict):
+        raise InstalledTransactionBlocked("expired_rollback_intent_invalid")
+    plan = intent["reviewed_plan"]
+    mutable = {"product_state", "file_states", "rollback_order", "rollback_plan_sha256"}
+    raw = (json.dumps({k: v for k, v in plan.items() if k != "rollback_plan_sha256"},
+                      sort_keys=True, separators=(",", ":")) + "\n").encode()
+    if (set(plan) != set(current) or plan["rollback_plan_sha256"] != reviewed_sha256
+            or hashlib.sha256(raw).hexdigest() != reviewed_sha256
+            or {k: v for k, v in plan.items() if k not in mutable} !=
+               {k: v for k, v in current.items() if k not in mutable}
+            or type(plan["rollback_order"]) is not list or not plan["rollback_order"]
+            or type(plan["file_states"]) is not dict
+            or set(plan["file_states"]) != set(current["file_states"])
+            or any(v not in ("before", "after") for v in plan["file_states"].values())
+            or len(set(plan["rollback_order"])) != len(plan["rollback_order"])
+            or set(plan["rollback_order"]) != {k for k, v in plan["file_states"].items() if v == "after"}):
+        raise InstalledTransactionBlocked("expired_rollback_intent_binding_mismatch")
+    order, remaining = plan["rollback_order"], current["rollback_order"]
+    completed = len(order) - len(remaining)
+    if completed < 0 or order[completed:] != remaining:
+        raise InstalledTransactionBlocked("expired_rollback_progress_not_original_suffix")
+    expected = {**plan["file_states"], **{name: "before" for name in order[:completed]}}
+    if current["file_states"] != expected:
+        raise InstalledTransactionBlocked("expired_rollback_progress_not_original_suffix")
+    return intent
+
+
+def record_expired_admission_abort(tx, admission_sha256, *, restored_product=False, inspect_mixed=False,
+                                   reviewed_rollback_sha256=None):
+    """Recover a reviewed mixed product only within existing retained distributed fences."""
+    execute_mixed = reviewed_rollback_sha256 is not None
+    if execute_mixed and (not restored_product or inspect_mixed):
+        raise InstalledTransactionBlocked("mixed_product_execution_scope_required")
     if inspect_mixed and not restored_product:
         raise InstalledTransactionBlocked("mixed_product_inspection_scope_required")
     _require_trusted_snapshot_code()
-    if inspect_mixed:
+    if inspect_mixed or execute_mixed:
         _require_trusted_snapshot(TARGET)
     paths, read_all, read_boot = _recovery_readers(tx)
     def present(path):
@@ -1707,6 +1752,9 @@ def record_expired_admission_abort(tx, admission_sha256, *, restored_product=Fal
     workspace = paths["report"][0].parent
     product_path = workspace / "dsm928-product-files.json"
     witness_path = workspace / "expired-restored-product-witness.json"
+    intent_path = workspace / "expired-mixed-rollback-intent.json"
+    if present(intent_path) and not execute_mixed and not inspect_mixed:
+        raise InstalledTransactionBlocked("expired_mixed_rollback_requires_retained_recovery")
     def read():
         records = {**read_all(), "product_present": present(product_path),
                    "daemon": _read_inspection_json(STATE / ("daemon-witness-" + tx + ".json")),
@@ -1723,13 +1771,15 @@ def record_expired_admission_abort(tx, admission_sha256, *, restored_product=Fal
     reviewer(tx, admission_sha256, initial, now=int(time.time()), boot_id=boot)
     if inspect_mixed and initial["prior_report_witness"] is not None:
         raise InstalledTransactionBlocked("mixed_product_existing_restored_witness")
+    if execute_mixed and initial["prior_report_witness"] is not None and not present(intent_path):
+        raise InstalledTransactionBlocked("mixed_product_existing_restored_witness")
     manifest = initial["admission"][0]
     scope, hybrid, uid = manifest["scope"], manifest["local_hybrid_agent_id"], manifest["product_identity"][0]
     with _installed_runtime_imports():
         lease = _load("game-uptime-local-scope-lease.py")
         from game_uptime_hold_coordinator import (
             _check_installed_systemd_work, _installed_game_snapshot, _write_once, _persist_terminal_receipt)
-        from game_uptime_ssh_transport import inspect_ssh_agent_recovery
+        from game_uptime_ssh_transport import inspect_ssh_agent_recovery, retain_expired_ssh_agent_sessions
         with lease.retain_archived_controller_locks(uid) as lock_checkpoint:
             if read() != initial or read_boot() != boot:
                 raise InstalledTransactionBlocked("expired_admission_abort_evidence_changed")
@@ -1744,7 +1794,7 @@ def record_expired_admission_abort(tx, admission_sha256, *, restored_product=Fal
                     raise InstalledTransactionBlocked("expired_admission_abort_original_baseline_unverified")
                 signed = plan._inventory(baseline / "payload")
                 overrides = plan._reviewed_local_overlays(baseline)
-                if inspect_mixed:
+                if inspect_mixed or execute_mixed:
                     target_proof = review.verify_reviewed_artifact(TARGET)
                     target = plan._inventory(TARGET)
                     actual = plan._inventory(INSTALLED, signed_paths=set(signed) | set(target))
@@ -1801,6 +1851,59 @@ def record_expired_admission_abort(tx, admission_sha256, *, restored_product=Fal
                     digest = _write_status(workspace, payload, "recovered_rollback")
                     if digest != hashlib.sha256((json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode()).hexdigest():
                         raise InstalledTransactionBlocked("expired_restored_product_report_digest_mismatch")
+                if execute_mixed:
+                    with retain_expired_ssh_agent_sessions(
+                            scope=scope, local_hybrid_agent_id=hybrid,
+                            recovery_binding_sha256=reviewed_rollback_sha256) as remote_checkpoint:
+                        def combined_checkpoint():
+                            checkpoint()
+                            remote_checkpoint()
+                            lock_checkpoint()
+                        combined_checkpoint()
+                        fresh = verify_product()
+                        if fresh != proof or read() != initial:
+                            raise InstalledTransactionBlocked("expired_rollback_initial_state_changed")
+                        prior_intent = _read_inspection_json(intent_path)
+                        intent = _review_expired_rollback_intent(fresh[-1], reviewed_rollback_sha256,
+                                                                None if prior_intent is None else prior_intent[0])
+                        if initial["prior_report_witness"] is not None and fresh[-1]["rollback_order"]:
+                            raise InstalledTransactionBlocked("expired_rollback_terminal_witness_before_restore")
+                        _persist_terminal_receipt(intent_path, intent, 0)
+                        pinned_intent = _read_inspection_json(intent_path)
+                        if pinned_intent is None or pinned_intent[0] != intent:
+                            raise InstalledTransactionBlocked("expired_rollback_intent_not_durable")
+                        def rollback_checkpoint():
+                            combined_checkpoint()
+                            if read() != initial or _read_inspection_json(intent_path) != pinned_intent:
+                                raise InstalledTransactionBlocked("expired_rollback_evidence_changed")
+                        engine = _engine(_load("game-uptime-file-transaction.py"), workspace,
+                                         tuple(manifest["product_identity"]), {
+                            "kind": "DSM928ExpiredRollbackOnlyScope", "transaction_id": tx,
+                            "release_sha256": scope["release_sha256"], "checkpoint": rollback_checkpoint,
+                            "existing_controller_locks_retained": True, "existing_remote_locks_retained": True,
+                            "product_journal_sha256": initial["product"][1],
+                            "rollback_order": fresh[-1]["rollback_order"],
+                        }, scope["release_sha256"], tx)
+                        engine.rollback()
+                        engine.verify_terminal("recovered_rollback")
+                        def restored_checkpoint():
+                            combined_checkpoint()
+                            if _read_inspection_json(intent_path) != pinned_intent:
+                                raise InstalledTransactionBlocked("expired_rollback_intent_changed")
+                        def verify_restored():
+                            restored_checkpoint()
+                            verified = verify_product()
+                            if verified[:-1] != proof[:-1] or verified[-1]["product_state"] != "all_before":
+                                raise InstalledTransactionBlocked("expired_rollback_baseline_not_restored")
+                            _review_expired_rollback_intent(verified[-1], reviewed_rollback_sha256, intent)
+                        verify_restored()
+                        result = _record_expired_restored_product(tx, admission_sha256, read=read,
+                            persist_witness=persist_witness, persist_report=persist_report,
+                            checkpoint=restored_checkpoint, remote_check=verify_restored,
+                            now=lambda: int(time.time()), boot_id=boot)
+                        return {**result, "status": "expired_mixed_product_rollback_recorded",
+                                "product_changed": bool(fresh[-1]["rollback_order"]),
+                                "reviewed_rollback_plan_sha256": reviewed_rollback_sha256}
                 return _record_expired_restored_product(tx, admission_sha256, read=read,
                     persist_witness=persist_witness, persist_report=persist_report, checkpoint=checkpoint,
                     remote_check=remote_check, now=lambda: int(time.time()), boot_id=boot)
@@ -2195,6 +2298,9 @@ def main():
             result = record_expired_admission_abort(sys.argv[2], sys.argv[3], restored_product=True)
         elif len(sys.argv) == 4 and sys.argv[1] == "--inspect-expired-mixed-product":
             result = record_expired_admission_abort(sys.argv[2], sys.argv[3], restored_product=True, inspect_mixed=True)
+        elif len(sys.argv) == 5 and sys.argv[1] == "--rollback-expired-mixed-product":
+            result = record_expired_admission_abort(sys.argv[2], sys.argv[3], restored_product=True,
+                                                    reviewed_rollback_sha256=sys.argv[4])
         elif len(sys.argv) == 3 and sys.argv[1] == "--recover":
             result = recover(sys.argv[2])
         elif sys.argv[1:] == ["--provision-operational-inputs"]:
@@ -2208,7 +2314,7 @@ def main():
         print(json.dumps(result, sort_keys=True))
         return 0 if result["status"] in ("verified", "provisioned", "baseline_reconciled",
             "archived_controller_release_completed", "archived_controller_release_already_complete",
-            "terminal_controller_archive_created", "expired_admission_abort_recorded", "expired_restored_product_recorded") else 2
+            "terminal_controller_archive_created", "expired_admission_abort_recorded", "expired_restored_product_recorded", "expired_mixed_product_rollback_recorded") else 2
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         print(json.dumps({"status": "blocked", "reason": str(exc)[:1000],
                           "ordinary_draining_fallback": False}, sort_keys=True))

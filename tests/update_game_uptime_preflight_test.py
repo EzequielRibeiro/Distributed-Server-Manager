@@ -2010,6 +2010,24 @@ class RecoveryInspectionTest(unittest.TestCase):
         self.assertEqual(result, self.owner._classify_expired_mixed_product(
             self.records, proof, candidate, signed, target, actual, **kw))
         self.assertNotIn("bytes", str(result))
+        # The original operator digest, not a newly computed partial-state digest,
+        # admits resumed execution. A completed prefix must stay restored.
+        reviewed = result["rollback_plan_sha256"]
+        intent = self.owner._review_expired_rollback_intent(result, reviewed, None)
+        resumed = self.owner._classify_expired_mixed_product(self.records, proof, candidate, signed, target,
+            {**signed, names[0]: target[names[0]]}, **kw)
+        self.assertEqual(self.owner._review_expired_rollback_intent(resumed, reviewed, intent), intent)
+        complete = self.owner._classify_expired_mixed_product(self.records, proof, candidate, signed, target, signed, **kw)
+        self.assertEqual(self.owner._review_expired_rollback_intent(complete, reviewed, intent), intent)
+        for current, requested, recorded in (
+                (resumed, resumed["rollback_plan_sha256"], intent),
+                (self.owner._classify_expired_mixed_product(self.records, proof, candidate, signed, target,
+                     {**signed, names[2]: target[names[2]]}, **kw), reviewed, intent),
+                (self.owner._classify_expired_mixed_product(self.records, proof, candidate, signed, target, target, **kw),
+                     reviewed, intent),
+                (complete, reviewed, None)):
+            with self.assertRaises(self.owner.InstalledTransactionBlocked):
+                self.owner._review_expired_rollback_intent(current, requested, recorded)
         for state, inventory in (("all_before", signed), ("all_after", target)):
             self.assertEqual(self.owner._classify_expired_mixed_product(self.records, proof, candidate,
                 signed, target, inventory, **kw)["product_state"], state)
